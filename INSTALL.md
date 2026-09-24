@@ -35,11 +35,18 @@ pip install pypylon
 
 Without pylon the app still runs (sim mode + honest `fallback` statuses).
 
-## 5. Fluigent pumps (SDK)
-The Fluigent SDK is **not on PyPI** — install the **Fluigent Software Suite / SDK installer** from Fluigent's website (it ships `Fluigent.SDK` python bindings for your Python version).
-1. Install the Fluigent software package (includes the line manager/driver).
-2. Install its Python bindings matching your Python (their installer or `pip install` from the wheel they provide).
-3. Verify: `python -c "from Fluigent.SDK import fgt_detect; print(fgt_detect())"`
+## 5. Fluigent pumps (SDK — bundled, no install)
+The Fluigent SDK is **bundled with the app** at `tools/Fluigent/` — this is a
+Python-3–fixed copy of the SDK 23.0.0 (the upstream/PyPI package is Python 2
+and does **not** work; never `pip install` a Fluigent package). The app loads
+it automatically; it includes native libraries for Windows/macOS/Linux.
+
+Only the **Fluigent hardware driver / line manager** (from Fluigent's
+Software Suite installer) needs to be on the machine for pumps to connect.
+If the driver is absent the app reports `fallback-sim` for pumps.
+
+Verify: `python -c "import Fluigent.SDK as S; print(S.__version__)"` → 23.0.0
+
 
 The app already uses it (guarded import) — when present, pumps show `connected`; otherwise `fallback-sim`.
 

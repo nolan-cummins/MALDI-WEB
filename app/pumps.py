@@ -1,8 +1,18 @@
 """Pressure controller abstraction: real Fluigent or sim fallback."""
 from __future__ import annotations
 import time, threading
+from pathlib import Path
 
-# Fluigent SDK is optional; guard import
+# Fluigent SDK is OPTIONAL DEPENDENCY, VENDORED, not pip-installable:
+# the upstream package is Python 2 and broken on PyPI. We always use the
+# py3-fixed copy bundled at <repo>/tools/Fluigent (incl. its platform DLLs).
+# `sys.path.insert(0, ...)` puts the vendored copy AHEAD of any installed
+# `Fluigent` — never fall back to a pip-installed one.
+_VENDOR_TOOLS = Path(__file__).resolve().parent.parent / "tools"
+import sys
+if str(_VENDOR_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_VENDOR_TOOLS))
+
 try:
     from Fluigent.SDK import (
         fgt_detect, fgt_init, fgt_close,
