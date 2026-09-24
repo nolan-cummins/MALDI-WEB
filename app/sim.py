@@ -65,8 +65,9 @@ class SimCamera(threading.Thread):
         noise = np.random.normal(0, 8, (h, w)).astype(np.float32)
         val = np.clip(val + noise, 0, 255).astype(np.uint8)
         if self.bit_depth == 12:
-            # simulate 12-bit: place 8-bit values into upper bits of uint16
-            val16 = (val.astype(np.uint16) << 4) | np.random.randint(0, 16, (h, w), dtype=np.uint16)
+            # simulate 12-bit MSB-aligned Mono16 (same convention as pylon's
+            # ImageFormatConverter): value in top bits, low byte = sensor noise
+            val16 = (val.astype(np.uint16) << 8) | np.random.randint(0, 256, (h, w), dtype=np.uint16)
             frame = cv2.cvtColor(val16, cv2.COLOR_GRAY2BGR)
         else:
             frame = cv2.cvtColor(val, cv2.COLOR_GRAY2BGR)

@@ -27,7 +27,7 @@ class AppState:
     stage_y: float = 0.0
     stage_z: float = 0.0
     devices: DeviceStatus = field(default_factory=DeviceStatus)
-    camera_exposure: int = 20
+    camera_exposure: int = 100
     camera_gain: int = 0
     clahe_enabled: bool = False
     last_error: str = ""
@@ -137,14 +137,14 @@ def broadcast_frame(frame_bgr):
     update_latest_frame(frame_bgr)
     bus.emit("frame", frame_bgr)
     if frame_bgr.dtype == np.uint16:
-        display = cv2.convertScaleAbs(frame_bgr, alpha=1.0 / 16.0)
+        display = (frame_bgr >> 8).astype(np.uint8)  # MSB-aligned 12-bit >>8 (Qt parity)
     else:
         display = frame_bgr
     h, w = display.shape[:2]
     scale = min(960 / w, 600 / h, 1.0)
     if scale < 1.0:
         new_w, new_h = int(w * scale), int(h * scale)
-        display = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+        display = cv2.resize(display, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
     else:
         display = frame_bgr
     ret, jpg = cv2.imencode('.jpg', display, [int(cv2.IMWRITE_JPEG_QUALITY), 75])

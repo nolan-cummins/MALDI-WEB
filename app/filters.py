@@ -23,7 +23,7 @@ def ingest_frame(frame) -> None:
     from .state import broadcast_frame, set_raw16_frame
     if frame.dtype == np.uint16:
         set_raw16_frame(frame)
-        frame = cv2.convertScaleAbs(frame, alpha=1.0 / 16.0)
+        frame = (frame >> 8).astype(np.uint8)  # Qt parity: MSB-aligned >>8
     else:
         set_raw16_frame(None)
     broadcast_frame(get_pipeline().apply(frame))
