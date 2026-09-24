@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MALDI-WEB</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>MALDI-WEB <span id="sim-badge" class="badge badge-sim">SIM</span></h1>
+    <div id="rec-indicator" class="badge badge-rec" style="display:none">● REC</div>
+    <div id="device-status"></div>
+    <button id="btn-restart-all" class="btn btn-sm" title="Re-detect and restart all devices (camera, pumps, stage)">⟲ Restart</button>
+  </header>
+  <nav id="tabs">
+    <button class="tab active" data-tab="control">Control</button>
+    <button class="tab" data-tab="scripts">Scripts</button>
+    <button class="tab" data-tab="config">Config</button>
+  </nav>
+
+  <!-- ══ Control view (Qt mainwindow parity) ══ -->
+  <section id="tab-control" class="tab-page active">
+    <div id="error-banner" style="display:none"></div>
+    <div id="control-layout">
+      <div id="stream-column">
+        <div id="stream-container" tabindex="0">
+          <div id="zoomer">
+            <img id="stream" alt="Camera stream">
+            <canvas id="draw-canvas"></canvas>
+          </div>
+          <div id="stream-overlay">
+            <span id="ov-fps">FPS: 0</span>
+            <span id="ov-rec" class="ov-rec-dot" style="display:none"></span>
+            <span id="ov-elapsed" style="display:none"></span>
+          </div>
+        </div>
+        <div id="stream-bar">
+          <span id="fps-display">FPS: <span id="fps-val">0</span></span>
+          <span id="dropped-display">Dropped: <span id="dropped-val">0</span></span>
+          <span id="record-status"></span>
+          <button id="btn-refresh-devices" class="btn btn-sm" title="Force device re-detection">⟲ Refresh Devices</button>
+          <span id="key-hints" class="subtle">Click stream, then: W/A/S/D move · Space z+ · Shift z− · wheel zoom</span>
+        </div>
+      </div>
+
+      <div id="right-column">
+        <div id="mini-tabs">
+          <button class="mini-tab active" data-pane="camera">Camera</button>
+          <button class="mini-tab" data-pane="filters">Filters</button>
+          <button class="mini-tab" data-pane="trackers">Trackers</button>
+          <button class="mini-tab" data-pane="pumps">Pumps</button>
+          <button class="mini-tab" data-pane="stage">Stage</button>
+          <button class="mini-tab" data-pane="recording">Recording</button>
+        </div>
+        <div id="mini-panes">
+        <div class="mini-pane active" data-pane="camera">
+          <fieldset class="groupbox">
+            <legend>Camera Controls <span id="cam-device" class="subtle"></span></legend>
+            <div class="cam-row" data-setting="exposure">
+              <label>Exposure</label>
+              <input type="range" min="1" max="1000" value="20" class="cam-slider">
+              <input type="number" class="cam-num" value="20">
+              <button class="btn btn-sm cam-apply">Apply</button>
+            </div>
+            <div class="cam-row" data-setting="gain">
+              <label>Gain</label>
+              <input type="range" min="0" max="100" value="0" class="cam-slider">
+              <input type="number" class="cam-num" value="0">
+              <button class="btn btn-sm cam-apply">Apply</button>
+            </div>
+            <div class="cam-row" data-setting="width">
+              <label>Width</label>
+              <input type="range" min="64" max="1936" step="2" value="1936" class="cam-slider">
+              <input type="number" class="cam-num" value="1936">
+              <button class="btn btn-sm cam-apply">Apply</button>
+            </div>
+            <div class="cam-row" data-setting="height">
+              <label>Height</label>
+              <input type="range" min="64" max="1216" step="2" value="1216" class="cam-slider">
+              <input type="number" class="cam-num" value="1216">
+              <button class="btn btn-sm cam-apply">Apply</button>
+            </div>
+            <div class="cam-row">
+              <label>Bit Depth</label>
+              <select id="cam-bitdepth"><option value="8">8-bit</option><option value="12">12-bit</option></select>
+              <button id="btn-bd-apply" class="btn btn-sm">Apply</button>
+              <span></span>
+              <button id="btn-restart-camera" class="btn btn-sm" title="Re-detect camera source">Refresh Camera</button>
+            </div>
+            <span id="cam-status" class="msg"></span>
+          </fieldset>
+        </div>
+
+        <div class="mini-pane" data-pane="filters">
+          <fieldset class="groupbox">
+            <legend>Filter Order</legend>
+            <ul id="filter-order" class="dnd-list"></ul>
+          </fieldset>
+          <fieldset class="groupbox">
+            <legend>Filters</legend>
+            <div id="filter-cards"></div>
+          </fieldset>
+          <fieldset class="groupbox">
+            <legend>Histogram</legend>
+            <div id="hist-buttons">
+              <button id="btn-hist-roi" class="btn">Set Histogram ROI</button>
+              <button id="btn-hist-clear" class="btn">Clear ROI</button>
+            </div>
+            <canvas id="hist-canvas" width="380" height="90"></canvas>
+            <div id="hist-rows">
+              <label>Min <input id="hist-min" type="number" min="0" max="254" value="0" /></label>
+              <label>Max <input id="hist-max" type="number" min="1" max="255" value="255" /></label>
+              <label><input id="hist-mask-enable" type="checkbox" /> Apply Range Mask</label>
+              <label><input id="hist-log" type="checkbox" /> Log Transform</label>
+            </div>
+            <div id="fd-row">
+              <label><input id="fd-enable" type="checkbox" /> Frame Diff</label>
+              D <input id="fd-delta" type="number" min="1" max="30" value="1" style="width:56px" />
+              T <input id="fd-thresh" type="number" min="0" max="255" value="30" style="width:56px" />
+            </div>
+            <span id="hist-status" class="msg"></span>
+          </fieldset>
+        </div>
+
+        <div class="mini-pane" data-pane="trackers">
+          <div class="pane-header">Trackers <button id="btn-tracker-add" class="btn btn-sm">+ Add</button></div>
+          <ul id="trackers-list"></ul>
+          <div id="tracker-editor-pane">
+            <div id="tracker-editor-empty">Select or add a tracker. Gate: click two points on the stream.</div>
+            <div id="tracker-editor" style="display:none">
+              <div id="trk-head-row">
+                <label>Name <input id="trk-name" /></label>
+                <label>Enabled <input type="checkbox" id="trk-enabled" /></label>
+                <button id="btn-tracker-edit-points" class="btn btn-sm">Edit Points</button>
+              </div>
+              <h3>Gate A</h3>
+              <div class="gate-grid">
+                Ax <input id="trk-ax" type="number" /> Ay <input id="trk-ay" type="number" />
+                Bx <input id="trk-bx" type="number" /> By <input id="trk-by" type="number" />
+                Threshold <input id="trk-thresh" type="number" value="128" />
+                Hysteresis <input id="trk-hyst" type="number" value="10" />
+                <label><input type="checkbox" id="trk-inv" /> Inverted</label>
+              </div>
+              <h3>Edge Action</h3>
+              <div class="gate-grid">
+                On <select id="trk-edge"><option>rising</option><option>falling</option><option>both</option></select>
+                Run script <select id="trk-script"></select>
+                <label><input type="checkbox" id="trk-act-enabled" checked /> Enabled</label>
+              </div>
+              <canvas id="trk-history" width="380" height="80"></canvas>
+              <div id="tracker-buttons">
+                <button id="btn-tracker-save" class="btn">Save</button>
+                <button id="btn-tracker-reset" class="btn">Reset edge state</button>
+                <button id="btn-tracker-delete" class="btn btn-stop">Delete</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+          <div class="mini-pane" data-pane="pumps">
+            <fieldset class="groupbox">
+              <legend>Pumps</legend>
+              <div id="pump-controls"></div>
+            </fieldset>
+          </div>
+
+          <div class="mini-pane" data-pane="recording">
+          <fieldset class="groupbox">
+            <legend>Recording</legend>
+            <div class="rec-row">
+              <label for="rec-location">Save Location</label>
+              <input id="rec-location" placeholder="foo.avi (saved under recordings/)" />
+            </div>
+            <div class="rec-row">
+              <label for="rec-fps">Target FPS</label>
+              <input id="rec-fps" type="number" value="30" min="1" max="120" />
+            </div>
+            <div class="rec-row">
+              <label for="rec-compress">NVENC compress (noise-optimized)</label>
+              <input id="rec-compress" type="checkbox" />
+            </div>
+            <div class="rec-row"><span class="subtle">Saves to .mkv — raw = lossless FFV1</span></div>
+            <div id="rec-buttons">
+              <button id="btn-record" class="btn">Record</button>
+              <button id="btn-stop-record" class="btn" disabled>Stop</button>
+              <a id="btn-screenshot" class="btn" href="/api/screenshot" target="_blank">Screenshot</a>
+            </div>
+          </fieldset>
+          </div><!-- /recording pane -->
+
+          <div class="mini-pane" data-pane="stage">
+            <fieldset class="groupbox">
+              <legend>Stage Controls</legend>
+              <div id="stage-controls"></div>
+            </fieldset>
+          </div>
+        </div><!-- /mini-panes -->
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-scripts" class="tab-page">
+    <div id="scripts-layout">
+      <div id="scripts-list-pane">
+        <div class="pane-header">Scripts
+          <button id="btn-new-script" class="btn btn-sm">+ New</button>
+        </div>
+        <ul id="scripts-list"></ul>
+      </div>
+      <div id="scripts-editor-pane">
+        <input id="script-name" placeholder="script name" />
+        <textarea id="script-editor" spellcheck="false" placeholder='[{"set_pressure": {"channel": 1, "pressure": 100}}, {"wait": 500}]'></textarea>
+        <div id="script-msg" class="msg"></div>
+        <div id="script-buttons">
+          <button id="btn-script-save" class="btn">Save</button>
+          <button id="btn-script-run" class="btn btn-go">Run</button>
+          <button id="btn-script-stop" class="btn btn-stop">Stop</button>
+          <button id="btn-script-delete" class="btn btn-stop">Delete</button>
+          <span id="script-status"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-config" class="tab-page">
+    <div id="config-layout">
+      <div id="config-toolbar">
+        <div class="pane-header">config.json</div>
+        <button id="btn-config-mode" class="btn btn-sm">Advanced (raw JSON)</button>
+      </div>
+      <div id="config-form"></div>
+      <textarea id="config-editor" spellcheck="false" style="display:none"></textarea>
+      <div id="config-buttons">
+        <button id="btn-config-apply" class="btn btn-go">Apply</button>
+        <button id="btn-config-save" class="btn">Save config</button>
+        <button id="btn-config-reload" class="btn">Reload</button>
+        <span id="config-status" class="msg"></span>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="toast-holder"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

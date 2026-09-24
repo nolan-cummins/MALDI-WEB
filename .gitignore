@@ -1,0 +1,25 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- Runtime state ---
+config.json
+trackers.json
+logs/
+session_*.jsonl
+
+# --- Output data ---
+recordings/
+scripts/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+plans/
+logs/
