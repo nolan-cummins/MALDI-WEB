@@ -308,6 +308,15 @@ def _start_configured_source():
         _camera_thread.start()
 
 
+@app.get("/api/recordings")
+async def list_recordings():
+    """List loadable video files under recordings/ (for test playback)."""
+    RECORDINGS_DIR.mkdir(exist_ok=True)
+    exts = {".mkv", ".mp4", ".avi", ".mov"}
+    return sorted(str(p.relative_to(ROOT)) for p in RECORDINGS_DIR.iterdir()
+                  if p.is_file() and p.suffix.lower() in exts)
+
+
 @app.post("/api/camera/start")
 async def camera_start(filepath: str = Query(None)):
     _stop_camera_sources()

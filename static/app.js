@@ -881,7 +881,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // ── config (simple form + advanced raw JSON) ─────────────
   let configAdvanced = false;
   const CFG_FORM = [
-    { key: "sim", label: "Simulation mode", type: "bool", hint: "Applies immediately via Apply" },
+    { key: "sim", label: "Simulation mode", type: "bool" },
     { key: "camera.exposure", label: "Camera Exposure", type: "num", min: 1, max: 100000 },
     { key: "camera.gain", label: "Camera Gain", type: "num", min: 0, max: 100 },
     { key: "camera.width", label: "Camera Width", type: "num", min: 64, max: 4096 },
@@ -930,8 +930,25 @@ $("btn-tracker-save").addEventListener("click", async () => {
       els.configEditor.value = JSON.stringify(cfgCache, null, 2);
       renderConfigForm();
       setMsg(els.configStatus, "");
+      // populate video-load dropdown (recordings/ test playback)
+      try {
+        const vids = await api("GET", "/api/recordings");
+        const sel = $("cfg-video-select");
+        sel.innerHTML = `<option value="">— Load a recording —</option>` +
+          vids.map(v => `<option value="${v}">${v}</option>`).join("");
+      } catch { /* non-fatal */ }
     } catch (e) { setMsg(els.configStatus, e.message, "err"); }
   }
+
+  $("btn-load-video").addEventListener("click", async () => {
+    const p = $("cfg-video-select").value;
+    if (!p) return setMsg(els.configStatus, "Select a video first", "err");
+    try {
+      await api("POST", `/api/camera/start?filepath=${encodeURIComponent(p)}`);
+      setMsg(els.configStatus, `Loaded ${p}`, "ok");  // sim badge updates on next /api/state poll
+      setMsg(els.configStatus, `Loaded ${p}`, "ok");
+    } catch (e) { setMsg(els.configStatus, e.message, "err"); }
+  });
 
   $("btn-config-mode").addEventListener("click", () => {
     configAdvanced = !configAdvanced;
