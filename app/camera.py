@@ -193,20 +193,30 @@ class VideoLoader(threading.Thread):
             self.cap.release()
             return
         self.running = True
-        frame_time = 1.0 / self.fps
+        frame_time = 1.0 / max(self.fps, 1)
+        start = time.monotonic()
+        frame_idx = 0
         with state_lock:
             state.devices.camera = "video"
             state.fps = self.fps
         while self.running and not self._stop_evt.is_set():
             if self.paused:
                 time.sleep(0.1)
+                start = time.monotonic() - frame_idx * frame_time  # keep pace
                 continue
             ret, frame = self.cap.read()
             if not ret:
                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                frame_idx = 0
+                start = time.monotonic()
                 continue
             ingest_frame(frame)
-            time.sleep(frame_time)
+            frame_idx += 1
+            # absolute-deadline pacing: decode time doesn't slow the rate
+            deadline = start + frame_idx * frame_time
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
         if self.cap:
             self.cap.release()
 

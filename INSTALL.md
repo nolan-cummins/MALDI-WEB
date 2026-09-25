@@ -1,23 +1,40 @@
-# Installing MALDI-WEB on a new machine (Windows example)
+# Installing MALDI-WEB on a new machine
 
-## 1. Python
-Install **Python 3.11+** from python.org. During setup check **"Add Python to PATH"**.
+## 1. Install uv (the only tool you need)
+- **Windows:** `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`
+- **Linux/macOS:** `curl -LsSf https://astral.sh/uv/install.sh | sh`
 
-```powershell
-python --version
-```
+uv manages its own Python — no separate Python install needed.
 
 ## 2. Get the code
-Copy the `MALDI-WEB` folder to the machine (or `git clone` your repo), open a terminal in it:
-
-```powershell
-cd C:\path\to\MALDI-WEB
-python -m venv .venv
-.\.venv\Scripts\activate
-pip install fastapi "uvicorn[standard]" opencv-python numpy pyserial
+```bash
+git clone <repo-url> MALDI-WEB
+cd MALDI-WEB
 ```
 
-## 3. FFmpeg (video recording)
+## 3. Set up the environment and run
+```bash
+uv sync                      # creates .venv + installs everything from uv.lock
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+Open http://localhost:8000
+
+**Note for cloud-synced / network folders** (rclone, Google Drive, Dropbox...):
+venvs need real symlinks, which those mounts don't support. Put the venv on
+local disk instead:
+```bash
+UV_PROJECT_ENVIRONMENT=~/.venvs/maldi-web uv sync
+UV_PROJECT_ENVIRONMENT=~/.venvs/maldi-web uv run uvicorn app.main:app
+```
+
+## 4. Basler camera (pypylon)
+`pypylon` is installed automatically by `uv sync` (self-contained wheel — no
+pylon SDK needed just to import). To actually grab from a Basler camera you
+still need the **pylon Camera Software Suite** (drivers/runtime) from
+baslerweb.com installed on the machine. Without it the app runs fine on
+video/sim sources and reports the camera as unavailable.
+
+## 5. FFmpeg (video recording)
 Download a Windows build from gyan.dev or BtbN (ffmpeg.org → download → "ffmpeg-release-essentials"), unzip, and either:
 - add its `bin` folder to PATH, **or**
 - place `ffmpeg.exe` next to the app.
@@ -25,17 +42,7 @@ Download a Windows build from gyan.dev or BtbN (ffmpeg.org → download → "ffm
 Verify: `ffmpeg -version`. Recording falls back gracefully without it, but you want it.
 (NVENC compression additionally needs an NVIDIA GPU; without one it auto-falls back to software x264.)
 
-## 4. Basler camera (pypylon)
-1. Install the **Basler pylon Camera Software Suite** (Windows) from baslerweb.com — this installs the drivers and runtime.
-2. In the same pylon installer (or afterwards) install the **python bindings** / or:
-```powershell
-pip install pypylon
-```
-3. Verify: `python -c "import pypylon; print('ok')"` and open **ppyln Viewer** once to confirm the camera works.
-
-Without pylon the app still runs (sim mode + honest `fallback` statuses).
-
-## 5. Fluigent pumps (SDK — bundled, no install)
+## 6. Fluigent pumps (SDK — bundled, no install)
 The Fluigent SDK is **bundled with the app** at `tools/Fluigent/` — this is a
 Python-3–fixed copy of the SDK 23.0.0 (the upstream/PyPI package is Python 2
 and does **not** work; never `pip install` a Fluigent package). The app loads
@@ -50,14 +57,12 @@ Verify: `python -c "import Fluigent.SDK as S; print(S.__version__)"` → 23.0.0
 
 The app already uses it (guarded import) — when present, pumps show `connected`; otherwise `fallback-sim`.
 
-## 6. Arduino stage
-`pyserial` (installed above) is all that's needed. Plug the Arduino in, and the app auto-detects COM ports matching Arduino/CH340/CP210/FTDI at 115200 baud.
+## 7. Arduino stage
+`pyserial` (installed by `uv sync`) is all that's needed. Plug the Arduino in, and the app auto-detects COM ports matching Arduino/CH340/CP210/FTDI at 115200 baud.
 
-## 7. Run
-```powershell
-cd C:\path\to\MALDI-WEB
-.\.venv\Scripts\activate
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8765
+## 8. Run
+```bash
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
 ```
 Open http://localhost:8765. For other machines on the LAN use the host PC's IP.
 
@@ -65,8 +70,7 @@ Open http://localhost:8765. For other machines on the LAN use the host PC's IP.
 ```bat
 @echo off
 cd /d C:\path\to\MALDI-WEB
-call .venv\Scripts\activate
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8765
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
 pause
 ```
 

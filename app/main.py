@@ -45,6 +45,18 @@ _video_saver = VideoSaver()
 _watchdog = DeviceWatchdog()
 _session_logger: SessionLogger | None = None
 _main_loop: asyncio.AbstractEventLoop | None = None
+_script_cache: dict[str, tuple[float, list[dict]]] = {}
+_SCRIPT_CACHE_TTL = 5.0
+
+def _load_script_cached(name):
+    """Load a script without doing filesystem I/O on the event loop."""
+    now = time.monotonic()
+    cached = _script_cache.get(name)
+    if cached and now - cached[0] < _SCRIPT_CACHE_TTL:
+        return cached[1]
+    commands = load_script(SCRIPTS_DIR, name)
+    _script_cache[name] = (now, commands)
+    return commands
 
 def _load_config():
     try:
@@ -690,7 +702,7 @@ async def stream_mjpeg():
             return
         try:
             q.put_nowait(jpg.tobytes())
-        except asyncio.QueueFull:
+        except _queue.Full:
             pass
 
     async def _gen():
@@ -877,7 +889,8 @@ def _on_frame_produced(frame):
             results = _tracker_engine.process(frame)
             for r in results:
                 if r.edge_event:
-                    _main_loop.call_soon_threadsafe(_handle_edge_event, r)
+                    _main_loop.call_soon_threadsafe(
+                        lambda result=r: asyncio.create_task(_handle_edge_event(result)))
     except Exception:
         import traceback; traceback.print_exc()
 
@@ -893,8 +906,8 @@ def _frame_to_record_gray(frame):
         return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)  # 16-bit gray
 
-def _handle_edge_event(result):
-    """Run enabled script actions on matching edge events."""
+async def _handle_edge_event(result):
+    """Run enabled script actions without blocking the UI/event loop."""
     tracker = _tracker_engine.get_tracker(result.tracker_name)
     if not tracker:
         return
@@ -904,16 +917,19 @@ def _handle_edge_event(result):
         tracker.last_action = f"{result.edge_event}:{action.target}:{action.command}"
         if action.target == "script":
             try:
-                commands = load_script(SCRIPTS_DIR, action.command)
+                if _script_engine.running:
+                    continue
+                commands = await asyncio.to_thread(_load_script_cached, action.command)
                 task = asyncio.create_task(_script_engine.run(commands))
                 if not hasattr(app, "_bg_tasks"):
                     app._bg_tasks = set()
                 app._bg_tasks.add(task)
                 task.add_done_callback(app._bg_tasks.discard)
                 if _session_logger:
-                    _session_logger.log_event("tracker_edge", {
-                        "tracker": result.tracker_name, "edge": result.edge_event,
-                        "script": action.command})
+                    await asyncio.to_thread(
+                        _session_logger.log_event, "tracker_edge", {
+                            "tracker": result.tracker_name, "edge": result.edge_event,
+                            "script": action.command})
             except Exception as e:
                 print(f"[trackers] edge action error: {e}")
 

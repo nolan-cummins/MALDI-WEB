@@ -35,6 +35,8 @@ class AppState:
     watchdog: dict = field(default_factory=dict)
     worker_ticks: int = 0
     worker_rec_attempts: int = 0
+    frame_w: int = 0
+    frame_h: int = 0
 
     def to_json(self) -> str:
         d = {
@@ -55,6 +57,8 @@ class AppState:
             "watchdog": self.watchdog,
             "worker_ticks": self.worker_ticks,
             "rec_attempts": self.worker_rec_attempts,
+            "frame_w": self.frame_w,
+            "frame_h": self.frame_h,
         }
         return json.dumps(d)
 
@@ -130,6 +134,8 @@ def update_latest_frame(frame_bgr):
     global _latest_frame
     with _latest_frame_lock:
         _latest_frame = frame_bgr.copy() if frame_bgr is not None else None
+    if frame_bgr is not None:
+        state.frame_w, state.frame_h = frame_bgr.shape[1], frame_bgr.shape[0]
 
 def broadcast_frame(frame_bgr):
     """Push frame JPEG to all registered WS client queues. Drop if queue full."""

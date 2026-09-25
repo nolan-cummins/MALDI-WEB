@@ -57,9 +57,9 @@ class LineGate:
     def intensity_profile(self, frame_gray):
         pixels=self._get_pixels(); h,w=frame_gray.shape[:2]
         return np.array([float(frame_gray[y,x]) if 0<=x<w and 0<=y<h else 0.0 for x,y in pixels])
-    def median_intensity(self, frame_gray):
+    def mean_intensity(self, frame_gray):
         profile=self.intensity_profile(frame_gray)
-        return float(np.median(profile)) if len(profile)>0 else 0.0
+        return float(np.mean(profile)) if len(profile)>0 else 0.0
     def is_active(self, median):
         if self.hysteresis<=0:
             return median<self.threshold if self.inverted else median>self.threshold
@@ -91,8 +91,8 @@ class ChannelTracker:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if len(frame_bgr.shape)==3 else frame_bgr
         gate_a = self.gates[0] if self.gates else None
         gate_b = self.gates[1] if len(self.gates)>1 else None
-        intensity_a = gate_a.median_intensity(gray) if gate_a else 0.0
-        intensity_b = gate_b.median_intensity(gray) if gate_b else None
+        intensity_a = gate_a.mean_intensity(gray) if gate_a else 0.0
+        intensity_b = gate_b.mean_intensity(gray) if gate_b else None
         if gate_a: active = gate_a.is_active(intensity_a); edge_event = gate_a.detect_edge(active)
         else: active = False; edge_event = None
         self._intensity_history.append(intensity_a)

@@ -3,11 +3,12 @@ name = "maldi-web"
 version = "0.1.0"
 description = "Web-based MALDI droplet control system"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
-    "opencv-python>=4.9.0",
+    "opencv-python-headless>=4.9.0; sys_platform == 'linux'",
+    "opencv-python>=4.9.0; sys_platform != 'linux'",
     "numpy>=1.26.0",
     "pyserial>=3.5",
     "pypylon>=26.1.0",

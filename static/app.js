@@ -87,6 +87,8 @@
   }
 
   function updateUI(st) {
+    frameDims.w = st.frame_w || 0;
+    frameDims.h = st.frame_h || 0;
     els.simBadge.style.display = st.sim ? "inline" : "none";
     els.fpsVal.textContent = st.fps;
     els.droppedVal.textContent = st.frames_dropped;
@@ -661,7 +663,16 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // Modes: null | "gate" (click 2 pts) | "roi" (drag rect)
   let drawMode = null, gatePts = [], roiDrag = null;
   let gateEditName = null, lastMouse = [0, 0], histRoi = null;
+  // true full-resolution frame dims (state WS); the JPEG stream is downscaled,
+  // so all gate/ROI coordinates must map to full-res frame pixels.
+  const frameDims = { w: 0, h: 0 };
   const canvas = els.drawCanvas;
+
+  function streamDims() {
+    const img = $("stream");
+    return { w: frameDims.w || img.naturalWidth || 1,
+             h: frameDims.h || img.naturalHeight || 1 };
+  }
 
   function syncCanvasSize() {
     const img = $("stream");
@@ -671,9 +682,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
   window.addEventListener("resize", syncCanvasSize);
 
   function canvasToFrame(x, y) {
+    const d = streamDims();
     const img = $("stream");
-    return [Math.round(x * img.naturalWidth / img.clientWidth),
-            Math.round(y * img.naturalHeight / img.clientHeight)];
+    return [Math.round(x * d.w / img.clientWidth),
+            Math.round(y * d.h / img.clientHeight)];
   }
   function canvasPos(e) {
     const r = canvas.getBoundingClientRect();
@@ -685,8 +697,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
     syncCanvasSize();
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const img = $("stream");
-    const dx = canvas.width / (img.naturalWidth || 1), dy = canvas.height / (img.naturalHeight || 1);
+    const d = streamDims();
+    const dx = canvas.width / d.w, dy = canvas.height / d.h;
     // existing gates: red untriggered, green when triggered
     ctx.lineWidth = 2; ctx.font = "12px monospace";
     trackersCache.forEach(t => {
@@ -746,7 +758,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     lastMouse = canvasPos(e);
     if (drawMode === "roi" && roiDrag) roiDrag.cur = lastMouse;
     if (gateDrag) {
-      const dy = (lastMouse[1] - gateDrag.y0) / (canvas.height / ($("stream").naturalHeight || 1));
+      const dy = (lastMouse[1] - gateDrag.y0) / (canvas.height / (streamDims().h || 1));
       gateDrag.t.gates[0].point_a[1] = Math.round(gateDrag.paY + dy);
       gateDrag.t.gates[0].point_b[1] = Math.round(gateDrag.pbY + dy);
       redrawCanvas();
@@ -1019,8 +1031,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   function hitGate(x, y) {
-    const img = $("stream");
-    const dx = canvas.width / (img.naturalWidth || 1), dy = canvas.height / (img.naturalHeight || 1);
+    const d = streamDims();
+    const dx = canvas.width / d.w, dy = canvas.height / d.h;
     for (const t of trackersCache) {
       if (!t.gates || !t.gates.length) continue;
       const g = t.gates[0];
