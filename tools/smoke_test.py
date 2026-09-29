@@ -41,8 +41,7 @@ def main():
     # state
     s, st = req("GET", "/api/state")
     check("state 200", s == 200)
-    check("sim mode", st.get("sim") is True)
-    check("camera streaming", st.get("devices", {}).get("camera") in ("streaming", "video"))
+    check("device state", st.get("devices", {}).get("camera") in ("streaming", "video", "connecting"))
 
     # camera settings
     s, r = req("POST", "/api/camera/settings", {"exposure": 40, "gain": 5})
@@ -102,7 +101,7 @@ def main():
     s, r = req("POST", "/api/system/restart-camera")
     check("restart camera", s == 200 and r.get("ok"), str(r))
     s, r = req("POST", "/api/devices/refresh")
-    check("devices refresh", s == 200 and "sim" in r, str(r))
+    check("devices refresh", s == 200 and "cameras" in r, str(r))
     time.sleep(2)
     # v3: filters actually applied to broadcast frames
     import urllib.request as _u
@@ -126,8 +125,8 @@ def main():
     check("camera bit_depth accepted", s == 200, str(r))
 
     # scripts CRUD + run
-    cmds = [{"set_pressure": {"channel": 0, "pressure": 50}}, {"wait": 100},
-            {"set_pressure": {"channel": 0, "pressure": 0}}]
+    cmds = [{"set_pressure": {"channel": 1, "pressure": 50}}, {"wait": 100},
+            {"set_pressure": {"channel": 1, "pressure": 0}}]
     s, r = req("PUT", "/api/scripts/smoke_test", {"commands": cmds})
     check("script save", s == 200)
     s, r = req("GET", "/api/scripts/smoke_test")

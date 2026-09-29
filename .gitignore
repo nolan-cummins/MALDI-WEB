@@ -15,6 +15,16 @@ session_*.jsonl
 recordings/
 scripts/
 
+# --- Tooling caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Scratch ---
+x
+x/
+*.tar.gz
+
 # --- IDE / OS ---
 .vscode/
 .idea/
@@ -22,4 +32,3 @@ scripts/
 Thumbs.db
 
 plans/
-logs/
