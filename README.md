@@ -1,9 +1,8 @@
 # MALDI-WEB
 <img width="2553" height="1228" alt="image" src="https://github.com/user-attachments/assets/ed1a44e5-09e5-444e-bb8a-3de8c0994221" />
 
-FastAPI + vanilla JS port of the Qt-based MALDI controller: Basler camera,
+FastAPI + vanilla JS MALDI controller: Basler camera,
 Fluigent pumps, Arduino XYZ stage, JSON scripts, channel trackers, recording.
-The original Qt app lives in `../MALDI` (read-only reference).
 
 ## Install
 
