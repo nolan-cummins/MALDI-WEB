@@ -6,19 +6,85 @@
 <title>MALDI-WEB</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
+<!-- Phase 9: script editor. CodeMirror 5, vendored — JSON comes from the
+     javascript mode (it registers application/json), lint supplies the
+     red-underline gutter. Loaded before app.js so the editor can fall back to
+     the plain textarea if any of it fails to load. -->
+<link rel="stylesheet" href="/static/vendor/codemirror/codemirror.min.css">
+<link rel="stylesheet" href="/static/vendor/codemirror/addon/lint/lint.min.css">
+<link rel="stylesheet" href="/static/vendor/codemirror/addon/hint/show-hint.min.css">
 </head>
 <body>
+<!-- Icon sprite: referenced by <use href="#icon-..."> so the transport buttons
+     swap between play/pause/restart/camera without text labels. -->
+<svg class="svg-sprite" aria-hidden="true" focusable="false" width="0" height="0">
+  <symbol id="icon-play" viewBox="0 0 24 24">
+    <path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor"/>
+  </symbol>
+  <symbol id="icon-pause" viewBox="0 0 24 24">
+    <path d="M7 5h3.2v14H7zM13.8 5H17v14h-3.2z" fill="currentColor"/>
+  </symbol>
+  <!-- Symmetric circular arrow: arc centred on (12,12), arrowhead at 12 o'clock. -->
+  <symbol id="icon-restart" viewBox="0 0 24 24">
+    <path d="M12 4.6a7.4 7.4 0 1 0 7.4 7.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    <path d="M12 1.4 8.3 5.6h7.4L12 1.4z" fill="currentColor"/>
+  </symbol>
+  <!-- P13: 10 teeth, generated on a 24-unit grid centred at (12,12). The old
+       path was hand-written and its hole sat 3px below the shape's centre, so
+       the gear read as off-centre in its button. Every point here has a mirror
+       at 180 deg, so the bounding-box centre IS the centre by construction. -->
+  <symbol id="icon-gear" viewBox="0 0 24 24">
+    <path fill="currentColor" fill-rule="evenodd" d="M9.404 4.011L10.279 1.135L13.721 1.135L14.596 4.011L14.596 4.011L16.994 2.199L19.778 4.222L18.796 7.063L18.796 7.063L21.801 7.006L22.865 10.279L20.4 12L20.4 12L22.865 13.721L21.801 16.994L18.796 16.937L18.796 16.937L19.778 19.778L16.994 21.801L14.596 19.989L14.596 19.989L13.721 22.865L10.279 22.865L9.404 19.989L9.404 19.989L7.006 21.801L4.222 19.778L5.204 16.937L5.204 16.937L2.199 16.994L1.135 13.721L3.6 12L3.6 12L1.135 10.279L2.199 7.006L5.204 7.063L5.204 7.063L4.222 4.222L7.006 2.199L9.404 4.011ZM7.6 12a4.4 4.4 0 0 1 8.8 0a4.4 4.4 0 0 1 -8.8 0z"/>
+  </symbol>
+  <symbol id="icon-camera" viewBox="0 0 24 24">
+    <path d="M9 4.5 7.8 6H4.5A1.5 1.5 0 0 0 3 7.5v11A1.5 1.5 0 0 0 4.5 20h15a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 19.5 6h-3.2L15 4.5H9zm3 4.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z" fill="currentColor"/>
+  </symbol>
+  <!-- P15 icons. Drawn on the same 24-unit grid as the rest, stroke-based and
+       centred, so they sit optically level with the gear. -->
+  <symbol id="icon-close" viewBox="0 0 24 24">
+    <path d="M6 6 18 18M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round"/>
+  </symbol>
+  <symbol id="icon-chevron-down" viewBox="0 0 24 24">
+    <path d="M6 9.5 12 15.5 18 9.5" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="icon-chevron-up" viewBox="0 0 24 24">
+    <path d="M6 14.5 12 8.5 18 14.5" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="icon-terminal" viewBox="0 0 24 24">
+    <path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 17V7A1.5 1.5 0 0 1 5 5.5z"
+          fill="none" stroke="currentColor" stroke-width="1.8"/>
+    <path d="M7 10 9.5 12 7 14M11.5 14.5H16" fill="none" stroke="currentColor"
+          stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="icon-folder" viewBox="0 0 24 24">
+    <path d="M3.5 6.5h5l2 2.5h10v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z"
+          fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="icon-fullscreen" viewBox="0 0 24 24">
+    <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none"
+          stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="icon-fullscreen-exit" viewBox="0 0 24 24">
+    <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none"
+          stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+</svg>
 <div id="app">
   <header>
-    <h1>MALDI-WEB <span id="sim-badge" class="badge badge-sim">SIM</span></h1>
+    <h1>MALDI-WEB</h1>
     <div id="rec-indicator" class="badge badge-rec" style="display:none">● REC</div>
     <div id="device-status"></div>
-    <button id="btn-restart-all" class="btn btn-sm" title="Re-detect and restart all devices (camera, pumps, stage)">⟲ Restart</button>
+    <button id="btn-restart-all" class="btn btn-sm" title="Re-detect and restart all devices (camera, pumps, stage)">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-restart"/></svg>
+    </button>
   </header>
   <nav id="tabs">
     <button class="tab active" data-tab="control">Control</button>
     <button class="tab" data-tab="scripts">Scripts</button>
-    <button class="tab" data-tab="config">Config</button>
+    <button class="tab" data-tab="console">Console</button>
   </nav>
 
   <!-- ══ Control view (Qt mainwindow parity) ══ -->
@@ -29,22 +95,58 @@
         <div id="stream-container" tabindex="0">
           <div id="zoomer">
             <img id="stream" alt="Camera stream">
-            <canvas id="draw-canvas"></canvas>
           </div>
+          <canvas id="draw-canvas"></canvas>
           <div id="stream-overlay">
             <span id="ov-fps">FPS: 0</span>
             <span id="ov-rec" class="ov-rec-dot" style="display:none"></span>
             <span id="ov-elapsed" style="display:none"></span>
+          </div>
+          <!-- P19: the camera's controls live HERE, in the overlay bar. They were
+               duplicated from the Camera pane, which meant two copies to keep in
+               step; the pane now keeps only "Refresh Camera". The ids are
+               unchanged from the pane's originals, so every existing check and
+               handler still points at the same element. -->
+          <div id="cam-bar" aria-label="Camera controls">
+            <div id="cam-bar-inner">
+              <select id="video-select" aria-label="Recording" title="Recording"><option value="">Load recording…</option></select>
+              <button id="btn-load-video" class="btn btn-sm" title="Load the selected recording">Load</button>
+              <span class="cam-bar-sep" role="separator"></span>
+              <button id="btn-video-toggle" class="btn-icon" title="Pause" aria-label="Pause">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pause"/></svg>
+              </button>
+              <button id="btn-video-restart" class="btn-icon" title="Restart clip" aria-label="Restart clip">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-restart"/></svg>
+              </button>
+              <button id="btn-camera-live" class="btn-icon" title="Return to live camera" aria-label="Return to live camera">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-camera"/></svg>
+              </button>
+              <span class="cam-bar-sep" role="separator"></span>
+              <span id="transport-position" class="subtle nowrap" title="Frame / total · elapsed">—</span>
+              <span id="transport-status" class="subtle nowrap"></span>
+              <select id="video-speed" aria-label="Playback speed" title="Playback speed">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+              </select>
+              <button id="btn-cam-fullscreen" class="btn-icon" title="Fullscreen" aria-label="Fullscreen">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-fullscreen"/></svg>
+              </button>
+            </div>
           </div>
         </div>
         <div id="stream-bar">
           <span id="fps-display">FPS: <span id="fps-val">0</span></span>
           <span id="dropped-display">Dropped: <span id="dropped-val">0</span></span>
           <span id="record-status"></span>
-          <button id="btn-refresh-devices" class="btn btn-sm" title="Force device re-detection">⟲ Refresh Devices</button>
-          <span id="key-hints" class="subtle">Click stream, then: W/A/S/D move · Space z+ · Shift z− · wheel zoom</span>
+          <span id="key-hints" class="subtle">Click stream, then: W/A/S/D move · Space z+ · Shift z− · wheel zoom · hold Ctrl to pan while placing a gate · Esc cancels</span>
         </div>
       </div>
+
+      <div id="cam-splitter" role="separator" aria-orientation="vertical" tabindex="0"
+           aria-label="Resize camera and control panel" title="Drag to resize · arrow keys to nudge"></div>
 
       <div id="right-column">
         <div id="mini-tabs">
@@ -59,6 +161,9 @@
         <div class="mini-pane active" data-pane="camera">
           <fieldset class="groupbox">
             <legend>Camera Controls <span id="cam-device" class="subtle"></span></legend>
+            <div class="transport" id="transport">
+              <button id="btn-restart-camera" class="btn btn-sm nowrap" title="Re-detect camera source">Refresh Camera</button>
+            </div>
             <div class="cam-row" data-setting="exposure">
               <label>Exposure</label>
               <input type="range" min="1" max="1000" value="20" class="cam-slider">
@@ -87,14 +192,25 @@
               <label>Bit Depth</label>
               <select id="cam-bitdepth"><option value="8">8-bit</option><option value="12">12-bit</option></select>
               <button id="btn-bd-apply" class="btn btn-sm">Apply</button>
-              <span></span>
-              <button id="btn-restart-camera" class="btn btn-sm" title="Re-detect camera source">Refresh Camera</button>
             </div>
             <span id="cam-status" class="msg"></span>
           </fieldset>
         </div>
 
         <div class="mini-pane" data-pane="filters">
+          <!-- P20: ROI buttons first and outside every group. They used to live
+               inside the Histogram box, which was fine when three filters
+               consulted the ROI; now nine filters can, so it is a panel-level
+               control rather than a histogram one. -->
+          <fieldset class="groupbox">
+            <legend>Region of Interest</legend>
+            <div id="hist-buttons">
+              <button id="btn-hist-roi" class="btn">Set ROI</button>
+              <button id="btn-hist-clear" class="btn">Clear ROI</button>
+              <span id="roi-state" class="subtle nowrap" title="Filters set to ROI apply only inside this box">No ROI</span>
+            </div>
+            <p class="hint subtle">The ROI bounds which filters can be limited to. Without one, every filter applies to the whole frame.</p>
+          </fieldset>
           <fieldset class="groupbox">
             <legend>Filter Order</legend>
             <ul id="filter-order" class="dnd-list"></ul>
@@ -102,31 +218,31 @@
           <fieldset class="groupbox">
             <legend>Filters</legend>
             <div id="filter-cards"></div>
-          </fieldset>
-          <fieldset class="groupbox">
-            <legend>Histogram</legend>
-            <div id="hist-buttons">
-              <button id="btn-hist-roi" class="btn">Set Histogram ROI</button>
-              <button id="btn-hist-clear" class="btn">Clear ROI</button>
-            </div>
-            <canvas id="hist-canvas" width="380" height="90"></canvas>
-            <div id="hist-rows">
-              <label>Min <input id="hist-min" type="number" min="0" max="254" value="0" /></label>
-              <label>Max <input id="hist-max" type="number" min="1" max="255" value="255" /></label>
-              <label><input id="hist-mask-enable" type="checkbox" /> Apply Range Mask</label>
-              <label><input id="hist-log" type="checkbox" /> Log Transform</label>
-            </div>
-            <div id="fd-row">
-              <label><input id="fd-enable" type="checkbox" /> Frame Diff</label>
-              D <input id="fd-delta" type="number" min="1" max="30" value="1" style="width:56px" />
-              T <input id="fd-thresh" type="number" min="0" max="255" value="30" style="width:56px" />
-            </div>
-            <span id="hist-status" class="msg"></span>
+            <!-- P24: the histogram plot is mounted INSIDE the Histogram Mask card
+                 (see mountHistogramInCard), so it sits directly under the Min/Max
+                 inputs that own it. It used to be its own collapsible section
+                 below the cards, with a +/- header, its own Min/Max spin boxes and
+                 an "Apply Range Mask" checkbox — three controls for one filter,
+                 free to disagree with each other and with the card.
+
+                 Nothing lives here: the card is rebuilt wholesale by
+                 renderFilters() on every state change, so anything declared here
+                 would be destroyed on the first redraw. The canvas element is
+                 created once and re-parented into the card each time. -->
           </fieldset>
         </div>
 
         <div class="mini-pane" data-pane="trackers">
-          <div class="pane-header">Trackers <button id="btn-tracker-add" class="btn btn-sm">+ Add</button></div>
+          <div class="pane-header">
+            Trackers
+            <div class="add-wrap">
+              <button id="btn-tracker-add" class="btn btn-sm" aria-haspopup="true" aria-expanded="false">+ Add ▾</button>
+              <div id="tracker-add-menu" class="dropdown" role="menu" hidden>
+                <button role="menuitem" data-new-tracker="gate">Line gate<span>one line across the channel</span></button>
+                <button role="menuitem" data-new-tracker="array">Array<span>start + end gates along the channel</span></button>
+              </div>
+            </div>
+          </div>
           <ul id="trackers-list"></ul>
           <div id="tracker-editor-pane">
             <div id="tracker-editor-empty">Select or add a tracker. Gate: click two points on the stream.</div>
@@ -136,21 +252,46 @@
                 <label>Enabled <input type="checkbox" id="trk-enabled" /></label>
                 <button id="btn-tracker-edit-points" class="btn btn-sm">Edit Points</button>
               </div>
-              <h3>Gate A</h3>
-              <div class="gate-grid">
+              <div id="trk-line-fields" class="gate-grid">
                 Ax <input id="trk-ax" type="number" /> Ay <input id="trk-ay" type="number" />
                 Bx <input id="trk-bx" type="number" /> By <input id="trk-by" type="number" />
+                <button id="btn-trk-fit-gate" class="btn btn-sm"
+                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only — a hand-placed gate (at the needle tip, say) is never moved unless you ask. The channel is detected once and held; only this button re-detects it.">Fit to walls</button>
+              </div>
+              <div id="trk-array-fields" class="array-fields" hidden>
+                <div class="array-gate-row">
+                  <span class="array-gate-tag">Start</span>
+                  <span class="subtle">channel entrance (position 0)</span>
+                  <span class="coords" id="trk-start-a">—</span>
+                  <button id="btn-trk-edit-start" class="btn btn-sm">Redraw</button>
+                </div>
+                <div class="array-gate-row">
+                  <span class="array-gate-tag">End</span>
+                  <span class="subtle">channel exit (position 1)</span>
+                  <span class="coords" id="trk-end-a">—</span>
+                  <button id="btn-trk-edit-end" class="btn btn-sm">Redraw</button>
+                </div>
+                <div class="array-gate-row">
+                  <span class="subtle" style="flex:1" title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted — threshold, edge and save changes deliberately leave the geometry alone.">Held geometry</span>
+                  <button id="btn-trk-recalibrate" class="btn btn-sm"
+                    title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted — threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
+                </div>
+              </div>
+              <div class="gate-grid">
                 Threshold <input id="trk-thresh" type="number" value="128" />
-                Hysteresis <input id="trk-hyst" type="number" value="10" />
                 <label><input type="checkbox" id="trk-inv" /> Inverted</label>
               </div>
+              <p class="hint subtle" id="trk-thresh-hint"></p>
               <h3>Edge Action</h3>
               <div class="gate-grid">
                 On <select id="trk-edge"><option>rising</option><option>falling</option><option>both</option></select>
                 Run script <select id="trk-script"></select>
                 <label><input type="checkbox" id="trk-act-enabled" checked /> Enabled</label>
               </div>
+              <div class="tracker-plot-controls"><label for="trk-window">View</label><input id="trk-window" type="range" min="0.1" max="5" step="0.1" value="1" /><output id="trk-window-value">1.0 s</output></div>
               <canvas id="trk-history" width="380" height="80"></canvas>
+              <div id="trk-edge-counters" class="readout" aria-live="polite"></div>
+              <div id="trk-measurements" class="subtle"></div>
               <div id="tracker-buttons">
                 <button id="btn-tracker-save" class="btn">Save</button>
                 <button id="btn-tracker-reset" class="btn">Reset edge state</button>
@@ -171,18 +312,47 @@
           <fieldset class="groupbox">
             <legend>Recording</legend>
             <div class="rec-row">
-              <label for="rec-location">Save Location</label>
-              <input id="rec-location" placeholder="foo.avi (saved under recordings/)" />
+              <label for="rec-location">Name</label>
+              <input id="rec-location" placeholder="my_experiment (saved as recordings/NAME_timestamp/)" />
             </div>
             <div class="rec-row">
               <label for="rec-fps">Target FPS</label>
               <input id="rec-fps" type="number" value="30" min="1" max="120" />
             </div>
+            <label class="rec-check" title="Always FFV1 lossless. This is the science copy.">
+              <input type="checkbox" id="rec-save-raw" checked />Save raw (unfiltered)</label>
+            <label class="rec-check" title="Burn the histogram ROI rectangle into processed.mkv so the analysis region is visible in the file">
+              <input type="checkbox" id="rec-draw-roi" checked />Draw ROI on processed</label>
+            <div class="pane-header">Encoder (processed.mkv)<span class="subtle">raw.mkv is always FFV1 lossless</span></div>
             <div class="rec-row">
-              <label for="rec-compress">NVENC compress (noise-optimized)</label>
-              <input id="rec-compress" type="checkbox" />
+              <label for="rec-enc">Encoder</label>
+              <select id="rec-enc"></select>
+              <span id="rec-nvenc-note" class="subtle" hidden></span>
             </div>
-            <div class="rec-row"><span class="subtle">Saves to .mkv — raw = lossless FFV1</span></div>
+            <div class="rec-row duo">
+              <label>Preset</label><select id="rec-preset"></select>
+              <label>Tune</label><select id="rec-tune"></select>
+            </div>
+            <div class="rec-row duo">
+              <label>Rate ctrl</label><select id="rec-rc"></select>
+              <label>CQ</label><input id="rec-cq" type="number" min="0" max="51" value="19" />
+            </div>
+            <div class="rec-row duo">
+              <label>GOP</label><input id="rec-gop" type="number" min="0" max="300" value="0" />
+              <label>B-frames</label><input id="rec-bf" type="number" min="0" max="8" value="0" />
+            </div>
+            <div class="rec-row duo">
+              <label>Multipass</label><select id="rec-multipass"></select>
+              <label for="rec-depth">Bit depth</label><select id="rec-depth"></select>
+            </div>
+            <div class="rec-check-row">
+              <label class="rec-check" title="Adaptive quantisation: spends bits on the parts of the frame that need them">
+                <input type="checkbox" id="rec-spatial-aq" checked /> Spatial AQ</label>
+              <label class="rec-check">
+                <input type="checkbox" id="rec-temporal-aq" checked /> Temporal AQ</label>
+              <button id="btn-test-encode" class="btn btn-sm">Test encode</button>
+            </div>
+            <span id="rec-status" class="msg"></span>
             <div id="rec-buttons">
               <button id="btn-record" class="btn">Record</button>
               <button id="btn-stop-record" class="btn" disabled>Stop</button>
@@ -222,29 +392,138 @@
           <span id="script-status"></span>
         </div>
       </div>
+      <aside id="script-palette">
+        <div class="pane-header">Commands</div>
+        <input id="script-palette-filter" type="text" placeholder="Filter" autocomplete="off" />
+        <ul id="script-command-list"></ul>
+        <p class="hint subtle">Click a command to append its example to the script.</p>
+      </aside>
     </div>
   </section>
 
-  <section id="tab-config" class="tab-page">
-    <div id="config-layout">
-      <div id="config-toolbar">
-        <div class="pane-header">config.json</div>
-        <select id="cfg-video-select" class="btn btn-sm" style="max-width:220px"></select>
-        <button id="btn-load-video" class="btn btn-sm">Load video</button>
-        <button id="btn-config-mode" class="btn btn-sm">Advanced (raw JSON)</button>
+  <section id="tab-console" class="tab-page">
+    <div id="console-layout">
+      <div id="console-main">
+        <div id="console-input-row">
+          <input id="console-input" type="text" autocomplete="off" spellcheck="false"
+                 placeholder='set_pressure channel=1 pressure=100   ·   or {"wait": 500}' />
+          <button id="btn-console-run" class="btn btn-go">Run</button>
+        </div>
+        <div id="console-toolbar">
+          <select id="console-filter"><option value="">All categories</option></select>
+          <label><input type="checkbox" id="console-errors" /> Errors only</label>
+          <label><input type="checkbox" id="console-follow" checked /> Follow</label>
+          <button id="btn-console-clear" class="btn btn-sm">Clear</button>
+          <span id="console-status" class="msg"></span>
+        </div>
+        <div id="console-feed" class="console-feed" tabindex="0"></div>
       </div>
-      <div id="config-form"></div>
-      <textarea id="config-editor" spellcheck="false" style="display:none"></textarea>
-      <div id="config-buttons">
-        <button id="btn-config-apply" class="btn btn-go">Apply</button>
-        <button id="btn-config-save" class="btn">Save config</button>
-        <button id="btn-config-reload" class="btn">Reload</button>
-        <span id="config-status" class="msg"></span>
-      </div>
+      <aside id="console-palette">
+        <div class="pane-header">Commands</div>
+        <input id="console-palette-filter" type="text" placeholder="Filter" autocomplete="off" />
+        <ul id="console-command-list"></ul>
+      </aside>
     </div>
   </section>
 </div>
 <div id="toast-holder"></div>
+
+<!-- P15: floating mini console. A second VIEW of the same /ws/console stream
+     (both feeds carry class="console-feed"), so it works from any tab without a
+     second connection. Position is persisted in localStorage. -->
+<!-- P24 vortex stage. Two children: the warp stack (a sliced snapshot the
+     animation plays on) and the real, interactive panel. The stack is a
+     snapshot precisely so the live log is not cloned N times per frame -- the
+     bands are static and only one custom property changes. app.js swaps to the
+     real panel when p reaches 1 and the stack is torn down.
+     It is transparent and permanently click-through: the reference's dimming +
+     backdrop-filter was removed because it blurred the live camera feed, and a
+     full-screen pointer-events:auto layer swallowed every click aimed at the
+     app, so the console could be closed but never used alongside the rest. -->
+<div id="mini-console-stage" hidden>
+  <div id="mini-console-warp" hidden></div>
+  <div id="mini-console" hidden>
+  <div id="mini-console-head" class="mini-console-bar">
+    <span class="mini-console-grip" aria-hidden="true">⠿</span>
+    <strong>Console</strong>
+    <span id="mini-console-count" class="subtle"></span>
+    <button type="button" id="mini-console-collapse" class="btn-icon mini-console-btn"
+            title="Collapse" aria-label="Collapse console">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"/></svg>
+    </button>
+    <button type="button" id="mini-console-close" class="btn-icon mini-console-btn"
+            title="Hide console" aria-label="Hide console">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"/></svg>
+    </button>
+  </div>
+  <div id="mini-console-body">
+    <div id="mini-console-feed" class="console-feed" tabindex="0"></div>
+    <div id="mini-console-input-row">
+      <input id="mini-console-input" type="text" autocomplete="off" spellcheck="false"
+             placeholder='set_pressure channel=1 pressure=100' />
+      <button id="btn-mini-console-run" class="btn btn-go btn-sm">Run</button>
+    </div>
+    <div id="mini-console-msg-row"><span id="mini-console-status" class="msg"></span></div>
+  </div>
+  <!-- P18/P19: four corner grips. The header keeps its own drag area (the six
+       dots), so the grips sit at the corners only and cannot be confused with
+       it. Which corner was grabbed decides which corner stays fixed: grabbing
+       the bottom-LEFT grows the panel leftwards, and in the old single-grip
+       version that same grab silently resized from the right instead. -->
+  <div class="mini-grip mini-grip-nw" data-corner="nw" role="separator" aria-orientation="horizontal" tabindex="0"
+       title="Resize from this corner · arrows to nudge" aria-label="Resize console from the top-left"></div>
+  <div class="mini-grip mini-grip-ne" data-corner="ne" role="separator" aria-orientation="horizontal" tabindex="0"
+       title="Resize from this corner · arrows to nudge" aria-label="Resize console from the top-right"></div>
+  <div class="mini-grip mini-grip-sw" data-corner="sw" role="separator" aria-orientation="horizontal" tabindex="0"
+       title="Resize from this corner · arrows to nudge" aria-label="Resize console from the bottom-left"></div>
+  <div class="mini-grip mini-grip-se" data-corner="se" role="separator" aria-orientation="horizontal" tabindex="0"
+       title="Resize from this corner · arrows to nudge" aria-label="Resize console from the bottom-right"></div>
+</div>
+  </div>
+<button type="button" id="mini-console-show" class="btn-icon" hidden
+        title="Show console" aria-label="Show console">
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-terminal"/></svg>
+</button>
+
+<!-- Async confirm. Replaces native confirm(), which blocks the main thread and
+     stalls the stream, the plot and the WebSocket handlers while it is open. -->
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" id="confirm-form">
+    <h2 id="confirm-title">Are you sure?</h2>
+    <p id="confirm-body"></p>
+    <menu>
+      <button value="cancel" class="btn" id="confirm-cancel">Cancel</button>
+      <button value="confirm" class="btn btn-stop" id="confirm-ok">Delete</button>
+    </menu>
+  </form>
+</dialog>
+
+<!-- Phase 10: per-pane settings. One dialog, re-rendered per pane by
+     static/pane_settings.js. Non-blocking <dialog> for the same reason
+     confirm-dialog is: a native modal freezes the MJPEG stream. -->
+<dialog id="settings-dialog" aria-labelledby="settings-title">
+  <h2 id="settings-title">Settings</h2>
+  <div id="settings-body"></div>
+  <span id="settings-status" class="msg"></span>
+  <!-- method="dialog" is what makes Close (and Escape) actually dismiss it;
+       Save/Apply are type="button" so they never submit. -->
+  <form method="dialog">
+    <menu>
+      <button value="cancel" class="btn" id="settings-close">Close</button>
+      <button class="btn" id="settings-save" type="button">Save startup default</button>
+      <button class="btn btn-go" id="settings-apply" type="button">Apply now</button>
+    </menu>
+  </form>
+</dialog>
+
+<script src="/static/vendor/codemirror/codemirror.min.js"></script>
+<script src="/static/vendor/codemirror/mode/javascript/javascript.min.js"></script>
+<script src="/static/vendor/codemirror/addon/lint/lint.min.js"></script>
+<script src="/static/vendor/codemirror/addon/hint/show-hint.min.js"></script>
+<script src="/static/vendor/codemirror/addon/hint/javascript-hint.min.js"></script>
+<script src="/static/pane_settings.js"></script>
+<script src="/static/viewport_geometry.js"></script>
+<script src="/static/interaction_state.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -1,10 +1,13 @@
 "use strict";
 (function() {
-  window.addEventListener("error", e =>
-    console.error("BOOT-ERROR:", e.message, "line", e.lineno));
+  window.addEventListener("error", e => {
+    console.error("BOOT-ERROR:", e.message, "line", e.lineno);
+    const banner = $("error-banner");
+    if (banner) { banner.textContent = `UI error: ${e.message}`; banner.style.display = "block"; }
+  });
   const $ = (id) => document.getElementById(id);
   const els = {
-    simBadge: $("sim-badge"), recBadge: $("rec-indicator"),
+    recBadge: $("rec-indicator"),
     fpsVal: $("fps-val"), droppedVal: $("dropped-val"),
     deviceStatus: $("device-status"), errorBanner: $("error-banner"),
     recordStatus: $("record-status"),
@@ -17,17 +20,61 @@
     scriptEditor: $("script-editor"), scriptMsg: $("script-msg"),
     scriptStatus: $("script-status"),
     filterOrderUl: $("filter-order"), filterCards: $("filter-cards"),
-    drawCanvas: $("draw-canvas"), histCanvas: $("hist-canvas"),
+    drawCanvas: $("draw-canvas"),
+    // P24: the histogram canvas is created in JS (see createHistogramCanvas) and
+    // mounted into the Histogram Mask card, so it does not exist in the markup at
+    // load time. Built eagerly here so `els.histCanvas` is never null when the
+    // drag listeners below bind to it.
+    histCanvas: null,
     trackersList: $("trackers-list"), trackerEmpty: $("tracker-editor-empty"),
     trackerEditor: $("tracker-editor"), trkHistory: $("trk-history"),
-    configEditor: $("config-editor"), configStatus: $("config-status"),
   };
 
-  let ws = null, reconnectTimer = null, lastError = "";
+  /* A canvas is a bitmap. The markup shipped fixed attributes (hist-canvas
+     width="380") and CSS then stretched the element to fill the pane, so a
+     380px-wide image was being blown up to whatever the pane happened to be —
+     visibly soft on a wide window, and the y-axis labels turned to mush. The
+     backing store has to track the DISPLAYED size times the device pixel
+     ratio, or there are not enough pixels to fill it.
+
+     The context is pre-scaled by dpr, so every drawing routine keeps working
+     in CSS pixels and no coordinate maths below has to learn about dpr. */
+  function fitCanvas(el, cssHeight) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = el.getBoundingClientRect();
+    const W = Math.max(1, Math.round(rect.width || el.width));
+    const H = Math.max(1, Math.round(cssHeight != null ? cssHeight
+                 : (rect.height || el.height)));
+    const pw = Math.round(W * dpr), ph = Math.round(H * dpr);
+    if (el.width !== pw || el.height !== ph) { el.width = pw; el.height = ph; }
+    el._cssW = W; el._cssH = H; el._dpr = dpr;
+    // Assigning .width/.height resets the context state, so the scale has to be
+    // re-applied on every call, not only when the size changed.
+    const ctx = el.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { W, H, ctx };
+  }
+  // The displayed (CSS pixel) size of a fitted canvas. Pointer maths and the
+  // plot<->value mapping must use these, not el.width/el.height, which are now
+  // dpr-scaled device pixels.
+  const cssSize = (el) => ({ W: el._cssW || el.width, H: el._cssH || el.height });
+
+  let ws = null, trackerWS = null, reconnectTimer = null, trackerSeq = 0, trackerTelemetry = null, lastError = "";
+  let trackerRenderQueued = false;
+  const trackerPulses = new Map();
+  const TRACKER_FLASH_MS = 50;
+  const TRACKER_FLASH_COOLDOWN_MS = 100;
+  let sourceFps = 0;
+  let lastSource = null;
   let stageStep = 100;
   let pumpRanges = [];
   let filterOrder = [], filterAvail = [];
+  // P13: last split cv2.THRESH_OTSU chose, from GET /api/filters.
+  let otsuValue = null;
   let trackersCache = [], selectedTracker = null;
+  // P20: the ROI the scope switches are measured against, and each filter card's
+  // own collapse state. Both are view state, not server state.
+  let currentRoi = null;
   let recStartedAt = null;
 
   // ── P5: toasts (replace alert) ────────────────────────────
@@ -40,7 +87,7 @@
     setTimeout(() => t.remove(), 4000);
   }
 
-  async function api(method, url, body) {
+  async function origApi(method, url, body) {
     const opts = { method, headers: { "Content-Type": "application/json" } };
     if (body !== undefined) opts.body = JSON.stringify(body);
     const r = await fetch(url, opts);
@@ -51,8 +98,73 @@
     }
     return r.json();
   }
+  // A settings dialog owns one fragment of config.json (one filter, one stage
+  // axis), so a save MERGES rather than replaces — otherwise saving one
+  // filter's defaults would silently delete every other filter's.
+  // The cache is refreshed on demand rather than only at boot: a save that
+  // happens before the boot fetch resolves would otherwise merge into {} and
+  // wipe the rest of the file.
+  let configCache = null;
+  let configLoaded = null;
+  async function loadSavedConfig() {
+    if (!configLoaded) {
+      configLoaded = origApi("GET", "/api/config")
+        .then((c) => { configCache = c; return c; })
+        .catch(() => { configCache = {}; return configCache; });
+    }
+    return configLoaded;
+  }
+  async function api(method, url, body) {
+    if (method === "POST" && url === "/api/config") {
+      await loadSavedConfig();
+      const merged = deepMerge(structuredClone(configCache || {}), body || {});
+      const result = await origApi(method, url, merged);
+      configCache = merged;
+      return result;
+    }
+    return origApi(method, url, body);
+  }
   function setMsg(el, text, cls) { el.textContent = text; el.className = "msg " + (cls || ""); }
   function wsSend(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
+
+  // ── async confirm ─────────────────────────────────────────────
+  // Native confirm() is synchronous: it blocks the main thread until the user
+  // answers, which freezes the MJPEG stream, the rAF plot and the WebSocket
+  // handlers for the whole time the dialog is up. This is the non-blocking
+  // replacement, and it also dismisses on backdrop click or Escape.
+  function askConfirm({ title = "Are you sure?", body = "", okLabel = "Confirm",
+                        okClass = "btn btn-stop" } = {}) {
+    const dlg = $("confirm-dialog");
+    $("confirm-title").textContent = title;
+    // textContent, not innerHTML: the subject is often a user-supplied name.
+    $("confirm-body").textContent = body;
+    const ok = $("confirm-ok");
+    ok.textContent = okLabel;
+    ok.className = okClass;
+    if (dlg.open) dlg.close();
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        dlg.removeEventListener("close", onClose);
+        dlg.removeEventListener("cancel", onCancel);
+        dlg.removeEventListener("click", onBackdrop);
+        resolve(value);
+      };
+      const onClose = () => finish(dlg.returnValue === "confirm");
+      const onCancel = () => { dlg.returnValue = "cancel"; };
+      // Clicking the backdrop lands on the <dialog> element itself, because
+      // ::backdrop is not an event target.
+      const onBackdrop = (e) => { if (e.target === dlg) { dlg.returnValue = "cancel"; dlg.close(); } };
+      dlg.addEventListener("close", onClose);
+      dlg.addEventListener("cancel", onCancel);
+      dlg.addEventListener("click", onBackdrop);
+      dlg.showModal();
+      // Focus the safe option so Enter does not destroy anything by reflex.
+      $("confirm-cancel").focus();
+    });
+  }
 
   document.querySelectorAll(".tab").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -60,7 +172,6 @@
       btn.classList.add("active");
       $(`tab-${btn.dataset.tab}`).classList.add("active");
       if (btn.dataset.tab === "scripts") loadScripts();
-      if (btn.dataset.tab === "config") loadConfig();
     });
   });
 
@@ -72,6 +183,7 @@
       document.querySelector(`.mini-pane[data-pane="${btn.dataset.pane}"]`).classList.add("active");
       if (btn.dataset.pane === "filters") { loadFilters(); }
       if (btn.dataset.pane === "trackers") { loadTrackers(); }
+      if (btn.dataset.pane === "camera") { loadRecordings(); }
     });
   });
 
@@ -86,16 +198,120 @@
     };
   }
 
+  // Server sends only the samples produced since our last frame (plus a full
+  // seed on connect / after a reset). Reassemble the plot window locally so the
+  // wire cost per tick is proportional to new samples, not to the whole history.
+  const TELEMETRY_MAX = 500;
+  const trackerHistory = new Map();
+
+  function applyTelemetryDelta(frame) {
+    let entry = trackerHistory.get(frame.name);
+    if (!entry || frame.seed) {
+      entry = { history: [], edges: [], total: frame.total };
+      trackerHistory.set(frame.name, entry);
+    }
+    entry.history.push(...frame.h);
+    entry.edges.push(...frame.e);
+    if (entry.history.length > TELEMETRY_MAX) {
+      const drop = entry.history.length - TELEMETRY_MAX;
+      entry.history.splice(0, drop); entry.edges.splice(0, drop);
+    }
+    entry.total = frame.total;
+    frame.history = entry.history;
+    frame.edges = entry.edges;
+  }
+
+  function connectTrackers() {
+    if (trackerWS && (trackerWS.readyState === WebSocket.OPEN || trackerWS.readyState === WebSocket.CONNECTING)) return;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    trackerWS = new WebSocket(`${proto}//${location.host}/ws/trackers`);
+    trackerWS.onmessage = ev => {
+      if (ev.data instanceof Blob) return;
+      try {
+        const payload = JSON.parse(ev.data);
+        if (payload.seq < trackerSeq) return;
+        trackerSeq = payload.seq;
+        trackerTelemetry = payload.trackers || [];
+        for (const frame of trackerTelemetry) applyTelemetryDelta(frame);
+        if (!trackerRenderQueued) {
+          trackerRenderQueued = true;
+          requestAnimationFrame(() => {
+            trackerRenderQueued = false;
+            for (const nt of trackerTelemetry) {
+              const current = trackersCache.find(t => t.name === nt.name);
+              if (current) {
+                current.active = nt.active;
+                if (nt.last_edge && nt.last_edge !== current.last_edge) {
+                  const previous = trackerPulses.get(nt.name);
+                  if (!previous || previous.edge !== nt.last_edge || performance.now() - previous.started >= TRACKER_FLASH_COOLDOWN_MS)
+                    // P24: carry which gate fired, so an array tracker's start
+                    // and end lines light independently. Omitting it made the
+                    // array's gate lookup fall through to "no gate recorded" and
+                    // the name never went green.
+                    trackerPulses.set(nt.name, { edge: nt.last_edge,
+                                                 gate: nt.last_edge_gate || null,
+                                                 started: performance.now() });
+                }
+                current.last_edge = nt.last_edge; current.last_edge_at = nt.last_edge_at;
+                // Measurements and overlay geometry arrive per frame here rather
+                // than on the REST config load, so the readout and the channel /
+                // droplet contours stay live without re-fetching the tracker.
+                current.count = nt.count; current.width_px = nt.width_px; current.speed_px_s = nt.speed_px_s;
+                if (nt.quad) current.quad = nt.quad;
+                if (nt.contours) current.contours = nt.contours;
+                // The two threshold crossings that bounded the last counted
+                // droplet, drawn on the plot so the operator can see the exact
+                // pair the counter acted on. Named droplet_* because `edges` is
+                // already the line-gate telemetry history on this object.
+                if (nt.droplet_edges) current.droplet_edges = nt.droplet_edges;
+              }
+            }
+            if (document.querySelector('.mini-pane[data-pane="trackers"]')?.classList.contains("active")) renderTrackerPlot();
+            renderTrackerColors();
+            redrawCanvas();
+          });
+        }
+      } catch (e) {}
+    };
+    trackerWS.onclose = () => { trackerWS = null; setTimeout(connectTrackers, 1500); };
+  }
+
   function updateUI(st) {
     frameDims.w = st.frame_w || 0;
     frameDims.h = st.frame_h || 0;
-    els.simBadge.style.display = st.sim ? "inline" : "none";
-    els.fpsVal.textContent = st.fps;
+    if (frameDims.w && frameDims.h) {
+      $("stream-container").style.setProperty("--stream-aspect", `${frameDims.w} / ${frameDims.h}`);
+      // The same ratio as a plain NUMBER, so CSS can multiply it by the
+      // available height to size the column. The left grid track is fit-content,
+      // which means it tracks the widest child — and the FPS bar is a
+      // normal-flow sibling whose text width changes as the digits change
+      // ("85.8" -> "100.0"), which visibly resized the camera. Sizing the track
+      // from the aspect ratio and the height budget makes the width independent
+      // of every text in the column.
+      // On the ROOT, not on the container: custom properties inherit downward,
+      // so a var set on #stream-container is invisible to its own parent grid.
+      document.documentElement.style.setProperty("--stream-ar", frameDims.w / frameDims.h);
+    }
+    // Show the rate the source is actually delivering, not the rate the file
+    // claims. When the backend cannot keep up the two differ, and the operator
+    // needs the real number to know the video is behind.
+    const measured = st.fps_measured || 0;
+    const nominal = st.fps_nominal || st.fps || 0;
+    const lagging = measured > 0 && nominal > 0 && measured < nominal * 0.95;
+    const shown = measured > 0 ? measured : (st.fps || 0);
+    sourceFps = shown;
+    els.fpsVal.textContent = shown;
+    els.fpsVal.title = measured > 0
+      ? `measured ${measured.toFixed(1)} fps · source nominal ${nominal.toFixed(1)} fps`
+      : "measured fps unavailable";
+    els.fpsVal.style.color = lagging ? "#ffd27a" : "";
     els.droppedVal.textContent = st.frames_dropped;
-    els.ovFps.textContent = `FPS: ${st.fps}`;
+    els.ovFps.textContent = `FPS: ${shown}${lagging ? ` / ${nominal}` : ""}`;
     els.recBadge.style.display = st.recording ? "inline" : "none";
     els.ovRec.style.display = st.recording ? "inline-block" : "none";
-    els.btnRecord.disabled = st.recording;
+    // P21: Stop stays available while recording, and Record is blocked again as
+    // soon as a stop begins — the previous session is still being written.
+    els.btnRecord.disabled = st.recording || st.record_draining;
     els.btnStopRecord.disabled = !st.recording;
     if (st.recording) {
       els.btnRecord.classList.add("btn-rec-active");
@@ -103,14 +319,22 @@
       const s = (Date.now() - recStartedAt) / 1000;
       els.ovElapsed.style.display = "inline";
       els.ovElapsed.textContent = `Elapsed: ${s.toFixed(2)}s`;
-      els.recordStatus.textContent = `${Math.round(st.record_progress)} frames`;
+      // The backlog is the honest number: it is what the encoder has yet to
+      // write, and the old UI showed an "encoded" count that hid the queue.
+      els.recordStatus.textContent = st.record_backlog
+        ? `Encoding — ${st.record_backlog} frames queued`
+        : "Encoding — caught up";
     } else {
       els.btnRecord.classList.remove("btn-rec-active");
       recStartedAt = null;
       els.ovElapsed.style.display = "none";
-      els.recordStatus.textContent = "";
+      // Leave the drain message up while it lasts; clear it only once finished,
+      // otherwise it flickers empty for a frame between Stop and the first poll.
+      if (!st.record_draining) els.recordStatus.textContent = "";
     }
+    syncRecordState(st);
     renderChips(st.devices, st.watchdog || {});
+    renderTransport(st.source);
     if (st.last_error !== lastError) {
       lastError = st.last_error;
       els.errorBanner.textContent = lastError;
@@ -123,15 +347,18 @@
   }
 
   const WARN_STATES = ["degraded", "unresponsive", "recovering"];
+  const OK_STATUS = new Set(["streaming", "connected", "video", "live"]);
+  const WARN_STATUS = new Set(["connecting", "stopped", "starting"]);
   function renderChips(devices, wd) {
     let html = "";
     for (const [name, status] of Object.entries(devices)) {
       const wdState = (wd[name] || {}).state || "";
-      let cls = "chip-err";
+      // "unavailable"/"disconnected" is an expected state without hardware, not a fault.
+      let cls = OK_STATUS.has(status) ? "chip-ok"
+              : WARN_STATUS.has(status) ? "chip-warn"
+              : (status === "unavailable" || status === "disconnected") ? "chip-idle"
+              : "chip-err";
       if (wdState && wdState !== "healthy") cls = WARN_STATES.includes(wdState) ? "chip-warn" : "chip-err";
-      else if (status === "streaming" || status === "connected") cls = "chip-ok";
-      else if (status === "sim" || status === "connecting") cls = "chip-warn";
-      else if (status === "fallback-sim") cls = "chip-warn";
       html += `<span class="device-chip ${cls}">${name}: ${status}</span>`;
     }
     els.deviceStatus.innerHTML = html;
@@ -184,7 +411,7 @@
     for (let i = 0; i < pressures.length; i++) {
       const sp = (setpoints && setpoints[i] != null) ? setpoints[i] : 0;
       const cur = els.pumpControls.querySelector(`.pump-current[data-idx="${i}"]`);
-      if (cur) cur.textContent = `${pressures[i].toFixed(2)} mBar`;
+      if (cur) cur.textContent = pressures[i] == null ? "—" : `${Number(pressures[i]).toFixed(2)} mBar`;
       const num = els.pumpControls.querySelector(`.pump-num[data-idx="${i}"]`);
       const sl = els.pumpControls.querySelector(`.pump-slider[data-idx="${i}"]`);
       // don't stomp a control the user is editing or has changed without feedback yet
@@ -228,93 +455,481 @@
   }
 
 // ── stage (Qt control view) ──────────────────────────────
+  let stageBuilt = false;
   function renderStage(stage) {
     if (!stage) return;
-    let html = "";
+    if (stageBuilt) {
+      // P24: update the live values in place. This branch used to look for a
+      // [data-stage-pos] wrapper that the P24 rebuild removed, so after the
+      // first render NOTHING in the stage pane ever updated again — the values
+      // were frozen at whatever they were when the pane was built.
+      for (const ax of ["x", "y", "z"]) {
+        const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${ax}"]`);
+        if (!wrap) continue;
+        const actualElement = wrap.querySelector(`.stage-actual[data-stage-actual="${ax}"]`);
+        if (actualElement) {
+          actualElement.textContent = stage[ax] == null ? "—" : Number(stage[ax]).toFixed(2);
+        }
+        // The setpoint is the operator's input, so only write to it when they
+        // are not editing it. Overwriting a field mid-keystroke is worse than
+        // showing a value that is a moment stale.
+        const sp = wrap.querySelector(".st-setpoint");
+        if (sp && document.activeElement !== sp) {
+          const next = Number(stage.desired?.[ax] ?? 0).toFixed(2);
+          if (sp.value !== next) sp.value = next;
+        }
+      }
+      return;
+    }
+    // P24: rebuilt as a real grid. The old markup was two flex rows with the
+    // button group pushed away by margin-left:auto, so −/+/MoveTo/Zero floated
+    // at the far right with a variable gap depending on how wide the position
+    // readouts happened to be, and Step/Target/Speed/Accel wrapped at their own
+    // pace. Nothing lined up between X, Y and Z.
+    //
+    // Now: a fixed label column so every control starts at the same x, one
+    // shared grid template for all three axes, and a per-axis Zero in the same
+    // column as everything else. Stop and Zero All sit above, applying to every
+    // axis at once.
+    let html = `<div class="stage-global">
+      <button class="btn btn-sm btn-stop" data-stage-stop-all title="Stop motion on all axes (firmware stop)">Stop</button>
+      <button class="btn btn-sm" data-stage-zero-all title="Zero all axes">Zero All</button>
+      <span class="subtle stage-global-note">Stop uses the firmware stop; it is not "speed 0"</span>
+    </div>`;
     for (const ax of ["x", "y", "z"]) {
+      const cfg = stage.settings?.[ax] || {};
+      const step = Number(cfg.stepsize ?? stageStep ?? 100);
+      const act = stage[ax] == null ? "" : Number(stage[ax]).toFixed(2);
       html += `<div class="stage-axis" data-ax="${ax}">
-        <div class="stage-head">
-          <span class="ax-name">${ax.toUpperCase()}</span>
-          <span class="stage-pos">${(stage[ax] ?? 0).toFixed(2)} µm</span>
-          <div class="stage-btns">
-            <button class="btn btn-sm" data-ax="${ax}" data-d="-${stageStep}">−</button>
-            <button class="btn btn-sm" data-ax="${ax}" data-d="${stageStep}">+</button>
-            <button class="btn btn-sm" data-ax="${ax}" data-moveto="1">MoveTo</button>
+        <div class="stage-row">
+          <span class="stage-label ax-name">${ax.toUpperCase()}</span>
+          <div class="stage-cell act"><span class="stage-tag">Actual</span>
+            <span class="stage-actual" data-stage-actual="${ax}" role="status"
+              aria-label="${ax.toUpperCase()} actual position">${act || "—"}</span></div>
+          <label class="stage-cell sp"><span class="stage-tag">Setpoint</span>
+            <input type="number" class="stage-value desired st-setpoint" data-stage-desired="${ax}"
+              value="${Number(stage.desired?.[ax] ?? 0).toFixed(2)}" step="any"
+              aria-label="${ax.toUpperCase()} setpoint in micrometres" /></label>
+          <div class="stage-cell stage-jog">
+            <button class="btn btn-sm" data-ax="${ax}" data-jog="-1" aria-label="Step ${ax.toUpperCase()} back">&minus;</button>
+            <button class="btn btn-sm" data-ax="${ax}" data-jog="1" aria-label="Step ${ax.toUpperCase()} forward">+</button>
+          </div>
+          <label class="stage-cell by"><span class="stage-tag">Steps</span>
+            <input type="number" class="st-step" value="${step}" step="any"
+              aria-label="${ax.toUpperCase()} step size in micrometres" /></label>
+          <label class="stage-cell vel"><span class="stage-tag">Speed</span>
+            <input type="number" class="st-speed" value="${Number(cfg.speed ?? 1000)}" aria-label="${ax.toUpperCase()} speed" /></label>
+          <label class="stage-cell acc"><span class="stage-tag">Accel</span>
+            <input type="number" class="st-accel" value="${Number(cfg.accel ?? 500)}" aria-label="${ax.toUpperCase()} acceleration" /></label>
+          <div class="stage-cell stage-actions">
+            <button class="btn btn-sm st-apply" data-ax="${ax}"
+              title="Move ${ax.toUpperCase()} to the setpoint and apply its speed and accel">Apply</button>
+            <button class="btn btn-sm st-applyall" data-ax="${ax}"
+              title="Copy ${ax.toUpperCase()} speed, accel and step to every axis">Apply to all</button>
             <button class="btn btn-sm" data-ax="${ax}" data-zero="1" title="Zero ${ax.toUpperCase()}">Zero</button>
           </div>
         </div>
-        <div class="stage-sub">
-          Step <input type="number" class="st-step" value="${stageStep}">
-          Target <input type="number" class="st-target" placeholder="µm">
-          Speed <input type="number" class="st-speed" value="1000">
-          Accel <input type="number" class="st-accel" value="500">
-          <button class="btn btn-sm st-apply" data-ax="${ax}">Apply</button>
-        </div>
       </div>`;
     }
-    html += `<div id="stage-foot"><span class="subtle">Per-axis Zero buttons above · keys: W/A/S/D · Space/Shift (z)</span></div>`;
+    html += `<div id="stage-foot"><span class="subtle">Per-axis Zero on the right · keys: W/A/S/D · Space/Shift (z)</span></div>`;
     els.stageControls.innerHTML = html;
-    els.stageControls.querySelectorAll("[data-d]").forEach(b =>
-      b.addEventListener("click", () => wsSend({ command: "move_rel", axis: b.dataset.ax, delta: +b.dataset.d })));
-    els.stageControls.querySelectorAll("[data-zero]").forEach(b =>
-      b.addEventListener("click", () => wsSend({ command: "stage_zero", axis: b.dataset.ax })));
-    els.stageControls.querySelectorAll("[data-moveto]").forEach(b =>
+    stageBuilt = true;
+    // P24: the jog buttons read the Steps box AT CLICK TIME. They used to carry a
+    // data-d baked in when the row was rendered, so editing Steps did nothing —
+    // the buttons still moved by the value the server last reported, which is
+    // exactly the "there is no step size I can set" symptom.
+    els.stageControls.querySelectorAll("[data-jog]").forEach(b =>
       b.addEventListener("click", () => {
         const axis = b.dataset.ax;
         const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${axis}"]`);
-        const target = wrap.querySelector(".st-target").value;
-        if (target === "") return;
-        api("POST", `/api/stage/move_abs?axis=${axis}&value=${+target}`)
-          .catch(e => toast(`Stage move: ${e.message}`, "err"));
+        const step = Number(wrap.querySelector(".st-step").value);
+        if (!Number.isFinite(step) || step === 0) {
+          toast("Set a non-zero Steps value first", "err");
+          return;
+        }
+        wsSend({ command: "move_rel", axis, delta: step * Number(b.dataset.jog) });
       }));
-    els.stageControls.querySelectorAll(".st-apply").forEach(b =>
+    els.stageControls.querySelectorAll("[data-zero]").forEach(b =>
+      b.addEventListener("click", () => wsSend({ command: "stage_zero", axis: b.dataset.ax })));
+    // P24: Apply to all — push this axis's speed/accel to x, y and z. The
+    // stage is symmetric in the way that matters here (same mechanics, same
+    // travel per unit), so a shared setting is the common case and setting the
+    // three axes one at a time is the tedious one.
+    els.stageControls.querySelectorAll(".st-applyall").forEach(b =>
       b.addEventListener("click", async () => {
-        const axis = b.dataset.ax;
-        const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${axis}"]`);
-        const body = { axis,
+        const ax = b.dataset.ax;
+        const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${ax}"]`);
+        // Steps travels with speed/accel: the -/+ pair jogs by it, so copying
+        // speed to every axis but leaving a different step behind would make the
+        // axes behave differently despite identical settings.
+        const body = { axis: ax,
           speed: +wrap.querySelector(".st-speed").value || undefined,
           accel: +wrap.querySelector(".st-accel").value || undefined,
           stepsize: +wrap.querySelector(".st-step").value || undefined };
         try {
+          // Sequential, not Promise.all: each call is a round trip to the
+          // microcontroller over a serial line, and three at once would
+          // interleave the commands on that line.
+          for (const target of ["x", "y", "z"]) {
+            await api("POST", "/api/stage/settings", { ...body, axis: target });
+          }
+          // Reflect the copied values in the other two rows, so the form does
+          // not claim X=1000 while the controller is running 500 everywhere.
+          for (const target of ["x", "y", "z"]) {
+            const w = els.stageControls.querySelector(`.stage-axis[data-ax="${target}"]`);
+            if (!w) continue;
+            if (body.speed) w.querySelector(".st-speed").value = body.speed;
+            if (body.accel) w.querySelector(".st-accel").value = body.accel;
+            if (body.stepsize) w.querySelector(".st-step").value = body.stepsize;
+          }
+          toast(`${ax.toUpperCase()} speed/accel applied to all axes`, "ok");
+        } catch (e) { toast(`Apply to all: ${e.message}`, "err"); }
+      }));
+    // P24: global Stop / Zero All. Stop is its own endpoint because the
+    // firmware stop is a real abort, not a commanded speed of 0.
+    els.stageControls.querySelectorAll("[data-stage-stop-all]").forEach(b =>
+      b.addEventListener("click", () =>
+        api("POST", "/api/stage/stop?axis=all")
+          .then(() => toast("Stopped all axes", "ok"))
+          .catch(e => toast(`Stop: ${e.message}`, "err"))));
+    els.stageControls.querySelectorAll("[data-stage-zero-all]").forEach(b =>
+      b.addEventListener("click", () =>
+        api("POST", "/api/stage/zero?axis=all")
+          .then(() => toast("Zeroed all axes", "ok"))
+          .catch(e => toast(`Zero all: ${e.message}`, "err"))));
+
+    // P24: ONE Apply does both jobs. There used to be a "Set" button (mine, not
+    // yours) that only committed speed/accel and a separate Move To that only
+    // moved — so "type a target, press Apply, nothing happens" was the honest
+    // result of pressing the wrong one of two same-sounding buttons. Setpoint
+    // and Move To were the same value under two names anyway.
+    els.stageControls.querySelectorAll(".st-apply").forEach(b =>
+      b.addEventListener("click", async () => {
+        const axis = b.dataset.ax;
+        const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${axis}"]`);
+        const target = wrap.querySelector(".st-setpoint").value;
+        const body = { axis,
+          speed: +wrap.querySelector(".st-speed").value || undefined,
+          accel: +wrap.querySelector(".st-accel").value || undefined,
+          stepsize: +wrap.querySelector(".st-step").value || undefined };
+        // Settings first: the move must not start at a speed the operator just
+        // changed, and a failed settings call should abort before motion starts.
+        try {
           await api("POST", "/api/stage/settings", body);
           if (body.stepsize) stageStep = body.stepsize;
+        } catch (e) { toast(`Stage settings: ${e.message}`, "err"); return; }
+        if (target !== "") {
+          try {
+            await api("POST", `/api/stage/move_abs?axis=${axis}&value=${+target}`);
+            toast(`Stage ${axis.toUpperCase()} -> ${+target} µm`, "ok");
+          } catch (e) { toast(`Stage move: ${e.message}`, "err"); return; }
+        } else {
           toast(`Stage ${axis.toUpperCase()} settings applied`, "ok");
-        } catch (e) { toast(`Stage settings: ${e.message}`, "err"); }
+        }
       }));
   }
 
+  let stageSettingsCache = { x: {}, y: {}, z: {} };
   async function loadStageSettings() {
     try {
       const d = await api("GET", "/api/stage");
       const s = d.settings || {};
+      stageSettingsCache = s;      // the P10 stage settings dialog reads this
       for (const ax of ["x", "y", "z"]) {
         const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${ax}"]`);
         if (!wrap || !s[ax]) continue;
-        wrap.querySelector(".st-speed").value = s[ax].speed ?? 1000;
-        wrap.querySelector(".st-accel").value = s[ax].accel ?? 500;
-        if (s[ax].stepsize) { wrap.querySelector(".st-step").value = s[ax].stepsize; stageStep = s[ax].stepsize; }
+        const cfg = s[ax];
+        const speed = wrap.querySelector(".st-speed"), accel = wrap.querySelector(".st-accel"), step = wrap.querySelector(".st-step");
+        if (speed.value === "" || document.activeElement !== speed) speed.value = cfg.speed ?? 1000;
+        if (accel.value === "" || document.activeElement !== accel) accel.value = cfg.accel ?? 500;
+        if (step.value === "" || document.activeElement !== step) step.value = cfg.stepsize ?? 100;
+        if (cfg.stepsize) stageStep = Number(cfg.stepsize);
+        // P24: Setpoint is a normal editable input now, so do NOT clobber it on
+        // every state tick — the operator may be mid-edit, and overwriting a
+        // half-typed 12. with 0 is the classic form-reset bug. Only fill it
+        // while it is not focused AND it is empty.
+        const sp = wrap.querySelector(".st-setpoint");
+        if (sp && sp.value === "" && document.activeElement !== sp) {
+          sp.value = Number(stage.desired?.[ax] ?? 0).toFixed(2);
+        }
       }
     } catch (e) {}
   }
 
-  // ── recording (Qt: save location + target FPS) ───────────
+  // ── P21: recording ──────────────────────────────────────────
+  // A recording is a folder with two videos. Stop is asynchronous on the server
+  // (it drains the spool), so the Record button stays disabled until the drain
+  // finishes — starting a second session mid-write is how files used to mix.
+  const REC_FIELDS = {
+    rec_enc: "encoder", rec_preset: "preset", rec_tune: "tune",
+    rec_rc: "rate_control", rec_cq: "cq", rec_gop: "gop", rec_bf: "bframes",
+    rec_multipass: "multipass", rec_depth: "bit_depth",
+  };
+  function encoderSettings() {
+    const s = {};
+    for (const [id, key] of Object.entries(REC_FIELDS)) {
+      const el = $(id);
+      if (!el) continue;
+      s[key] = el.type === "checkbox" ? el.checked
+             : ["cq", "gop", "bframes"].includes(key) ? Number(el.value) : el.value;
+    }
+    s.spatial_aq = $("rec-spatial-aq") ? $("rec-spatial-aq").checked : true;
+    s.temporal_aq = $("rec-temporal-aq") ? $("rec-temporal-aq").checked : true;
+    return s;
+  }
+  async function loadEncoderInfo() {
+    try {
+      const info = await api("GET", "/api/record/encoder-info");
+      const sel = $("rec-enc");
+      if (sel && !sel.options.length) {
+        sel.innerHTML = Object.entries(info.encoders)
+          .map(([k, v]) => `<option value="${k}">${v.label}</option>`).join("");
+        for (const [id, values] of [["rec-preset", info.presets], ["rec-tune", info.tunes],
+                                    ["rec-rc", info.rate_controls],
+                                    ["rec-multipass", info.multipass],
+                                    ["rec-depth", info.bit_depths]]) {
+          const el = $(id);
+          if (el) el.innerHTML = values.map(v => `<option value="${v}">${v}</option>`).join("");
+        }
+        const d = info.defaults;
+        for (const [id, key] of Object.entries(REC_FIELDS)) {
+          const el = $(id);
+          if (el && d[key] !== undefined) el.value = d[key];
+        }
+      }
+      if (!info.nvenc_available) {
+        const n = $("rec-nvenc-note");
+        if (n) { n.textContent = "NVENC not available on this machine — it will not be used."; n.hidden = false; }
+      }
+    } catch (e) { /* the panel just keeps its markup defaults */ }
+  }
+  $("btn-test-encode")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget, label = btn.textContent;
+    btn.disabled = true; btn.textContent = "Testing…";
+    try {
+      const r = await api("POST", "/api/record/test-encode",
+                           { encoder_settings: encoderSettings() });
+      setMsg($("rec-status"), r.ok ? `${r.encoder} OK (${r.bytes} bytes)`
+                                    : `${r.encoder} FAILED: ${r.error || "?"}`, r.ok ? "ok" : "err");
+    } catch (err) { setMsg($("rec-status"), `Test encode: ${err.message}`, "err"); }
+    btn.disabled = false; btn.textContent = label;
+  });
+
   els.btnRecord.addEventListener("click", async () => {
     try {
-      const body = { target_fps: +els.recFps.value || 30,
-                     compress: $("rec-compress").checked,
-                     bit_depth: +($("cam-bitdepth").value || 8) };
+      const body = { fps: +els.recFps.value || 30,
+                     bit_depth: +($("cam-bitdepth").value || 8),
+                     save_raw: $("rec-save-raw") ? $("rec-save-raw").checked : true,
+                     draw_roi: $("rec-draw-roi") ? $("rec-draw-roi").checked : true,
+                     encoder_settings: encoderSettings() };
       if (els.recLocation.value.trim()) body.save_location = els.recLocation.value.trim();
       const r = await api("POST", "/api/record/start", body);
-      toast(`Recording to ${r.path.split("/").pop()}`, "ok");
+      toast(`Recording to ${r.session.split("/").pop()}/`, "ok");
     } catch (e) { toast(`Record: ${e.message}`, "err"); }
   });
   els.btnStopRecord.addEventListener("click", async () => {
+    // Say what is happening rather than freezing the button: the server is
+    // finishing the frames already captured, and that takes real time.
+    els.btnStopRecord.disabled = true;
+    els.recordStatus.textContent = "Encoding captured frames…";
     try {
       const r = await api("POST", "/api/record/stop", {});
-      els.recordStatus.textContent = `saved ${r.frames} frames`;
-      toast(`Saved ${r.frames} frames`, "ok");
-    } catch (e) { toast(`Stop: ${e.message}`, "err"); }
+      const lost = Object.values(r.outputs || {}).reduce((a, s) => a + (s.dropped || 0), 0);
+      els.recordStatus.textContent = lost
+        ? `saved ${r.frames} frames — ${lost} DROPPED`
+        : `saved ${r.frames} frames, lossless`;
+      toast(lost ? `Saved ${r.frames} frames, ${lost} dropped`
+                 : `Saved ${r.frames} frames — no loss`, lost ? "err" : "ok");
+    } catch (e) {
+      els.recordStatus.textContent = `Stop failed: ${e.message}`;
+      toast(`Stop: ${e.message}`, "err");
+    } finally { els.btnStopRecord.disabled = false; }
   });
+
+  // P21: keep Record disabled while a previous session is still encoding, and
+  // show the backlog. Without this the operator could start a second recording
+  // into a session folder that had not been finalised yet.
+  function syncRecordState(s) {
+    const draining = !!(s && s.record_draining);
+    if (els.btnRecord) {
+      els.btnRecord.disabled = !!(s && (s.recording || draining));
+      els.btnRecord.textContent = draining ? "Encoding…" : "Record";
+    }
+    if (draining && els.recordStatus) {
+      els.recordStatus.textContent =
+        `Encoding ${s.record_backlog || 0} captured frames…`;
+    }
+  }
+
+  // ── P9: script editor (CodeMirror over the existing textarea) ──
+  // The <textarea> stays in the DOM as the fallback. If the vendored CodeMirror
+  // assets fail to load, every get/set below still works and the Scripts tab
+  // stays usable — the editor is an enhancement, never a dependency.
+  let scriptCM = null;
+  function initScriptEditor() {
+    if (typeof CodeMirror === "undefined") return;
+    scriptCM = CodeMirror.fromTextArea(els.scriptEditor, {
+      mode: { name: "javascript", json: true },
+      lineNumbers: true,
+      lineWrapping: true,
+      tabSize: 2,
+      indentUnit: 2,
+      gutters: ["CodeMirror-linenumbers", "CodeMirror-lint-markers"],
+      lint: { getAnnotations: lintScript, lintOnChange: true },
+      // Ctrl/Cmd-S saves the script. The browser's own Save would save the
+      // page, which is never what the operator means here.
+      extraKeys: { "Ctrl-S": () => $("btn-script-save").click(), "Cmd-S": () => $("btn-script-save").click() },
+    });
+    // Handle for tools/phase9_script_editor_check.py. Seeding a document
+    // through the real lint pipeline is the only way to assert the annotations
+    // without fighting CodeMirror's auto-close brackets on synthetic typing.
+    window.MALDI_SCRIPT_EDITOR = scriptCM;
+    // P24: the flash predicates decide what the operator sees on a detection,
+    // and they are otherwise unreachable from a browser check because the whole
+    // app is inside one IIFE. Exposing them makes "does a rising edge actually
+    // light the gate" testable instead of a reading of the source. Read-only
+    // helpers over existing state; they set nothing.
+    window.MALDI_FLASH = {
+      tracker: trackerIsFlashing,
+      gate: gateIsFlashing,
+      // Drive a pulse the way the websocket handler does, so a check can put the
+      // app in a detection state and look at the rendered colour.
+      pulse(name, edge, gate) {
+        trackerPulses.set(name, { edge, gate: gate || null, started: performance.now() });
+      },
+    };
+  }
+  function scriptText() { return scriptCM ? scriptCM.getValue() : els.scriptEditor.value; }
+  function setScriptText(text) {
+    if (scriptCM) { scriptCM.setValue(text); scriptCM.clearHistory(); }
+    else els.scriptEditor.value = text;
+  }
+  function focusScript() { if (scriptCM) scriptCM.focus(); else els.scriptEditor.focus(); }
+
+  // ── P9: lint (JSON syntax + unknown command names) ────────
+  // Client-side only, for feedback while typing. The server stays the
+  // authority — PUT /api/scripts/{name} re-validates every command — so a
+  // linter miss can never let a bad script run.
+  function levenshtein(a, b) {
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      let last = prev[0];               // diagonal: prev row, column j-1
+      prev[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const tmp = prev[j];            // still the previous row's value at j
+        prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, last + (a[i - 1] === b[j - 1] ? 0 : 1));
+        last = tmp;
+      }
+    }
+    return prev[b.length];
+  }
+  // Mirrors the server's difflib hint (commands._suggest) closely enough for a
+  // tooltip: same normalised edit distance, slightly stricter cutoff.
+  function suggestCommand(name) {
+    let best = null, bestRatio = 0;
+    for (const c of commandCatalog) {
+      const ratio = 1 - levenshtein(name, c.name) / Math.max(name.length, c.name.length, 1);
+      if (ratio > bestRatio) { bestRatio = ratio; best = c.name; }
+    }
+    return bestRatio >= 0.6 ? best : null;
+  }
+  function jsonErrorIndex(message, text) {
+    const pos = /position (\d+)/.exec(message);          // V8
+    if (pos) return Math.min(+pos[1], text.length);
+    const lc = /line (\d+) column (\d+)/.exec(message);   // SpiderMonkey
+    if (lc) {
+      const line = +lc[1] - 1, ch = +lc[2] - 1;
+      return Math.min(text.split("\n").slice(0, line).reduce((n, l) => n + l.length + 1, 0) + ch, text.length);
+    }
+    return 0;
+  }
+  function lintScript(text, _opts, cm) {
+    if (!text.trim()) return [];
+    let data;
+    try { data = JSON.parse(text); }
+    catch (e) {
+      const at = cm.posFromIndex(jsonErrorIndex(e.message, text));
+      return [{ message: e.message.replace(/^JSON\.parse:\s*/, ""), severity: "error",
+                from: at, to: { line: at.line, ch: at.ch + 1 } }];
+    }
+    if (!Array.isArray(data))
+      return [{ message: "Script must be a JSON array of commands", severity: "error",
+                from: { line: 0, ch: 0 }, to: cm.posFromIndex(text.length) }];
+    // No registry yet means /api/commands has not answered. Reporting every
+    // command as unknown here would be a lie, so say nothing.
+    if (!commandCatalog.length) return [];
+    const notes = [];
+    let searchFrom = 0;
+    for (const cmd of data) {
+      if (!cmd || typeof cmd !== "object" || Array.isArray(cmd)) continue;
+      for (const name of Object.keys(cmd)) {
+        const idx = text.indexOf(`"${name}"`, searchFrom);
+        if (idx >= 0) searchFrom = idx + 1;
+        if (commandCatalog.some(c => c.name === name)) continue;
+        const hint = suggestCommand(name);
+        notes.push({
+          message: `Unknown command "${name}"` + (hint ? `. Did you mean "${hint}"?` : ""),
+          severity: "error",
+          from: idx >= 0 ? cm.posFromIndex(idx) : { line: 0, ch: 0 },
+          to: idx >= 0 ? cm.posFromIndex(idx + name.length + 2) : { line: 0, ch: 1 },
+        });
+      }
+    }
+    return notes;
+  }
+
+  // Append a command example to the script. Inserting at a raw cursor position
+  // inside a JSON array is not safe — a cursor sitting just inside an element's
+  // closing brace would splice a second object in and break the document. The
+  // array's own closing bracket is the one position that is always correct, so
+  // that is where a palette click lands, and the cursor follows the new
+  // command so repeated clicks append in order.
+  function insertCommandExample(example) {
+    const body = JSON.stringify(example, null, 2).split("\n").map(l => "  " + l).join("\n");
+    if (!scriptCM) {
+      const ta = els.scriptEditor;
+      let text = ta.value;
+      let at;
+      try { at = Array.isArray(JSON.parse(text)) ? text.lastIndexOf("]") : -1; }
+      catch (e) { at = -1; }
+      if (at < 0) { ta.value = `[\n${body}\n]`; ta.selectionStart = ta.selectionEnd = ta.value.length; return; }
+      const head = text.slice(0, at).replace(/\s*$/, "");
+      const sep = head.endsWith("[") ? "" : ",";
+      ta.value = `${head}${sep}\n${body}\n${text.slice(at)}`;
+      return;
+    }
+    const text = scriptCM.getValue();
+    let at = -1;
+    try { if (Array.isArray(JSON.parse(text))) at = text.lastIndexOf("]"); } catch (e) { at = -1; }
+    if (at < 0) { scriptCM.setValue(`[\n${body}\n]`); focusScript(); return; }
+    const head = text.slice(0, at).replace(/\s*$/, "");
+    const sep = head.endsWith("[") ? "" : ",";
+    const insert = `${sep}\n${body}\n`;
+    scriptCM.replaceRange(insert, scriptCM.posFromIndex(head.length + sep.length));
+    scriptCM.setCursor(scriptCM.posFromIndex(head.length + insert.length));
+    focusScript();
+  }
+
+  // Command palette for the editor: same registry the Console tab uses, but a
+  // click inserts the example into the document instead of the console input.
+  function renderScriptPalette() {
+    const q = $("script-palette-filter").value.trim().toLowerCase();
+    const list = $("script-command-list");
+    list.textContent = "";
+    for (const c of commandCatalog) {
+      if (q && !c.name.includes(q) && !c.summary.toLowerCase().includes(q)) continue;
+      const li = document.createElement("li");
+      const b = document.createElement("button");
+      b.type = "button";
+      const nm = document.createElement("strong"); nm.textContent = c.name;
+      const sm = document.createElement("small"); sm.textContent = c.summary;
+      const ex = document.createElement("code"); ex.textContent = JSON.stringify(c.example);
+      b.append(nm, sm, ex);
+      b.addEventListener("click", () => insertCommandExample(c.example));
+      li.appendChild(b);
+      list.appendChild(li);
+    }
+  }
 
   // ── scripts ──────────────────────────────────────────────
   async function loadScripts() {
@@ -333,25 +948,37 @@
     try {
       const d = await api("GET", `/api/scripts/${name}`);
       els.scriptName.value = name;
-      els.scriptEditor.value = JSON.stringify(d.script, null, 2);
+      setScriptText(JSON.stringify(d.script, null, 2));
       setMsg(els.scriptMsg, "");
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
   }
 
+  $("script-palette-filter").addEventListener("input", renderScriptPalette);
+  // Same Ctrl/Cmd-S binding for the textarea fallback path.
+  els.scriptEditor.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); $("btn-script-save").click(); }
+  });
+
   $("btn-new-script").addEventListener("click", () => {
     els.scriptsList.querySelectorAll(".selected").forEach(x => x.classList.remove("selected"));
     els.scriptName.value = "";
-    els.scriptEditor.value = "[]";
+    setScriptText("[]");
     setMsg(els.scriptMsg, "New script — set a name and Save");
   });
 
+  // Save parses what the EDITOR holds, not the textarea: with CodeMirror the
+  // textarea is a stale mirror unless we copy first. Invalid JSON is refused
+  // here with the same message the linter shows, so the button is never the
+  // only place a typo surfaces.
   $("btn-script-save").addEventListener("click", async () => {
     const name = els.scriptName.value.trim();
     if (!name) return setMsg(els.scriptMsg, "Name required", "err");
-    try { JSON.parse(els.scriptEditor.value); }
+    const text = scriptText();
+    let commands;
+    try { commands = JSON.parse(text); }
     catch (e) { return setMsg(els.scriptMsg, `Invalid JSON: ${e.message}`, "err"); }
     try {
-      await api("PUT", `/api/scripts/${name}`, { commands: JSON.parse(els.scriptEditor.value) });
+      await api("PUT", `/api/scripts/${name}`, { commands });
       setMsg(els.scriptMsg, "Saved", "ok");
       loadScripts();
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
@@ -374,11 +1001,18 @@
 
   $("btn-script-delete").addEventListener("click", async () => {
     const name = els.scriptName.value.trim();
-    if (!name || !confirm(`Delete ${name}?`)) return;
+    if (!name) return;
+    const ok = await askConfirm({
+      title: "Delete script?",
+      body: `"${name}.json" will be removed from the scripts folder. This cannot be undone.`,
+      okLabel: "Delete script",
+    });
+    if (!ok) return;
     try {
       await api("DELETE", `/api/scripts/${name}`);
-      els.scriptName.value = ""; els.scriptEditor.value = "";
+      els.scriptName.value = ""; setScriptText("");
       loadScripts();
+      toast(`Deleted ${name}`, "ok");
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
   });
 // ── filters (Qt parity: schema cards + drag-drop order) ──
@@ -386,57 +1020,329 @@
   async function loadFilters() {
     try {
       const d = await api("GET", "/api/filters");
-      filterDefs = d.filters;
+      // P20: keep the local collapse state across a reload. `filterDefs` is
+      // replaced wholesale, so without carrying `collapsed` over, every poll
+      // would re-expand the cards the operator had just folded away.
+      const prev = new Map(filterDefs.map(f => [f.name, f.collapsed]));
+      filterDefs = d.filters.map(f => ({ ...f, collapsed: prev.get(f.name) || false }));
       filterOrder = d.order;
+      otsuValue = d.otsu_value ?? null;
       renderFilters();
     } catch (e) { console.warn(e); }
   }
 
+  /* P20: per-filter Global/ROI switch. It is greyed out — and forced to Global —
+     when no ROI exists, because "apply to the ROI" with no ROI has no meaning
+     and previously meant "the whole frame", silently. */
+  /* P20: single place the ROI is recorded. Three paths can change it — drawing
+     one, clearing it, and the server restoring a persisted one on startup — and
+     each has to do the same three things: repaint the stream overlay, tell the
+     scope switches whether they are live, and show the bounds. Setting
+     `histRoi` alone (as the draw path used to) left every scope switch greyed
+     out while a perfectly good ROI existed. */
+  function setRoi(roi) {
+    histRoi = roi;
+    currentRoi = roi;
+    const st = $("roi-state");
+    if (st) st.textContent = roi ? `ROI ${roi.join(", ")}` : "No ROI";
+    redrawCanvas();
+    // P20: clearing the ROI must also clear "roi" scope on the server. Left
+    // alone, a filter kept claiming to be ROI-scoped while applying to the whole
+    // frame, and then silently became ROI-scoped again the moment a new ROI was
+    // drawn — a behaviour change the operator never asked for and never saw.
+    //
+    // The local scope is updated FIRST and the cards are rendered once, after
+    // the promises settle. Rendering before them (as this did) left every card
+    // showing a checked, greyed-out "ROI only" box for a filter the server had
+    // already put back to global: the UI claimed ROI scoping that no longer
+    // existed. Clearing is rare, so a brief wait is not user-visible.
+    if (!roi) {
+      const wasRoi = filterDefs.filter((f) => f.scope === "roi");
+      wasRoi.forEach((f) => { f.scope = "global"; });
+      if (els.filterCards && filterDefs.length) renderFilters();
+      wasRoi.forEach((f) => api("POST", "/api/filters/set",
+        { name: f.name, enabled: f.enabled, params: f.params, scope: "global" })
+        .catch(() => {}));
+    } else if (els.filterCards && filterDefs.length) {
+      // Re-render so each card's ROI checkbox picks up the new availability, and
+      // so the greyed-out state clears the moment a region exists.
+      renderFilters();
+    }
+  }
+
+  function scopeSwitch(f) {
+    const hasRoi = !!currentRoi;
+    const on = (f.scope || "global") === "roi";
+    return `<label class="fparam fc-scope" title="${hasRoi
+      ? "ROI: apply only inside the region set at the top of this panel"
+      : "Set an ROI first — until then this filter applies to the whole frame"}">
+      <input type="checkbox" class="fc-scope-box" data-f="${f.name}" ${on ? "checked" : ""}
+        ${hasRoi ? "" : "disabled"}/> ROI only</label>`;
+  }
+
+  /* P24: the histogram plot, mounted into the Histogram Mask card.
+     One canvas, created here and re-parented on every render. The card is
+     rebuilt with innerHTML each time, so a canvas declared in the markup would
+     be thrown away (and lose its bitmap and listeners) on the first state
+     change. Re-parenting the same node keeps all three. */
+  function createHistogramCanvas() {
+    const wrap = document.createElement("div");
+    wrap.id = "hist-section";
+    const canvas = document.createElement("canvas");
+    canvas.id = "hist-canvas";
+    // Width/height attributes are the BACKING STORE, set by fitCanvas() to the
+    // displayed size x dpr. These initial values only avoid a 300x150 default
+    // flash on the very first frame.
+    canvas.width = 380; canvas.height = 120;
+    canvas.title = "Drag the dashed Min/Max handles, or type in the Min/Max "
+                 + "inputs above, to set the mask range";
+    const status = document.createElement("span");
+    status.id = "hist-status";
+    status.className = "msg";
+    wrap.appendChild(canvas);
+    wrap.appendChild(status);
+    els.histCanvas = canvas;          // bound by reference; the node never changes
+    return wrap;
+  }
+
+  function mountHistogramInCard() {
+    if (!els.filterCards) return;
+    const slot = els.filterCards.querySelector("#hist-slot");
+    if (!slot) return;
+    if (!els.histCanvas) createHistogramCanvas();
+    // Moving an existing node is a no-op when it is already in place, so this
+    // is safe to call on every render.
+    if (els.histCanvas.parentElement !== slot) slot.appendChild(els.histCanvas);
+  }
+
   function paramInput(f, p) {
     const v = f.params[p.key];
+    // A param may carry its own human label and tooltip; fall back to the raw
+    // key. "delta"/"threshold" are the schema's names, not the operator's — the
+    // card says "Lag" and "Noise", and H3 exists to stop them being stripped
+    // back to the bare keys.
+    const lbl = p.label || p.key;
+    const tip = p.title ? ` title="${p.title}"` : "";
     if (p.type === "bool")
-      return `<label class="fparam"><input type="checkbox" data-f="${f.name}" data-p="${p.key}" ${v ? "checked" : ""}/> ${p.key}</label>`;
+      return `<label class="fparam"><input type="checkbox" data-f="${f.name}" data-p="${p.key}" ${v ? "checked" : ""}/> ${lbl}</label>`;
     if (p.type === "choice")
-      return `<label class="fparam">${p.key} <select data-f="${f.name}" data-p="${p.key}">` +
+      return `<label class="fparam"${tip}>${lbl} <select data-f="${f.name}" data-p="${p.key}">` +
         p.options.map(o => `<option ${o === v ? "selected" : ""}>${o}</option>`).join("") + "</select></label>";
-    return `<label class="fparam">${p.key} <input type="number" data-f="${f.name}" data-p="${p.key}"
+    // P20: the Threshold filter's value gets a slider beside the number. Dragging
+    // a 0..255 threshold by typing is needlessly indirect, and it is the one
+    // parameter an operator tunes by feel. Both controls stay in sync.
+    if (f.name === "threshold" && p.key === "value")
+      return `<label class="fparam fparam-slider">${p.key}
+        <input type="range" class="fc-thresh-slider" data-f="${f.name}" data-p="${p.key}"
+          min="${p.min}" max="${p.max}" step="${p.step}" value="${v}"
+          aria-label="Threshold value"/>
+        <input type="number" class="fc-thresh-num" data-f="${f.name}" data-p="${p.key}"
+          min="${p.min}" max="${p.max}" step="${p.step}" value="${v}" style="width:64px"></label>`;
+    return `<label class="fparam"${tip}>${lbl} <input type="number" data-f="${f.name}" data-p="${p.key}"
       min="${p.min}" max="${p.max}" step="${p.step}" value="${v}" style="width:70px"></label>`;
   }
 
+  /* P13: Otsu as a recommendation on the Threshold filter. The server runs
+     cv2.THRESH_OTSU per frame and reports the split it chose; this offers it as
+     a one-click value instead of leaving the operator to read it off the
+     histogram. It used to live on the tracker, where it re-ran Otsu per frame
+     and offered a number for a DIFFERENT image (the view) than the one the
+     tracker thresholds (the raw scene). */
+  function thresholdOtsuRow() {
+    const v = otsuValue;
+    // No suggestion yet: say nothing. The mode selector right above it already
+    // offers "Otsu", so an extra sentence telling the reader to pick it is
+    // noise that only ever appears in the state where there is nothing to say.
+    if (v == null) return "";
+    return `<div class="fc-otsu"><span class="otsu-txt">Otsu suggests ${v}</span>
+      <button type="button" class="btn btn-sm otsu-use" data-v="${v}">Use ${v}</button></div>`;
+  }
+
   function renderFilters() {
-    // Filter cards (enable + params)
-    els.filterCards.innerHTML = filterDefs.map(f => `<div class="filter-card ${f.enabled ? "fc-on" : "fc-off"}" data-name="${f.name}">
-      <label class="fc-head"><input type="checkbox" class="fc-enable" data-f="${f.name}" ${f.enabled ? "checked" : ""}/>
+    // Filter cards (enable + params). Each card carries its OWN gear, so it is
+    // unambiguous which parameters the settings dialog is about; a single gear
+    // for the whole pane made it look like one dialog covered every filter.
+    // P20 adds two more per-card controls: a +/− collapse (its own dropdown,
+    // sitting beside the gear — NOT a replacement for the section dropdowns)
+    // and a Global/ROI scope switch.
+    els.filterCards.innerHTML = filterDefs.map(f => `<div class="filter-card ${f.enabled ? "fc-on" : "fc-off"} ${f.collapsed ? "fc-collapsed" : ""}" data-name="${f.name}">
+      <div class="fc-head"><label class="fc-head-main"><input type="checkbox" class="fc-enable" data-f="${f.name}" ${f.enabled ? "checked" : ""}/>
         <strong>${f.label}</strong><span class="fc-state">${f.enabled ? "ON" : "OFF"}</span></label>
-      <div class="fc-params">${f.params_schema.map(p => paramInput(f, p)).join("")}</div>
+        <div class="fc-head-tools">
+          <button type="button" class="fc-collapse" data-f="${f.name}"
+            aria-expanded="${!f.collapsed}" aria-label="${f.collapsed ? "Expand" : "Collapse"} ${f.label}">${f.collapsed ? "+" : "−"}</button>
+          <button type="button" class="btn-icon pane-gear filter-gear" data-filter="${f.name}"
+            title="${f.label} settings" aria-label="${f.label} settings">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-gear"/></svg></button>
+        </div></div>
+      <div class="fc-params" ${f.collapsed ? "hidden" : ""}>
+        ${f.params_schema.map(p => paramInput(f, p)).join("")}
+        ${scopeSwitch(f)}
+      </div>
+      ${f.name === "threshold" ? thresholdOtsuRow() : ""}
+      ${f.name === "histogram_mask" ? '<div class="fc-plot" id="hist-slot"></div>' : ""}
     </div>`).join("");
+    // P24: the histogram canvas is created ONCE and re-parented into the Histogram
+    // Mask card after each render. Declaring it in the markup is not an option:
+    // renderFilters() replaces the whole card list via innerHTML on every state
+    // change, which would destroy a canvas element and its bitmap on each redraw.
+    // Re-parenting keeps the same node (and its event listeners) alive.
+    mountHistogramInCard();
     // Drag-drop order list
     els.filterOrderUl.innerHTML = filterDefs.map(f =>
       `<li class="dnd-item ${f.enabled ? "dnd-on" : "dnd-off"}" draggable="true" data-f="${f.name}">
         ${f.label}
       </li>`).join("");
     bindDnD();
+    // Per-filter gear. Stop propagation so it never lands on the card's own
+    // click/change handler, which would re-apply the filter behind the dialog.
+    els.filterCards.querySelectorAll(".filter-gear").forEach(btn =>
+      btn.addEventListener("click", (e) => {
+        e.preventDefault(); e.stopPropagation();
+        window.PaneSettings.open("filter:" + btn.dataset.filter);
+      }));
     // Param change handlers → live apply
     els.filterCards.querySelectorAll(".fc-enable").forEach(cb =>
       cb.addEventListener("change", () => applyFilter(cb.dataset.f)));
-    els.filterCards.querySelectorAll("[data-p]").forEach(inp =>
-      inp.addEventListener("change", () => applyFilter(inp.dataset.f)));
+    // P20: slider and number must not fight. `input` fires continuously while
+    // dragging, so the pair is synced live but the filter is only re-applied on
+    // `change` (mouse-up) — one POST per drag instead of one per pixel.
+    els.filterCards.querySelectorAll(".fc-thresh-slider, .fc-thresh-num").forEach(inp => {
+      const card = inp.closest(".filter-card");
+      // P24: apply WHILE dragging, not on release. The slider was only calling
+      // applyFilter on `change`, which for a range input fires on mouse-up, so
+      // the number tracked the drag but the view stayed frozen until you let
+      // go — the operator tunes a threshold by watching the picture change, so
+      // the picture has to move with the handle.
+      //
+      // Debounced, because a drag emits `input` per pixel: at 255 steps a
+      // full-width sweep would be 255 POSTs. 45ms is below the point a human
+      // reads as lag and above one request per animation frame.
+      let liveTimer = null;
+      inp.addEventListener("input", () => {
+        const num = card.querySelector(".fc-thresh-num"), sl = card.querySelector(".fc-thresh-slider");
+        if (inp === sl) num.value = sl.value; else sl.value = inp.value;
+        clearTimeout(liveTimer);
+        liveTimer = setTimeout(() => applyFilter(inp.dataset.f), 45);
+      });
+      // `change` still applies, so keyboard arrows and a typed value commit
+      // immediately, and it flushes the debounce that `input` scheduled.
+      inp.addEventListener("change", () => {
+        clearTimeout(liveTimer);
+        applyFilter(inp.dataset.f);
+      });
+    });
+    els.filterCards.querySelectorAll("[data-p]:not(.fc-thresh-slider):not(.fc-thresh-num)")
+      .forEach(inp => inp.addEventListener("change", () => applyFilter(inp.dataset.f)));
+    // P20: the scope switch sends the same payload as any other param change, so
+    // it needs no endpoint of its own — the server just reads one more key.
+    els.filterCards.querySelectorAll(".fc-scope-box").forEach(cb =>
+      cb.addEventListener("change", () => applyFilter(cb.dataset.f)));
+    // P20: per-card collapse. State is local, not server-side: it is a view
+    // preference, like the pane collapse, and persisting it in filters.json
+    // would mean a re-render on every unrelated filter change.
+    els.filterCards.querySelectorAll(".fc-collapse").forEach(btn =>
+      btn.addEventListener("click", (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const name = btn.dataset.f;
+        const def = filterDefs.find(x => x.name === name);
+        if (!def) return;
+        def.collapsed = !def.collapsed;
+        renderFilters();
+      }));
+    bindOtsuUse();
+    syncHistogramControls();
   }
 
   async function applyFilter(name) {
     const card = els.filterCards.querySelector(`.filter-card[data-name="${name}"]`);
     const enabled = card.querySelector(".fc-enable").checked;
     const params = {};
+    // Both threshold controls carry data-p, but they are the SAME parameter, so
+    // collecting both would send a duplicate key. The number is authoritative
+    // (the slider is kept in sync with it).
     card.querySelectorAll("[data-p]").forEach(inp => {
+      if (inp.classList.contains("fc-thresh-slider")) return;
       params[inp.dataset.p] = inp.type === "checkbox" ? inp.checked :
         (inp.tagName === "SELECT" ? inp.value : +inp.value);
     });
+    // P20: with no ROI the switch is disabled and MUST report "global", not the
+    // stored value — otherwise clearing the ROI would leave a filter claiming to
+    // be ROI-scoped while actually applying globally.
+    const scope = currentRoi && card.querySelector(".fc-scope-box").checked ? "roi" : "global";
     try {
-      await api("POST", "/api/filters/set", { name, enabled, params });
-      setMsg($("hist-status") , "", "");
-      await loadFilters();
+      const r = await api("POST", "/api/filters/set", { name, enabled, params, scope });
+      reconcileFilterCard(r.filter);
+      // Switching the Threshold filter into Otsu mode makes the server start
+      // reporting a split, so pull it and repaint just that card's suggestion.
+      if (name === "threshold") {
+        const d = await api("GET", "/api/filters");
+        otsuValue = d.otsu_value ?? null;
+        const card2 = els.filterCards.querySelector('.filter-card[data-name="threshold"]');
+        const row = card2 && card2.querySelector(".fc-otsu");
+        // thresholdOtsuRow() returns "" when there is no suggestion, so the row
+        // can be missing as well as stale. Replace-or-insert: patching
+        // `row.outerHTML` alone left the suggestion invisible until a full
+        // re-render, which is the one moment it is actually needed.
+        const html = thresholdOtsuRow();
+        if (html) {
+          if (row) row.outerHTML = html;
+          else if (card2) card2.insertAdjacentHTML("beforeend", html);
+        } else if (row) {
+          row.remove();
+        }
+        bindOtsuUse();
+      }
     } catch (e) { toast(`Filter ${name}: ${e.message}`, "err"); }
   }
+
+  // "Use N" writes the suggestion into the value box and applies it. The box is
+  // the source of truth, so a full card re-render would be pointless churn.
+  function bindOtsuUse() {
+    els.filterCards.querySelectorAll(".otsu-use").forEach(btn =>
+      btn.addEventListener("click", () => {
+        const input = els.filterCards.querySelector(
+          '.filter-card[data-name="threshold"] [data-p="value"]');
+        if (!input) return;
+        input.value = btn.dataset.v;
+        applyFilter("threshold");
+      }));
+  }
+
+  // Patch one card + its order entry in place. A full reload here would rebuild
+  // the DOM under the user's cursor and drop focus mid-edit.
+  function reconcileFilterCard(f) {
+    if (!f || !f.name) return;
+    const def = filterDefs.find(x => x.name === f.name);
+    // P20: the server echoes scope back; keep it in step so a reload or a second
+    // browser sees the same state. `collapsed` is deliberately NOT touched —
+    // it is local view state, not something the server owns.
+    if (def) {
+      def.enabled = f.enabled;
+      if (f.scope) def.scope = f.scope;
+      Object.assign(def.params, f.params || {});
+    }
+    const card = els.filterCards.querySelector(`.filter-card[data-name="${f.name}"]`);
+    if (card) {
+      card.classList.toggle("fc-on", !!f.enabled);
+      card.classList.toggle("fc-off", !f.enabled);
+      const badge = card.querySelector(".fc-state");
+      if (badge) badge.textContent = f.enabled ? "ON" : "OFF";
+    }
+    const item = els.filterOrderUl.querySelector(`.dnd-item[data-f="${f.name}"]`);
+    if (item) {
+      item.classList.toggle("dnd-on", !!f.enabled);
+      item.classList.toggle("dnd-off", !f.enabled);
+    }
+    syncHistogramControls();
+  }
+
+  // P24: the histogram plot and the Histogram Mask card edit the same filter, so
+  // there is nothing left to mirror — the card is rendered straight from
+  // `filterDefs` and the plot reads the card's live values (see histRange()).
+  // A second set of Min/Max inputs used to sit under the plot, which meant two
+  // controls for one filter and a silent way for them to disagree.
+  function syncHistogramControls() { /* card is the single source; nothing to sync */ }
 
   function bindDnD() {
     let dragged = null;
@@ -468,8 +1374,10 @@
         `<li class="pane-item" data-name="${t.name}">
            <span style="color:${t.active ? "#0f0" : "#f33"}">●</span> ${t.name}${t.enabled ? "" : " (off)"}
          </li>`).join("") || "<li class='pane-item'>none — click + Add</li>";
-      els.trackersList.querySelectorAll(".pane-item").forEach(li =>
-        li.addEventListener("click", () => openTracker(li.dataset.name)));
+      els.trackersList.onclick = (event) => {
+        const item = event.target.closest(".pane-item[data-name]");
+        if (item) openTracker(item.dataset.name);
+      };
       const sd = await api("GET", "/api/scripts");
       $("trk-script").innerHTML = sd.scripts.map(s => `<option>${s.name}</option>`).join("");
       redrawCanvas();
@@ -481,45 +1389,160 @@
     els.trackerEditor.style.display = "block";
     $("trk-name").value = t.name;
     $("trk-enabled").checked = t.enabled;
-    const g = (t.gates && t.gates[0]) || {};
-    $("trk-ax").value = (g.point_a || [0, 0])[0];
-    $("trk-ay").value = (g.point_a || [0, 0])[1];
-    $("trk-bx").value = (g.point_b || [0, 0])[0];
-    $("trk-by").value = (g.point_b || [0, 0])[1];
-    $("trk-thresh").value = g.threshold != null ? g.threshold : 128;
-    $("trk-hyst").value = g.hysteresis != null ? g.hysteresis : 10;
-    $("trk-inv").checked = !!g.inverted;
+    const isArray = t.type === "array";
+    // Arrays keep their "run" semantics, so the reset label has to say so.
+    $("btn-tracker-reset").textContent = isArray ? "Reset array state" : "Reset edge state";
+    $("trk-line-fields").hidden = isArray;
+    $("trk-array-fields").hidden = !isArray;
+    // Arrays redraw through the per-gate Redraw buttons, so the header button
+    // is only meaningful for a single line gate.
+    $("btn-tracker-edit-points").style.display = isArray ? "none" : "";
+    $("btn-tracker-edit-points").textContent = "Edit Points";
+    if (isArray) {
+      // P13: 1 dp. The stored values are perspective-transformed floats with 17
+      // significant digits, which is noise: a frame pixel is ~0.1 of these units
+      // and the operator places gates by eye. The exact value stays in the
+      // tracker; this is only the display.
+      const px = (v) => (Math.round(v * 10) / 10);
+      const fmt = g => g && g.point_a && g.point_b
+        ? `(${px(g.point_a[0])}, ${px(g.point_a[1])}) → (${px(g.point_b[0])}, ${px(g.point_b[1])})`
+        : "—";
+      $("trk-start-a").textContent = fmt(t.start_gate);
+      $("trk-end-a").textContent = fmt(t.end_gate);
+      const g = t.start_gate || {};
+      $("trk-thresh").value = g.threshold != null ? g.threshold : 128;
+      $("trk-inv").checked = !!g.inverted;
+    } else {
+      const g = (t.gates && t.gates[0]) || {};
+      $("trk-ax").value = (g.point_a || [0, 0])[0];
+      $("trk-ay").value = (g.point_a || [0, 0])[1];
+      $("trk-bx").value = (g.point_b || [0, 0])[0];
+      $("trk-by").value = (g.point_b || [0, 0])[1];
+      $("trk-thresh").value = g.threshold != null ? g.threshold : 128;
+      $("trk-inv").checked = !!g.inverted;
+    }
     const a = (t.actions && t.actions[0]) || { edge: "rising", command: "", enabled: true };
     $("trk-edge").value = a.edge || "rising";
     if (a.command) $("trk-script").value = a.command;
     $("trk-act-enabled").checked = a.enabled !== false;
   }
 
-  $("btn-tracker-add").addEventListener("click", () => {
-    // Qt flow: Add → click two points on the stream to draw the gate
-    if (!trackersCache.some(t => t.name === `Tracker${trackersCache.length + 1}`))
-      beginGateDraw(null);
-    else
-      openTrackerEditor({ name: `Tracker${trackersCache.length + 1}`, enabled: true,
-        gates: [{ point_a: [100, 100], point_b: [400, 100], threshold: 128, hysteresis: 10 }],
-        actions: [{ target: "script", command: "", edge: "rising", enabled: true }],
-        color: [0, 255, 0] });
-    selectedTracker = null;
+  // ── Add dropdown: Line gate | Array ─────────────────────────
+  // Anchored beside the Add button (the pane-header is the positioning
+  // context), not pinned to a screen corner.
+  const addMenu = $("tracker-add-menu"), addBtn = $("btn-tracker-add");
+  let pendingArray = null;   // {name, start:{point_a,point_b}} between the two draws
+  function closeAddMenu() {
+    addMenu.hidden = true;
+    addBtn.setAttribute("aria-expanded", "false");
+  }
+  addBtn.addEventListener("click", e => {
+    e.stopPropagation();
+    const open = addMenu.hidden;
+    addMenu.hidden = !open;
+    addBtn.setAttribute("aria-expanded", String(open));
+  });
+  addMenu.querySelectorAll("[data-new-tracker]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.newTracker;
+      closeAddMenu();
+      if (kind === "array") startArrayCreation();
+      else beginGateDraw(null);
+    });
+  });
+  document.addEventListener("click", e => {
+    if (!addMenu.hidden && !addMenu.contains(e.target) && e.target !== addBtn) closeAddMenu();
   });
 
+  function nextTrackerName(prefix) {
+    let i = trackersCache.length + 1;
+    while (trackersCache.some(t => t.name === `${prefix}${i}`)) i++;
+    return `${prefix}${i}`;
+  }
+
+  function startArrayCreation() {
+    pendingArray = { name: nextTrackerName("Array"), start: null };
+    if (!setInteractionState(ISTATE.GATE_DRAW)) return;
+    canvas.style.cursor = "crosshair";
+    toast("Array: draw the START gate — a line across the channel entrance");
+  }
+
+  function newGate(a, b) {
+    return { name: "Gate", point_a: a, point_b: b,
+             threshold: 128, inverted: false, edge_trigger: "both" };
+  }
+
+  // The hand-drawn gates only say WHERE along the channel to look; the server
+  // re-measures the channel and rewrites the gates to its edges. That stable
+  // anchor is the ROI, so every redraw has to send it — otherwise the server
+  // would keep re-deriving the ROI from gates it had already rewritten, and
+  // the channel would drift a little further on each redraw.
+  function gateMid(g) {
+    return [(g.point_a[0] + g.point_b[0]) / 2, (g.point_a[1] + g.point_b[1]) / 2];
+  }
+  function withRoi(t, startGate, endGate) {
+    t.roi = [gateMid(startGate), gateMid(endGate)];
+    return t;
+  }
+
+  // `pending` is passed in rather than read from the module variable, because the
+  // completion path calls exitDrawMode() first and that deliberately clears it.
+  async function createArrayTracker(pending) {
+    const p = pending || pendingArray;
+    if (!p) return;
+    const existing = p.existing;
+    const t = withRoi({
+      ...(existing || {}),
+      name: p.name, type: "array",
+      enabled: existing ? existing.enabled !== false : true,
+      start_gate: { ...p.start, name: "Start" },
+      end_gate: { ...p.end, name: "End" },
+      actions: existing ? (existing.actions || []) : [],
+      color: [0, 255, 0],
+    }, p.start, p.end);
+    pendingArray = null;
+    const list = existing
+      ? trackersCache.map(x => (x.name === t.name ? t : x))
+      : [...trackersCache, t];
+    try {
+      await api("PUT", "/api/trackers", { trackers: list });
+      toast(`${t.name} ${existing ? "updated" : "created"}`, "ok");
+      selectedTracker = t.name;
+      await loadTrackers();
+      openTracker(t.name);
+    } catch (e) { toast(`Array tracker: ${e.message}`, "err"); }
+  }
+
   function trackerFromForm() {
-    return {
+    const base = {
       name: $("trk-name").value.trim() || "Tracker",
       enabled: $("trk-enabled").checked,
-      gates: [{ name: "Gate", point_a: [+$("trk-ax").value, +$("trk-ay").value],
-                point_b: [+$("trk-bx").value, +$("trk-by").value],
-                inverted: $("trk-inv").checked,
-                threshold: +$("trk-thresh").value, hysteresis: +$("trk-hyst").value,
-                edge_trigger: "both" }],
       actions: [{ target: "script", command: $("trk-script").value,
                   edge: $("trk-edge").value, enabled: $("trk-act-enabled").checked }],
       color: [0, 255, 0],
     };
+    const t = trackersCache.find(t => t.name === selectedTracker) || {};
+    if (t.type === "array") {
+      // An array keeps threshold/inverted at the TOP level; ChannelTracker
+      // __post_init__ copies them onto both gates and overwrites anything sent
+      // inside them. Writing them into the gates (as this used to) was silently
+      // discarded, so moving the Threshold slider and pressing Save did nothing.
+      return { ...base, type: "array",
+        start_gate: t.start_gate, end_gate: t.end_gate,
+        // Preserve the existing ROI: saving a threshold or an edge action is
+        // not a redraw, and sending a fresh ROI here would re-anchor wall
+        // detection on the server-rewritten gates.
+        roi: t.roi || [gateMid(t.start_gate), gateMid(t.end_gate)],
+        threshold: +$("trk-thresh").value, inverted: $("trk-inv").checked,
+        length_tolerance: t.length_tolerance };
+    }
+    return { ...base, type: t.type || "gate",
+      gates: [{ ...(t.gates || [])[0], name: "Gate",
+                point_a: [+$("trk-ax").value, +$("trk-ay").value],
+                point_b: [+$("trk-bx").value, +$("trk-by").value],
+                inverted: $("trk-inv").checked,
+                threshold: +$("trk-thresh").value,
+                edge_trigger: "both" }] };
   }
 $("btn-tracker-save").addEventListener("click", async () => {
     const nt = trackerFromForm();
@@ -533,29 +1556,85 @@ $("btn-tracker-save").addEventListener("click", async () => {
     } catch (e) { toast(`Tracker save: ${e.message}`, "err"); }
   });
 
-  // Gate settings apply live (Qt parity): Inverted / Threshold / Hysteresis
-  for (const id of ["trk-inv", "trk-thresh", "trk-hyst"]) {
+  // Tracker settings apply live (Qt parity). Threshold persistence goes through
+  // the shared rule so array trackers (tracker + both gates) stay in sync.
+  for (const id of ["trk-inv", "trk-thresh"]) {
     $(id).addEventListener("change", async () => {
       if (!selectedTracker) return;
       const t = trackersCache.find(t => t.name === selectedTracker);
-      if (!t || !t.gates || !t.gates.length) return;
-      t.gates[0].inverted = $("trk-inv").checked;
-      t.gates[0].threshold = +$("trk-thresh").value;
-      t.gates[0].hysteresis = +$("trk-hyst").value;
+      if (!t) return;
+      const gates = t.type === "array" ? [t.start_gate, t.end_gate] : t.gates || [];
+      for (const g of gates) {
+        if (!g) continue;
+        g.inverted = $("trk-inv").checked;
+      }
+      if (!InteractionState.applyThreshold(t, $("trk-thresh").value)) return;
       t.enabled = $("trk-enabled").checked;
       try { await api("PUT", "/api/trackers", { trackers: trackersCache }); }
-      catch (e) { toast(`Gate update: ${e.message}`, "err"); }
+      catch (e) { toast(`Tracker update: ${e.message}`, "err"); }
     });
   }
 
+  // Recalibrate (array) and Fit to walls (line gate) are the ONLY things that
+  // re-detect the channel. Threshold, edge and save changes deliberately leave
+  // the geometry alone: the channel is static for a run, and re-detecting from
+  // an arbitrary frame made the overlay jump every time any of those was
+  // touched. P25: a line gate joins the array here, as an opt-in.
+  async function fitToWalls() {
+    const t = trackersCache.find(t => t.name === selectedTracker);
+    if (!t) return toast("Select a tracker first", "err");
+    const isArray = t.type === "array";
+    if (!isArray && t.type !== "gate") return toast("Select a gate or array tracker first", "err");
+    try {
+      // snap=true: re-detect the channel AND rewrite the gate(s) to cross it
+      // square, wall to wall. A hand-drawn gate is however long and at whatever
+      // angle it was clicked, which makes the rectified strip pinch along its
+      // length; snapping fixes the width for the whole run.
+      const r = await api("POST",
+        `/api/trackers/${encodeURIComponent(selectedTracker)}/recalibrate?snap=true`);
+      if (r.snapped) {
+        const mine = trackersCache.find(x => x.name === selectedTracker);
+        if (isArray) {
+          Object.assign(mine.start_gate, r.gates.start_gate);
+          Object.assign(mine.end_gate, r.gates.end_gate);
+        } else if (r.gate) {
+          Object.assign(mine.gates[0], r.gate);
+        }
+        await api("PUT", "/api/trackers", { trackers: trackersCache });
+        await loadTrackers();
+        openTracker(selectedTracker);
+        toast(isArray ? "Channel re-detected; gates re-cropped to the walls"
+                      : "Gate fitted to the channel walls", "ok");
+      } else {
+        toast(isArray ? "Channel re-detected — no channel found to snap the gates to"
+                      : "No channel found — the gate was left exactly as drawn", "err");
+      }
+    } catch (e) { toast(`Fit: ${e.message}`, "err"); }
+  }
+  $("btn-trk-recalibrate").addEventListener("click", fitToWalls);
+  $("btn-trk-fit-gate").addEventListener("click", fitToWalls);
+
+  // P13: the "Auto" (Otsu) button is gone from the tracker — Otsu is a filter
+  // now (Filters ▸ Threshold), not a per-tracker action.
+
   $("btn-tracker-delete").addEventListener("click", async () => {
-    if (!selectedTracker || !confirm(`Delete ${selectedTracker}?`)) return;
-    const others = trackersCache.filter(t => t.name !== selectedTracker);
-    await api("PUT", "/api/trackers", { trackers: others });
-    selectedTracker = null;
-    els.trackerEditor.style.display = "none";
-    els.trackerEmpty.style.display = "block";
-    loadTrackers();
+    if (!selectedTracker) return;
+    const name = selectedTracker;
+    const ok = await askConfirm({
+      title: "Delete tracker?",
+      body: `"${name}" will be removed, along with its gate geometry and edge actions. This cannot be undone.`,
+      okLabel: "Delete tracker",
+    });
+    if (!ok) return;
+    const others = trackersCache.filter(t => t.name !== name);
+    try {
+      await api("PUT", "/api/trackers", { trackers: others });
+      selectedTracker = null;
+      els.trackerEditor.style.display = "none";
+      els.trackerEmpty.style.display = "block";
+      await loadTrackers();
+      toast(`Deleted ${name}`, "ok");
+    } catch (e) { toast(`Delete ${name}: ${e.message}`, "err"); }
   });
 
   $("btn-tracker-reset").addEventListener("click", async () => {
@@ -563,6 +1642,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
   });
 
   function openTracker(name) {
+    const trackerTab = document.querySelector('.mini-tab[data-pane="trackers"]');
+    if (trackerTab && !trackerTab.classList.contains("active")) trackerTab.click();
     selectedTracker = name;
     els.trackersList.querySelectorAll(".pane-item").forEach(x =>
       x.classList.toggle("selected", x.dataset.name === name));
@@ -570,99 +1651,299 @@ $("btn-tracker-save").addEventListener("click", async () => {
     if (t) openTrackerEditor(t);
   }
 
-  setInterval(async () => {
-    const pane = document.querySelector('.mini-pane[data-pane="trackers"]');
-    if (!pane || !pane.classList.contains("active") || !selectedTracker) return;
-    try {
-      // live trigger state → gate color + list dot
-      const td = await api("GET", "/api/trackers");
-      let changed = false;
-      td.trackers.forEach(nt => {
-        const cur = trackersCache.find(c => c.name === nt.name);
-        if (cur && cur.active !== nt.active) { cur.active = nt.active; changed = true; }
-      });
-      if (changed) {
-        els.trackersList.querySelectorAll(".pane-item").forEach(li => {
-          const t = trackersCache.find(c => c.name === li.dataset.name);
-          const dot = li.querySelector("span");
-          if (t && dot) dot.style.color = t.active ? "#0f0" : "#f33";
-        });
-        redrawCanvas();
-      }
-      const d = await api("GET", `/api/trackers/${encodeURIComponent(selectedTracker)}/history`);
-      const h = d.history || [];
-      const edges = d.edges || [];
-      const ctx = els.trkHistory.getContext("2d");
-      const W = els.trkHistory.width, H = els.trkHistory.height;
+  async function renderTrackerPlot() {
+    if (!trackerTelemetry || !selectedTracker) return;
+    const t = trackerTelemetry.find(item => item.name === selectedTracker);
+    if (!t) return;
+    const selected = trackersCache.find(item => item.name === selectedTracker);
+    const isArray = t.type === "array";
+    // Arrays plot space, not time: x is position along the channel, so the
+    // trace is a "wave" that moves as droplets pass. The view-window slider is
+    // a time control and has no meaning here.
+    const windowInput = $("trk-window");
+    if (windowInput) windowInput.closest(".tracker-plot-controls").style.display = isArray ? "none" : "";
+    const allHistory = t.history || [], allEdges = t.edges || [];
+    const sampleCount = Math.max(1, Math.min(allHistory.length, Math.round((sourceFps || 30) * plotWindowSeconds)));
+    const h = allHistory.slice(-sampleCount), edges = allEdges.slice(-sampleCount);
+      const { W, H, ctx } = fitCanvas(els.trkHistory);
       ctx.clearRect(0, 0, W, H);
-      // y-axis ticks (0 / 128 / 255) + gridlines
+      // y-axis ticks + gridlines. BOTH kinds of plot are 0..255 grey: an array
+      // detector thresholds raw grey (`gray > threshold`), so its profile is
+      // mean grey, and a line gate plots grey. The array used to plot a 0..1
+      // liquid fraction here, which no 0..255 threshold could be drawn against.
       ctx.strokeStyle = "#333"; ctx.fillStyle = "#777"; ctx.font = "10px monospace";
-      [0, 128, 255].forEach(v => {
-        const y = H - (v / 255) * H;
-        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
-        ctx.fillText(v, 2, Math.max(9, y - 2));
+      const axisTicks = [0, 128, 255];
+      const axisMax = 255;
+      const axisLabel = (v) => String(v);
+      // P13: the labels sit in a 26px gutter on the left so they cannot collide
+      // with the trace or the "start" marker, which both begin at x=0.
+      const GUT = 26;
+      axisTicks.forEach(v => {
+        const y = H - (v / axisMax) * H;
+        ctx.beginPath(); ctx.moveTo(GUT, y); ctx.lineTo(W, y); ctx.stroke();
+        ctx.fillText(axisLabel(v), 2, Math.max(9, y - 2));
       });
+
+      if (isArray) return renderArraySpatial(ctx, W, H, t, selected, GUT);
+
       if (!h.length) return;
+      // Same gutter as the axis labels, so the trace starts clear of them.
+      const plotW = Math.max(1, W - GUT);
+      const xAt = (i) => GUT + (i / Math.max(h.length - 1, 1)) * plotW;
       ctx.strokeStyle = "#4af"; ctx.lineWidth = 1.5; ctx.beginPath();
       h.forEach((v, i) => {
-        const x = (i / Math.max(h.length - 1, 1)) * W;
         const y = H - (Math.min(255, Math.max(0, v)) / 255) * H;
-        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        i === 0 ? ctx.moveTo(xAt(i), y) : ctx.lineTo(xAt(i), y);
       });
-      ctx.stroke();
-      ctx.lineWidth = 1;
-      // edge-event dots (falling = green, rising = gray)
-      edges.forEach((ev, i) => {
-        if (!ev) return;
-        const x = (i / Math.max(h.length - 1, 1)) * W;
-        const y = H - (Math.min(255, Math.max(0, h[i])) / 255) * H;
-        ctx.fillStyle = ev === "falling" ? "#0f0" : "#888";
-        ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
-      });
+      ctx.stroke(); ctx.lineWidth = 1;
+      // P24: which edges FIRED, not which edge the action is configured for.
+      // The old test compared the marker against the <select> value, so a dot
+      // went green because the operator had picked "rising" in a dropdown --
+      // not because a droplet was detected. That is why the indicator updated
+      // about half the time: it was showing configuration, and `ev` is only
+      // ever "rising"/"falling" when there IS a detection on the plot.
+      const fired = new Set((h.edges || edges || []).filter(Boolean));
+      const selectedEdge = fired.size ? [...fired] : [];
       // draggable threshold line (live value of the form input)
       const th = +$("trk-thresh").value || 128;
+      const ty = InteractionState.yForThreshold(th, H, 255);
       ctx.strokeStyle = "#c33"; ctx.setLineDash([4, 4]);
-      ctx.beginPath(); ctx.moveTo(0, H - (th / 255) * H); ctx.lineTo(W, H - (th / 255) * H);
+      ctx.beginPath(); ctx.moveTo(GUT, ty); ctx.lineTo(W, ty);
       ctx.stroke(); ctx.setLineDash([]);
-      ctx.fillStyle = "#c33"; ctx.fillText(`thr ${th}`, W - 48, Math.max(9, H - (th / 255) * H - 3));
-    } catch (e) {}
-  }, 33);
-
-  // drag the tracker threshold line vertically
-  let thrDrag = false;
-  els.trkHistory.addEventListener("pointerdown", e => {
-    const r = els.trkHistory.getBoundingClientRect();
-    const y = (e.clientY - r.top) * els.trkHistory.height / r.height;
-    thrDrag = true;
-    els.trkHistory.setPointerCapture(e.pointerId);
-    setThrFromY(y);
-  });
-  function setThrFromY(y) {
-    const H = els.trkHistory.height;
-    const v = Math.max(0, Math.min(255, Math.round((1 - y / H) * 255)));
-    $("trk-thresh").value = v;
+      // An edge is the trace crossing the threshold, so the marker is pinned to
+      // that intersection (y = threshold) rather than to the post-edge peak.
+      edges.forEach((ev, i) => {
+        if (!ev) return;
+        const crossing = InteractionState.crossingX(h, i, th);
+        const x = GUT + ((crossing == null ? i : crossing) / Math.max(h.length - 1, 1)) * plotW;
+        const selectedDot = fired.has(ev);
+        ctx.fillStyle = selectedDot ? "#20e020" : "#777";
+        ctx.strokeStyle = selectedDot ? "#eaffea" : "#333";
+        ctx.lineWidth = selectedDot ? 1 : 0.5;
+        ctx.beginPath(); ctx.arc(x, ty, selectedDot ? 5 : 3.5, 0, Math.PI * 2);
+        ctx.fill(); if (selectedDot) ctx.stroke();
+      });
+      const lastRawEdge = [...edges].reverse().find(Boolean) || "none";
+      // P13: the selected edge is already shown by the <select> above and the
+      // last edge is implied by the flashing marker, so only the live value and
+      // the count earn their place here.
+      $("trk-measurements").textContent = `${Number(h[h.length - 1] || 0).toFixed(1)} · last ${lastRawEdge}`;
+      $("trk-edge-counters").textContent = `Detections ${t.count ?? 0}`;
   }
-  els.trkHistory.addEventListener("pointermove", e => {
-    if (!thrDrag) return;
-    const r = els.trkHistory.getBoundingClientRect();
-    setThrFromY((e.clientY - r.top) * els.trkHistory.height / r.height);
-  });
-  els.trkHistory.addEventListener("pointerup", async () => {
-    if (!thrDrag) return;
-    thrDrag = false;
-    // persist the new threshold into the selected tracker's gate
-    if (!selectedTracker) return;
-    const t = trackersCache.find(t => t.name === selectedTracker);
-    if (!t || !t.gates || !t.gates.length) return;
-    t.gates[0].threshold = +$("trk-thresh").value;
-    try { await api("PUT", "/api/trackers", { trackers: trackersCache }); }
-    catch (e) { toast(`Threshold: ${e.message}`, "err"); }
+
+  // The array run counters, shared by the plotted and no-profile paths so the
+  // two can never drift apart.
+  function arrayCounters(t) {
+    return `Droplets ${t.count ?? 0} · Size ${Number(t.width_px || 0).toFixed(1)} px` +
+           ` · Speed ${Number(t.speed_px_s || 0).toFixed(0)} px/s`;
+  }
+
+  // Array spatial plot: x = position along the channel (0 = start gate,
+  // 1 = end gate), y = mean intensity. A passing droplet shows as a bump that
+  // travels left-to-right, which is the "wave" the array type is for.
+  function renderArraySpatial(ctx, W, H, t, selected, GUT) {
+    // Mean GREY per column, 0..255 — the signal the threshold actually cuts.
+    const profile = t.raw_profile || t.profile || [];
+    // The threshold line is read from the input on EVERY frame, so dragging it
+    // moves the line under the cursor. It used to be a hardcoded H/2 that no
+    // edit could touch: the number moved, the plot did not.
+    const thVal = Math.max(0, Math.min(255, +$("trk-thresh").value || 0));
+    const th = H - (thVal / 255) * H;
+    if (!profile.length) {
+      // The threshold line is drawn BEFORE this early return on purpose. A
+      // threshold above the channel's grey range makes the channel vanish, and
+      // the old code returned first — so the handle vanished with it and the
+      // drag looked dead exactly when it mattered most.
+      ctx.strokeStyle = "#c33"; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(GUT, th); ctx.lineTo(W, th); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#c33"; ctx.font = "9px monospace";
+      ctx.fillText(`th ${Math.round(thVal)}`, GUT + 4, Math.max(9, th - 3));
+      $("trk-measurements").textContent = "No profile — check the gates span the channel";
+      // The counter still applies: droplets counted before the channel was lost
+      // are still droplets counted. Blanking it hid the run total exactly when
+      // something had gone wrong and the operator most wants to see it.
+      $("trk-edge-counters").textContent = arrayCounters(t);
+      return;
+    }
+    // start/end gate markers. The x mapping is offset by the axis gutter so the
+    // plot area and the label area do not overlap: position 0 sits at the gutter
+    // edge, not at the very left of the canvas.
+    const plotW = Math.max(1, W - GUT);
+    const xAt = (i) => GUT + (i / Math.max(profile.length - 1, 1)) * plotW;
+    ctx.strokeStyle = "#2a6"; ctx.lineWidth = 1; ctx.font = "9px monospace";
+    ctx.beginPath(); ctx.moveTo(GUT, H); ctx.lineTo(GUT, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(W, H); ctx.lineTo(W, 0); ctx.stroke();
+    ctx.fillStyle = "#2a6"; ctx.fillText("start", GUT + 3, 10); ctx.fillText("end", W - 22, 10);
+
+    // the trace, on the 0..255 grey scale
+    ctx.strokeStyle = "#4af"; ctx.lineWidth = 1.5; ctx.beginPath();
+    profile.forEach((v, i) => {
+      const y = H - (Math.min(255, Math.max(0, v)) / 255) * H;
+      i ? ctx.lineTo(xAt(i), y) : ctx.moveTo(xAt(i), y);
+    });
+    ctx.stroke(); ctx.lineWidth = 1;
+
+    // Threshold: fill the region that counts as "oil" so the bump is obvious.
+    // Canvas y grows DOWNWARD and `th` is measured from the top (the plot maps
+    // 255 -> y=0), so the two modes shade OPPOSITE halves:
+    //   normal   (active = grey >  threshold) -> the region ABOVE the line
+    //   inverted (active = grey <  threshold) -> the region BELOW it
+    // This was one unconditional fillRect that only swapped the colour, so the
+    // normal case highlighted the half that does NOT trigger. The shaded half
+    // has to follow `inverted` in geometry, not only in hue.
+    const inverted = !!selected?.start_gate?.inverted;
+    ctx.fillStyle = inverted ? "rgba(80,140,255,.16)" : "rgba(255,190,80,.16)";
+    ctx.fillRect(GUT, inverted ? th : 0, plotW, inverted ? H - th : th);
+    ctx.strokeStyle = "#c33"; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(GUT, th); ctx.lineTo(W, th); ctx.stroke(); ctx.setLineDash([]);
+    // Label the line so the drag has a visible handle, not just a hairline.
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#c33"; ctx.font = "9px monospace";
+    ctx.fillText(`th ${Math.round(thVal)}`, GUT + 4, Math.max(9, th - 3));
+
+    // P25: a green dot on each threshold crossing. The detector IS these two
+    // crossings -- the pair is the droplet and the gap between them is its size
+    // -- so this is the one place on screen where "what counted" and "what is
+    // drawn" are the same object. Green because this is a detection; red is
+    // already the gate lines on the canvas. Drawn on the trace at the threshold
+    // line, which is exactly where the server found the crossing.
+    for (const e of (t.droplet_edges || [])) {
+      if (!e || e.frac == null) continue;   // a frame with no profile reports none
+      const x = xAt(e.frac * Math.max(0, profile.length - 1));
+      const y = H - (Math.min(255, Math.max(0, +e.y || 0)) / 255) * H;
+      ctx.fillStyle = "#0f0";
+      ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // P13: the units are on the y-axis and the threshold is labelled on the
+    // line itself, so repeating both here was pure noise.
+    $("trk-measurements").textContent = `${profile.length} columns`;
+    // P13: the only genuinely diagnostic state is a channel that cannot be split
+    // at all. Everything else (threshold above or below the channel) is either
+    // working as configured or obvious on the plot, and the earlier prose here
+    // just restated it in words.
+    const curTh = +$("trk-thresh").value;
+    const hint = $("trk-thresh-hint");
+    if (hint) {
+      // reduce, not Math.min(...profile): a long channel would blow the stack.
+      let lo = Infinity, hi = -Infinity;
+      for (const v of profile) { if (v < lo) lo = v; if (v > hi) hi = v; }
+      const range = `Channel grey ${Math.round(lo)}–${Math.round(hi)}, threshold ${Math.round(curTh)}.`;
+      const bad = lo === hi ? "The channel is a flat grey — there is nothing to split."
+        : null;
+      hint.textContent = bad || "";
+      hint.title = range;
+      // P13: an empty <p> still owns its margin, so a blank hint left a gap in
+      // the layout. :empty is the only honest test — a whitespace-only string is
+      // not :empty, and that is the case a `hidden` toggle would miss.
+      hint.style.display = bad ? "" : "none";
+    }
+    $("trk-edge-counters").textContent = arrayCounters(t);
+  }
+
+  let plotWindowSeconds = 1;
+
+  function trackerIsFlashing(t) {
+    // P24: this used to also require the action's CONFIGURED edge to match the
+    // pulse's edge. That made the indicator show configuration, not detection:
+    // a rising detection on a tracker whose action was set to "falling"
+    // produced no green at all, which is why it appeared to update only about
+    // half the time. A droplet crossed the gate, so the gate goes green --
+    // what the action is configured to listen for is a separate question, and
+    // conflating them hid a real crossing from the operator.
+    const pulse = trackerPulses.get(t.name);
+    if (!pulse || pulse.edge !== t.last_edge) return false;
+    return performance.now() - pulse.started < TRACKER_FLASH_MS;
+  }
+
+  // P24: per-GATE flash for array trackers. The start and end gates are
+  // separate crossings, so they light independently: a droplet at the start
+  // gate must not paint the end gate green too. Returns true only for the gate
+  // the pulse actually fired on.
+  function gateIsFlashing(t, tag) {
+    if (t.type !== "array") return trackerIsFlashing(t);
+    const pulse = trackerPulses.get(t.name);
+    if (!pulse || pulse.edge !== t.last_edge) return false;
+    if (performance.now() - pulse.started >= TRACKER_FLASH_MS) return false;
+    return !pulse.gate || pulse.gate === tag;
+  }
+
+  function renderTrackerColors() {
+    els.trackersList.querySelectorAll(".pane-item[data-name]").forEach(li => {
+      const t = trackersCache.find(item => item.name === li.dataset.name);
+      const dot = li.querySelector("span");
+      if (!t || !dot) return;
+      // P24: detection-driven, same as the canvas. The action's configured edge
+      // is no longer consulted here -- a real crossing lights the dot.
+      dot.style.color = trackerIsFlashing(t) ? "#0f0" : "#f33";
+    });
+  }
+
+  const InteractionState = window.InteractionState;
+  const ISTATE = InteractionState.STATES;
+  const MIN_GATE_LENGTH_PX = 8;
+  /* A stray click-drag of a few pixels must not silently overwrite a good ROI.
+     16 frame px is still a tiny ROI, so this costs nothing in practice. */
+  const MIN_ROI_FRAME_PX = 16;
+
+  function bindThresholdDrag() {
+    const dragFromEvent = e => {
+      const r = els.trkHistory.getBoundingClientRect();
+      // cssSize, not el.height: the backing store is dpr-scaled, and the
+      // plot's y<->value mapping is defined in CSS pixels.
+      const { H } = cssSize(els.trkHistory);
+      const y = (e.clientY - r.top) * H / r.height;
+      $("trk-thresh").value = InteractionState.thresholdFromY(y, H, 255);
+      renderTrackerPlot();
+    };
+    els.trkHistory.addEventListener("pointerdown", e => {
+      if (!selectedTracker || !setInteractionState(ISTATE.THRESHOLD_DRAG)) return;
+      els.trkHistory.setPointerCapture(e.pointerId);
+      dragFromEvent(e);
+    });
+    els.trkHistory.addEventListener("pointermove", e => {
+      if (drawMode !== ISTATE.THRESHOLD_DRAG) return;
+      dragFromEvent(e);
+    });
+    const finish = async () => {
+      if (drawMode !== ISTATE.THRESHOLD_DRAG) return;
+      setInteractionState(null);
+      const t = trackersCache.find(item => item.name === selectedTracker);
+      if (!t || !InteractionState.applyThreshold(t, $("trk-thresh").value)) return;
+      try { await api("PUT", "/api/trackers", { trackers: trackersCache }); }
+      catch (e) { toast(`Threshold: ${e.message}`, "err"); }
+    };
+    els.trkHistory.addEventListener("pointerup", finish);
+    els.trkHistory.addEventListener("pointercancel", finish);
+  }
+
+  bindThresholdDrag();
+  const windowInput = $("trk-window");
+  windowInput?.addEventListener("input", () => {
+    plotWindowSeconds = +windowInput.value;
+    $("trk-window-value").textContent = `${plotWindowSeconds.toFixed(1)} s`;
+    renderTrackerPlot();
   });
 
   // ── stream draw layer: tracker gates + histogram ROI ─────
-  // Modes: null | "gate" (click 2 pts) | "roi" (drag rect)
+  // drawMode is the single interaction state (null = idle). Transitions are
+  // validated so a draw cannot silently become a pan or a drag.
   let drawMode = null, gatePts = [], roiDrag = null;
+  // Ctrl is a MODIFIER here, never a keypress action: keydown auto-repeat would
+  // otherwise flip the override on and off while the operator holds it.
+  let panOverrideHeld = false;
+  window.addEventListener("keydown", e => { if (e.key === "Control") panOverrideHeld = true; }, true);
+  window.addEventListener("keyup", e => { if (e.key === "Control") panOverrideHeld = false; }, true);
+  // Losing focus with Ctrl held would otherwise strand the override on.
+  window.addEventListener("blur", () => { panOverrideHeld = false; });
   let gateEditName = null, lastMouse = [0, 0], histRoi = null;
+  function setInteractionState(next) {
+    if (!InteractionState.canTransition(drawMode, next)) return false;
+    drawMode = next;
+    if (!InteractionState.isDrawing(next)) { gatePts = []; roiDrag = null; }
+    return true;
+  }
   // true full-resolution frame dims (state WS); the JPEG stream is downscaled,
   // so all gate/ROI coordinates must map to full-res frame pixels.
   const frameDims = { w: 0, h: 0 };
@@ -674,129 +1955,385 @@ $("btn-tracker-save").addEventListener("click", async () => {
              h: frameDims.h || img.naturalHeight || 1 };
   }
 
+  // P12: publish how much vertical space is NOT the stream, so the CSS cap on
+  // #stream-container can be `calc(100vh - <that>)`. Measured rather than
+  // hard-coded, because the header, tab strip, stream bar and status row all
+  // change height with the content and a magic number drifts out of date.
+  function syncAppChrome() {
+    const stream = $("stream-container");
+    if (!stream) return;
+    const rect = stream.getBoundingClientRect();
+    // Everything from the top of the document down to the top of the stream…
+    let above = rect.top + window.scrollY;
+    // …plus everything after the stream inside its own column (the FPS bar and
+    // the key hints). Measuring only body-level children misses these, which is
+    // what left the camera clipping the bottom of a short window.
+    for (let node = stream.nextElementSibling; node; node = node.nextElementSibling) {
+      above += node.getBoundingClientRect().height;
+    }
+    const chrome = Math.max(60, above + 8);
+    document.documentElement.style.setProperty("--app-chrome", `${Math.ceil(chrome)}px`);
+  }
+
   function syncCanvasSize() {
+    syncAppChrome();
+    const container = $("stream-container");
+    const rect = container.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const img = $("stream");
-    if (!img.naturalWidth) return;
-    canvas.width = img.clientWidth; canvas.height = img.clientHeight;
+    img.style.width = `${rect.width}px`;
+    img.style.height = `${rect.height}px`;
+    // The gate/contour overlay is drawn in CSS pixels; fitCanvas only supplies
+    // the dpr-scaled backing store and pre-scales the context. Consumers below
+    // read the CSS size via cssSize(), never el.width/el.height.
+    fitCanvas(canvas);
+    applyZoomTransform();
   }
   window.addEventListener("resize", syncCanvasSize);
 
+  /* P13: draggable splitter between the camera and the tab column.
+     --cam-col is a plain pixel width, clamped so neither column can be dragged
+     out of existence. The clamp is what keeps the tabs usable: without a floor
+     on the right column, dragging right far enough would collapse it to nothing
+     with no way to get it back except the stored value. */
+  const CAM_MIN = 320;          // below this the gate overlay is unusable
+  const RIGHT_MIN = 380;        // matches the clamp() floor on the right track
+  const CAM_COL_KEY = "maldi.camCol";
+
+  function camColLimits() {
+    const layout = $("control-layout");
+    const gap = 8, splitter = 14;
+    const total = layout.getBoundingClientRect().width;
+    // The width the right column leaves us, AND the width the camera's own
+    // aspect ratio allows.
+    //
+    // #stream-container carries `max-height: calc(100vh - --app-chrome)` so a
+    // short window cannot push the camera past the bottom of the viewport. But
+    // max-height caps the HEIGHT only: past that point the width kept growing
+    // while the height was pinned, and since #stream is `object-fit: fill` the
+    // image stretched. Measured on a 2000x1000 window with --app-chrome 125px
+    // and a 1.592 stream: at 1600px the camera was 1600x875, an aspect ratio of
+    // 1.829 against a native 1.600. The fix is to refuse widths the height
+    // budget cannot honour, so the aspect ratio holds at every legal width.
+    const chrome = parseFloat(getComputedStyle(document.documentElement)
+      .getPropertyValue("--app-chrome")) || 0;
+    const ar = parseFloat(getComputedStyle(document.documentElement)
+      .getPropertyValue("--stream-ar")) || 1.6;
+    const heightBudget = Math.max(120, window.innerHeight - chrome);
+    const byAspect = Math.floor(heightBudget * ar);
+    const byLayout = Math.floor(total - RIGHT_MIN - gap * 2 - splitter);
+    return { min: CAM_MIN, max: Math.max(CAM_MIN, Math.min(byAspect, byLayout)) };
+  }
+  function setCamCol(px, persist) {
+    // P24: below 900px the layout stacks and the splitter is display:none, so
+    // there is no column to size. Writing --cam-col anyway would leave a stale
+    // pixel width on :root that silently overrides the stacked single-column
+    // rule the moment the window is widened again.
+    const splitter = $("cam-splitter");
+    if (splitter && !splitter.offsetParent) return null;
+    const { min, max } = camColLimits();
+    const v = Math.round(Math.max(min, Math.min(max, px)));
+    document.documentElement.style.setProperty("--cam-col", `${v}px`);
+    if (persist) { try { localStorage.setItem(CAM_COL_KEY, String(v)); } catch (e) {} }
+    // The camera element, the overlay canvas and the app-chrome height all
+    // follow from the column width, so re-measure on every step of the drag.
+    syncCanvasSize();
+    return v;
+  }
+  function bindCamSplitter() {
+    const el = $("cam-splitter");
+    if (!el) return;
+    // Restore before the first paint of the stream so the camera does not jump.
+    try {
+      const saved = parseInt(localStorage.getItem(CAM_COL_KEY) || "", 10);
+      if (Number.isFinite(saved)) setCamCol(saved, false);
+    } catch (e) { /* storage disabled: keep the default layout */ }
+
+    let dragging = false;
+    const move = (e) => {
+      if (!dragging) return;
+      e.preventDefault();
+      setCamCol(e.clientX - $("control-layout").getBoundingClientRect().left, false);
+    };
+    el.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      el.classList.add("dragging");
+      el.setPointerCapture(e.pointerId);   // capture: the drag survives leaving the bar
+      e.preventDefault();
+    });
+    el.addEventListener("pointermove", move);
+    const stop = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      el.classList.remove("dragging");
+      try { el.releasePointerCapture(e.pointerId); } catch (err) {}
+      setCamCol(parseFloat(getComputedStyle(document.documentElement)
+        .getPropertyValue("--cam-col")), true);   // persist the clamped value
+    };
+    el.addEventListener("pointerup", stop);
+    el.addEventListener("pointercancel", stop);
+    // Keyboard: a separator is focusable and must be operable without a mouse.
+    el.addEventListener("keydown", (e) => {
+      const cur = parseFloat(getComputedStyle(document.documentElement)
+        .getPropertyValue("--cam-col")) || $("stream-container").getBoundingClientRect().width;
+      const step = e.shiftKey ? 64 : 16;
+      if (e.key === "ArrowLeft") { setCamCol(cur - step, true); e.preventDefault(); }
+      else if (e.key === "ArrowRight") { setCamCol(cur + step, true); e.preventDefault(); }
+      else if (e.key === "Home") { setCamCol(camColLimits().min, true); e.preventDefault(); }
+      else if (e.key === "End") { setCamCol(camColLimits().max, true); e.preventDefault(); }
+    });
+    // A window narrower than the two minimums makes the stored width invalid;
+    // re-clamp rather than letting the grid overflow.
+    window.addEventListener("resize", () => {
+      if (document.documentElement.style.getPropertyValue("--cam-col"))
+        setCamCol(parseFloat(getComputedStyle(document.documentElement)
+          .getPropertyValue("--cam-col")), false);
+    });
+  }
+  bindCamSplitter();
+
+  // The canvas is a fixed viewport overlay; only the image is transformed.
+  // Convert a viewport coordinate into the untransformed image coordinate.
+  const geometry = window.ViewportGeometry;
+  function viewportToImage(x, y) {
+    const p = geometry.viewportToImage(x, y, zoom, panX, panY);
+    return [p.x, p.y];
+  }
+  function imageToViewport(x, y) {
+    const p = geometry.imageToViewport(x, y, zoom, panX, panY);
+    return [p.x, p.y];
+  }
+
+  /* P13: the overlay's coordinate space is CSS pixels (the context is
+     dpr-scaled), so every scale factor here is the CSS size, not the backing
+     store. On a 2x display the old code halved every gate position. */
+  function viewSize() { return cssSize(canvas); }
+
   function canvasToFrame(x, y) {
+    const [imageX, imageY] = viewportToImage(x, y);
     const d = streamDims();
-    const img = $("stream");
-    return [Math.round(x * d.w / img.clientWidth),
-            Math.round(y * d.h / img.clientHeight)];
+    const { W, H } = viewSize();
+    return [Math.round(imageX * d.w / W), Math.round(imageY * d.h / H)];
   }
   function canvasPos(e) {
     const r = canvas.getBoundingClientRect();
-    return [(e.clientX - r.left) * canvas.width / r.width,
-            (e.clientY - r.top) * canvas.height / r.height];
+    const { W, H } = viewSize();
+    return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
   }
 
   function redrawCanvas() {
     syncCanvasSize();
+    const { W: vw, H: vh } = viewSize();
     const ctx = canvas.getContext("2d");
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, vw, vh);
     const d = streamDims();
-    const dx = canvas.width / d.w, dy = canvas.height / d.h;
+    const dx = vw / d.w, dy = vh / d.h;
+    const drawPoint = (x, y) => imageToViewport(x * dx, y * dy);
     // existing gates: red untriggered, green when triggered
     ctx.lineWidth = 2; ctx.font = "12px monospace";
     trackersCache.forEach(t => {
-        if (!t.gates || !t.gates.length) return;
-        const g = t.gates[0];
-        const [pa, pb] = [g.point_a || [0, 0], g.point_b || [0, 0]];
-        ctx.strokeStyle = t.active ? "#0f0" : "#f33";
-        ctx.beginPath(); ctx.moveTo(pa[0] * dx, pa[1] * dy); ctx.lineTo(pb[0] * dx, pb[1] * dy); ctx.stroke();
-        ctx.fillStyle = t.active ? "#0f0" : "#f33";
-        ctx.fillText(t.name + (t.active ? " ●" : ""), pa[0] * dx + 4, pa[1] * dy - 4);
+        const gates = t.type === "array"
+          ? [["start", t.start_gate], ["end", t.end_gate]]
+          : [["", (t.gates || [])[0]]];
+        const isFlashing = trackerIsFlashing(t);
+        const color = isFlashing ? "#0f0" : "#f33";
+        gates.forEach(([tag, g], i) => {
+          if (!g || !g.point_a || !g.point_b) return;
+          // P24: colour per gate, not per tracker. Previously one isFlashing
+          // drove both lines, so a droplet crossing only the start gate lit the
+          // end gate as well.
+          const lit = gateIsFlashing(t, tag);
+          const color = lit ? "#0f0" : "#f33";
+          const [a, b] = [drawPoint(g.point_a[0], g.point_a[1]),
+                           drawPoint(g.point_b[0], g.point_b[1])];
+          ctx.strokeStyle = color;
+          ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+          ctx.fillStyle = color;
+          if (tag) {
+            // Array gates share a y and sit close together: the tracker name goes
+            // once above the line, each tag sits below its own gate on one row.
+            ctx.font = "11px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText(tag, (a[0] + b[0]) / 2, b[1] + 15);
+            if (i === 0) {
+              ctx.font = "12px monospace";
+              ctx.textAlign = "left";
+              // P24: the array tracker name goes green when a droplet is
+              // detected, matching the line-gate behaviour. It never did,
+              // because the array's pulse carried no edge and every lookup
+              // missed, leaving the name permanently red.
+              ctx.fillStyle = lit ? "#0f0" : color;
+              ctx.fillText(t.name + (lit ? " ●" : ""), a[0] + 4, a[1] - 8);
+            }
+            ctx.textAlign = "left";
+          } else {
+            ctx.fillText(t.name + (isFlashing ? " ●" : ""), a[0] + 4, a[1] - 6);
+          }
+        });
+        // Channel outline + per-droplet contours, in frame pixels, from the
+        // same perspective transform the profile is read through.
+        if (t.type === "array" && (t.quad || t.contours)) {
+          if (t.quad && t.quad.length === 4) {
+            ctx.strokeStyle = isFlashing ? "rgba(60,220,90,.9)" : "rgba(120,200,255,.75)";
+            ctx.lineWidth = 1.5; ctx.setLineDash([7, 4]);
+            ctx.beginPath();
+            t.quad.forEach(([qx, qy], i) => {
+              const p = drawPoint(qx, qy);
+              i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]);
+            });
+            ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+          }
+          for (const c of (t.contours || [])) {
+            if (!c.points || c.points.length < 3) continue;
+            ctx.strokeStyle = "rgba(70,235,120,.95)"; ctx.lineWidth = 2;
+            ctx.beginPath();
+            c.points.forEach(([cx, cy], i) => {
+              const p = drawPoint(cx, cy);
+              i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]);
+            });
+            ctx.closePath(); ctx.stroke();
+            ctx.fillStyle = "rgba(255,214,92,.16)"; ctx.fill();
+            ctx.lineWidth = 1;
+          }
+        }
       });
     // histogram ROI (yellow dashed)
     if (histRoi) {
+      const a = drawPoint(histRoi[0], histRoi[1]);
+      const b = drawPoint(histRoi[2], histRoi[3]);
       ctx.strokeStyle = "#ff0"; ctx.setLineDash([6, 4]);
-      ctx.strokeRect(histRoi[0] * dx, histRoi[1] * dy,
-                     (histRoi[2] - histRoi[0]) * dx, (histRoi[3] - histRoi[1]) * dy);
+      ctx.strokeRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
       ctx.setLineDash([]);
     }
     // live drawing (orange)
     ctx.strokeStyle = "#f80";
-    if (drawMode === "gate" && gatePts.length === 1) {
+    if (drawMode === ISTATE.GATE_DRAW && gatePts.length === 1) {
       ctx.beginPath(); ctx.moveTo(gatePts[0][0], gatePts[0][1]); ctx.lineTo(lastMouse[0], lastMouse[1]); ctx.stroke();
     }
-    if (drawMode === "roi" && roiDrag) {
+    // The start gate stays on screen while the end gate is being drawn. It used
+    // to vanish, leaving the operator with no reference for where the run began
+    // — the one thing they most need in order to place the exit correctly.
+    if (drawMode === ISTATE.GATE_DRAW && pendingArray && pendingArray.start) {
+      const [sax, say] = drawPoint(pendingArray.start.point_a[0], pendingArray.start.point_a[1]);
+      const [sbx, sby] = drawPoint(pendingArray.start.point_b[0], pendingArray.start.point_b[1]);
+      ctx.strokeStyle = "#3c6"; ctx.lineWidth = 2; ctx.setLineDash([7, 4]);
+      ctx.beginPath(); ctx.moveTo(sax, say); ctx.lineTo(sbx, sby); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineWidth = 1;
+      ctx.fillStyle = "#3c6"; ctx.font = "11px monospace";
+      ctx.fillText("start", sax + 5, say - 6);
+    }
+    if (drawMode === ISTATE.ROI_DRAW && roiDrag) {
       const [x1, y1] = roiDrag.start, [x2, y2] = roiDrag.cur;
       ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
-    }
-    // gate drag y tooltip
-    if (gateDrag) {
-      const g = gateDrag.t.gates[0];
-      ctx.fillStyle = "#0f0"; ctx.font = "12px monospace";
-      ctx.fillText(`y=${g.point_a[1]}`, lastMouse[0] + 10, lastMouse[1] - 8);
     }
   }
   canvas.addEventListener("mousedown", async e => {
     const [x, y] = canvasPos(e);
+    // Ctrl temporarily overrides whatever a click would otherwise do, so the
+    // operator can pan to a better vantage point mid-placement without having to
+    // cancel the gate they are drawing. Space was the original idea, but Space
+    // is the stage Z+ jog and still is.
+    if (panOverrideHeld) { startPanOverride(e); return; }
     if (!drawMode) {
       const g = hitGate(x, y);
-      if (g) { gateDrag = g; return; }
+      if (g) { openTracker(g.t.name); return; }
       startPan(e);
       return;
     }
-    if (drawMode === "gate") {
+    if (drawMode === ISTATE.GATE_DRAW) {
       gatePts.push([x, y]);
       if (gatePts.length === 2) {
+        if (!InteractionState.isValidGateLine(gatePts[0], gatePts[1], MIN_GATE_LENGTH_PX)) {
+          gatePts = [];
+          toast("Gate too short — click two separated points", "err");
+          return;
+        }
         const [ax, ay] = canvasToFrame(...gatePts[0]);
         const [bx, by] = canvasToFrame(...gatePts[1]);
+        if (pendingArray) {
+          const drawn = newGate([ax, ay], [bx, by]);
+          // Redraw is a single-gate operation: only the armed gate is replaced,
+          // the other one is carried over untouched. Creation still needs both.
+          if (pendingArray.redraw) {
+            const redraw = pendingArray.redraw;
+            const t = { ...pendingArray.existing,
+                        [redraw]: { ...drawn, name: redraw === "start_gate" ? "Start" : "End" } };
+            // A redraw is a new hand-drawn anchor, so the ROI is rebuilt from
+            // whichever pair of gates we now have.
+            withRoi(t, redraw === "start_gate" ? drawn : t.start_gate,
+                       redraw === "end_gate" ? drawn : t.end_gate);
+            gatePts = [];
+            exitDrawMode();
+            try {
+              await api("PUT", "/api/trackers", {
+                trackers: trackersCache.map(x => (x.name === t.name ? t : x)) });
+              toast(`${t.name} ${redraw === "start_gate" ? "start" : "end"} gate updated`, "ok");
+              await loadTrackers();
+              openTracker(t.name);
+            } catch (e) { toast(`Array tracker: ${e.message}`, "err"); }
+            return;
+          }
+          // Array creation: the first line is the start gate, the second is the
+          // end gate. Stay in the draw state between the two so the user gets a
+          // clear "now the end gate" prompt instead of losing the context.
+          if (!pendingArray.start) {
+            pendingArray.start = drawn;
+            gatePts = [];
+            toast("Array: now draw the END gate across the channel exit");
+            return;
+          }
+          const done = pendingArray;
+          done.end = drawn;
+          gatePts = [];
+          exitDrawMode();
+          await createArrayTracker(done);
+          return;
+        }
         if (gateEditName) await saveGatePoints(gateEditName, ax, ay, bx, by);
-        else await createTrackerWithGate(`Tracker${trackersCache.length + 1}`, ax, ay, bx, by);
+        else await createTrackerWithGate(nextTrackerName("Tracker"), ax, ay, bx, by);
         exitDrawMode();
       }
-    } else if (drawMode === "roi") {
+    } else if (drawMode === ISTATE.ROI_DRAW) {
       roiDrag = { start: [x, y], cur: [x, y] };
     }
   });
   canvas.addEventListener("mousemove", e => {
     lastMouse = canvasPos(e);
-    if (drawMode === "roi" && roiDrag) roiDrag.cur = lastMouse;
-    if (gateDrag) {
-      const dy = (lastMouse[1] - gateDrag.y0) / (canvas.height / (streamDims().h || 1));
-      gateDrag.t.gates[0].point_a[1] = Math.round(gateDrag.paY + dy);
-      gateDrag.t.gates[0].point_b[1] = Math.round(gateDrag.pbY + dy);
-      redrawCanvas();
-      return;
-    }
+    if (drawMode === ISTATE.ROI_DRAW && roiDrag) roiDrag.cur = lastMouse;
     if (panDrag) { doPan(e); return; }
     if (drawMode) redrawCanvas();
   });
-  window.addEventListener("mouseup", async () => {
-    if (gateDrag) {
-      const t = gateDrag.t, g = t.gates[0];
-      gateDrag = null;
-      await saveGatePoints(t.name, g.point_a[0], g.point_a[1], g.point_b[0], g.point_b[1]);
-      return;
-    }
+  window.addEventListener("mouseup", async e => {
     panDrag = null;
-    if (drawMode === "roi" && roiDrag) {
-      const [x1, y1] = canvasToFrame(...roiDrag.start);
-      const [x2, y2] = canvasToFrame(...roiDrag.cur);
-      const roi = [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
-      if (roi[2] - roi[0] > 4 && roi[3] - roi[1] > 4) {
-        try { await api("POST", "/api/histogram/roi", { roi }); histRoi = roi; redrawCanvas(); }
-        catch (e) { toast(`ROI: ${e.message}`, "err"); }
+    if (drawMode === ISTATE.PAN) setInteractionState(null);
+    if (drawMode === ISTATE.ROI_DRAW && roiDrag) {
+      const bounds = InteractionState.rectBounds(canvasToFrame(...roiDrag.start),
+                                                  canvasToFrame(...roiDrag.cur));
+      if (InteractionState.isValidRect(bounds, MIN_ROI_FRAME_PX, MIN_ROI_FRAME_PX)) {
+        try { await api("POST", "/api/histogram/roi", { roi: bounds }); setRoi(bounds); }
+        catch (err) { toast(`ROI: ${err.message}`, "err"); }
+      } else {
+        toast("ROI too small — drag a larger rectangle", "err");
       }
-      roiDrag = null;
       exitDrawMode();
     }
   });
   window.addEventListener("keydown", e => { if (e.key === "Escape") exitDrawMode(); });
 
   function exitDrawMode() {
+    // pendingArray must be cleared here too. Leaving it set leaks an armed array
+    // draw into the *next* one: a cancelled array (Escape) or any exit before the
+    // second gate would make a later plain gate draw take the array path instead
+    // of creating a line gate.
     drawMode = null; gatePts = []; roiDrag = null; gateEditName = null;
+    pendingArray = null;
     canvas.style.cursor = "default";
     redrawCanvas();
   }
 
   function beginGateDraw(editName) {
-    drawMode = "gate"; gatePts = []; gateEditName = editName || null;
+    if (!setInteractionState(ISTATE.GATE_DRAW)) return;
+    gateEditName = editName || null;
     canvas.style.cursor = "crosshair";
     toast(editName ? `Edit points for '${editName}': click two points on the stream`
                    : "Click two points on the stream to draw the gate");
@@ -816,7 +2353,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   async function createTrackerWithGate(name, ax, ay, bx, by) {
     const t = { name, enabled: true,
       gates: [{ name: "Gate", point_a: [ax, ay], point_b: [bx, by],
-                threshold: 128, hysteresis: 10, inverted: false, edge_trigger: "rising" }],
+                threshold: 128, inverted: false, edge_trigger: "rising" }],
       actions: [], color: [0, 255, 0] };
     try {
       await api("PUT", "/api/trackers", { trackers: [...trackersCache, t] });
@@ -828,45 +2365,77 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   $("btn-tracker-edit-points").addEventListener("click", () => {
-    if (selectedTracker) beginGateDraw(selectedTracker);
+    if (!selectedTracker) return;
+    const t = trackersCache.find(x => x.name === selectedTracker);
+    if (t && t.type === "array") {
+      // The per-gate Redraw buttons are the single-gate path; this header button
+      // would only re-run the two-gate flow the user is trying to avoid.
+      $("btn-trk-edit-start").click();
+    } else {
+      beginGateDraw(selectedTracker);
+    }
+  });
+  $("btn-trk-edit-start").addEventListener("click", () => {
+    const t = trackersCache.find(x => x.name === selectedTracker);
+    if (!t) return;
+    // `redraw` arms exactly one gate; the two-gate creation flow is a
+    // different code path, so pressing Redraw never asks for the other gate.
+    pendingArray = { name: t.name, start: null, end: null, existing: t, redraw: "start_gate" };
+    if (!setInteractionState(ISTATE.GATE_DRAW)) return;
+    canvas.style.cursor = "crosshair";
+    toast("Redraw the START gate");
+  });
+  $("btn-trk-edit-end").addEventListener("click", () => {
+    const t = trackersCache.find(x => x.name === selectedTracker);
+    if (!t) return;
+    pendingArray = { name: t.name, start: null, end: null, existing: t, redraw: "end_gate" };
+    if (!setInteractionState(ISTATE.GATE_DRAW)) return;
+    canvas.style.cursor = "crosshair";
+    toast("Redraw the END gate");
   });
 
   // ── histogram pane ───────────────────────────────────────
   $("btn-hist-roi").addEventListener("click", () => {
-    drawMode = "roi"; roiDrag = null;
+    if (!setInteractionState(ISTATE.ROI_DRAW)) return;
     canvas.style.cursor = "crosshair";
-    toast("Drag a rectangle on the stream to set the histogram ROI");
+    toast("Drag a rectangle on the stream to set the ROI");
   });
   $("btn-hist-clear").addEventListener("click", async () => {
     try {
       await api("POST", "/api/histogram/roi", { roi: null });
-      histRoi = null; redrawCanvas();
+      setRoi(null);
       setMsg($("hist-status"), "ROI cleared", "ok");
     } catch (e) { toast(`ROI: ${e.message}`, "err"); }
   });
-  $("hist-mask-enable").addEventListener("change", () =>
-    applyFilterDirect("histogram_mask", $("hist-mask-enable").checked,
-      { hist_min: +$("hist-min").value, hist_max: +$("hist-max").value }));
-  $("hist-log").addEventListener("change", e =>
-    applyFilterDirect("log_transform", e.target.checked));
-  $("fd-enable").addEventListener("change", e =>
-    applyFilterDirect("frame_diff", e.target.checked,
-      { delta: +$("fd-delta").value, threshold: +$("fd-thresh").value }));
+  // P24: the mask is enabled by the Histogram Mask card's own checkbox, which is
+  // bound in renderFilters along with every other card control.
+  //
+  // The plot's +/- collapse header is GONE: the plot now lives inside the card,
+  // which has its own +/- beside the gear. Two collapsible wrappers around one
+  // plot meant two ways to hide it and no reason for either.
+
+  // P20: hist-log, fd-enable, fd-delta and fd-thresh moved out of the histogram
+  // and onto their own filter cards, which drive them through applyFilter().
 
   async function applyFilterDirect(name, enabled, params) {
     try { await api("POST", "/api/filters/set", { name, enabled, params: params || {} }); loadFilters(); }
     catch (e) { toast(`Filter ${name}: ${e.message}`, "err"); }
   }
 
+  let histPollInFlight = false;
   setInterval(async () => {
     const pane = document.querySelector('.mini-pane[data-pane="filters"]');
     if (!pane || !pane.classList.contains("active")) return;
+    if (histPollInFlight) return;  // never queue behind a slow poll
+    histPollInFlight = true;
     try {
       const d = await api("GET", "/api/histogram");
-      if (d.roi) histRoi = d.roi;
+      // P20: adopt the server's ROI whenever it differs. The server restores a
+      // persisted ROI at startup, so without this the scope switches stayed
+      // greyed out for the whole session even though an ROI was live.
+      if (JSON.stringify(d.roi || null) !== JSON.stringify(histRoi || null)) setRoi(d.roi || null);
       const bins = d.bins;
-      const ctx = els.histCanvas.getContext("2d");
-      const W = els.histCanvas.width, H = els.histCanvas.height;
+      const { W, H, ctx } = fitCanvas(els.histCanvas);
       ctx.clearRect(0, 0, W, H);
       ctx.fillStyle = "#2af";
       const maxV = Math.max(...bins, 1);
@@ -874,7 +2443,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
         const bh = (bins[i] / maxV) * (H - 2);
         ctx.fillRect((i / 256) * W, H - bh, W / 256, bh);
       }
-      const mn = +$("hist-min").value, mx = +$("hist-max").value;
+      // The mask range comes from the Histogram Mask card, so the shading always
+      // matches the numbers the filter is actually using.
+      const { min: mn, max: mx } = histRange();
+      // Shade the excluded bands. With the counts now stable, the shading is
+      // what tells you which peaks survive the mask.
+      ctx.fillStyle = "#ffffff10";
+      ctx.fillRect(0, 0, (mn / 256) * W, H);
+      ctx.fillRect(((mx + 1) / 256) * W, 0, W, H);
       ctx.strokeStyle = "#c33"; ctx.setLineDash([3, 3]); ctx.font = "10px monospace";
       [mn, mx].forEach(v => {
         ctx.beginPath(); ctx.moveTo((v / 255) * W, 0); ctx.lineTo((v / 255) * W, H); ctx.stroke();
@@ -887,120 +2463,951 @@ $("btn-tracker-save").addEventListener("click", async () => {
         const y = H - f * (H - 2);
         ctx.fillText(Math.round(f * maxV), 2, Math.max(9, y - 2));
       });
-    } catch (e) {}
+    } catch (e) {} finally { histPollInFlight = false; }
   }, 33);
 
-  // ── config (simple form + advanced raw JSON) ─────────────
-  let configAdvanced = false;
-  const CFG_FORM = [
-    { key: "sim", label: "Simulation mode", type: "bool" },
-    { key: "camera.exposure", label: "Camera Exposure", type: "num", min: 1, max: 100000 },
-    { key: "camera.gain", label: "Camera Gain", type: "num", min: 0, max: 100 },
-    { key: "camera.width", label: "Camera Width", type: "num", min: 64, max: 4096 },
-    { key: "camera.height", label: "Camera Height", type: "num", min: 64, max: 4096 },
-    { key: "camera.dynamic_range", label: "Dynamic Range", type: "num", min: 0, max: 100 },
-    { key: "pumps.p1_setpoint", label: "Pump 1 setpoint", type: "num", min: 0, max: 1000 },
-    { key: "pumps.p2_setpoint", label: "Pump 2 setpoint", type: "num", min: 0, max: 1000 },
-    { key: "stage.x_step", label: "Stage X step", type: "num", min: 1, max: 10000 },
-    { key: "stage.y_step", label: "Stage Y step", type: "num", min: 1, max: 10000 },
-    { key: "stage.z_step", label: "Stage Z step", type: "num", min: 1, max: 10000 },
-    { key: "clahe.enabled", label: "CLAHE enabled", type: "bool" },
-    { key: "clahe.clip_limit", label: "CLAHE clip limit", type: "num", min: 0.5, max: 20, step: 0.5 },
-    { key: "clahe.tile_grid", label: "CLAHE tile grid", type: "num", min: 2, max: 32 },
-    { key: "stream_width", label: "Stream width", type: "num", min: 320, max: 1920 },
-    { key: "stream_height", label: "Stream height", type: "num", min: 240, max: 1200 },
-  ];
-  const getPath = (obj, path) => path.split(".").reduce((o, k) => (o == null ? o : o[k]), obj);
-  const setPath = (obj, path, v) => {
-    const ks = path.split(".");
-    let o = obj;
-    for (let i = 0; i < ks.length - 1; i++) { o[ks[i]] = o[ks[i]] || {}; o = o[ks[i]]; }
-    o[ks[ks.length - 1]] = v;
-  };
-  let cfgCache = {};
+  // ── console ────────────────────────────────────────────────
+  // /ws/console replays the last 250 entries on connect and then streams live,
+  // so it is the single source of truth here. Fetching /api/logs as well would
+  // duplicate every historical line.
+  const consoleState = { entries: [], paused: false, ws: null, history: [], historyIdx: -1 };
+  let commandCatalog = [];
 
-  function renderConfigForm() {
-    $("config-form").innerHTML = CFG_FORM.map(f => {
-      const v = getPath(cfgCache, f.key);
-      if (f.type === "bool")
-        return `<label class="cfg-row"><span>${f.label}${f.hint ? ` <em class="subtle">(${f.hint})</em>` : ""}</span>
-          <input type="checkbox" data-cfg="${f.key}" ${v ? "checked" : ""}></label>`;
-      return `<label class="cfg-row"><span>${f.label}</span>
-        <input type="number" data-cfg="${f.key}" min="${f.min}" max="${f.max}" step="${f.step || 1}" value="${v ?? 0}"></label>`;
-    }).join("");
-    $("config-form").querySelectorAll("[data-cfg]").forEach(inp =>
-      inp.addEventListener("change", () => {
-        setPath(cfgCache, inp.dataset.cfg,
-                inp.type === "checkbox" ? inp.checked : +inp.value);
-        els.configEditor.value = JSON.stringify(cfgCache, null, 2);
-      }));
+  function logPasses(e) {
+    if ($("console-errors").checked && e.level !== "ERROR") return false;
+    const cat = $("console-filter").value;
+    return !cat || e.category === cat;
   }
 
-  async function loadConfig() {
+  /* P15: the mini console is a SECOND VIEW of the same log stream, not a second
+     stream. `addLogLine` writes to every registered feed, so there is still one
+     websocket and one `consoleState.entries` — a second connection would replay
+     the same 250 lines twice and double every filter/category decision. */
+  const consoleFeeds = () => [...document.querySelectorAll(".console-feed")];
+
+  function addLogLine(e) {
+    for (const feed of consoleFeeds()) {
+      const row = document.createElement("div");
+      row.className = "log-row lvl-" + String(e.level || "info").toLowerCase();
+      for (const [cls, text] of [["log-time", (e.timestamp || "").slice(11, 23)],
+                                 ["log-cat", e.category || ""],
+                                 ["log-msg", e.message || ""]]) {
+        const span = document.createElement("span");
+        span.className = cls;
+        span.textContent = text;
+        row.appendChild(span);
+      }
+      feed.appendChild(row);
+      while (feed.children.length > 1000) feed.firstChild.remove();
+      if (!consoleState.paused) feed.scrollTop = feed.scrollHeight;
+    }
+  }
+
+  function appendLog(entry) {
+    consoleState.entries.push(entry);
+    if (consoleState.entries.length > 2000) consoleState.entries.shift();
+    refreshCategories();
+    if (logPasses(entry)) addLogLine(entry);
+    // P15: the floating panel's header shows the same live tally, so it is
+    // legible when collapsed to a title bar. Throttled, because this runs per
+    // log line and a textContent write per line is pure layout churn.
+    //
+    // A throttle that only writes on the LEADING edge leaves the header showing
+    // the count from the first line of a burst forever ("1 lines" next to 5
+    // rows). So the last value of a burst is flushed on a trailing timer.
+    const paint = () => {
+      const s = $("mini-console-count");
+      if (!s) return;
+      const n = consoleState.entries.length;
+      s.textContent = `${n} line${n === 1 ? "" : "s"}`;
+    };
+    const now = performance.now();
+    if (now - (miniState.lastCount || 0) > 250) {
+      miniState.lastCount = now;
+      paint();
+    } else if (!miniState.countTimer) {
+      miniState.countTimer = setTimeout(() => {
+        miniState.countTimer = null;
+        miniState.lastCount = performance.now();
+        paint();
+      }, 250);
+    }
+  }
+
+  function renderFeed() {
+    for (const feed of consoleFeeds()) {
+      feed.textContent = "";
+      for (const e of consoleState.entries) if (logPasses(e)) addLogLine(e);
+    }
+  }
+
+  function refreshCategories() {
+    const sel = $("console-filter");
+    const want = [...new Set(consoleState.entries.map(e => e.category).filter(Boolean))].sort();
+    const have = [...sel.options].map(o => o.value).filter(Boolean);
+    if (want.join("|") === have.join("|")) return;
+    const cur = sel.value;
+    sel.textContent = "";
+    const all = document.createElement("option");
+    all.value = ""; all.textContent = "All categories";
+    sel.appendChild(all);
+    for (const c of want) {
+      const o = document.createElement("option");
+      o.value = c; o.textContent = c;
+      sel.appendChild(o);
+    }
+    sel.value = want.includes(cur) ? cur : "";
+  }
+
+  function connectConsole() {
+    if (consoleState.ws) return;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/console`);
+    ws.onmessage = ev => {
+      if (ev.data instanceof Blob) return;
+      try { appendLog(JSON.parse(ev.data)); } catch (e) {}
+    };
+    ws.onclose = () => { consoleState.ws = null; setTimeout(connectConsole, 1500); };
+    consoleState.ws = ws;
+  }
+
+  async function loadCommandCatalog() {
     try {
-      cfgCache = await api("GET", "/api/config");
-      els.configEditor.value = JSON.stringify(cfgCache, null, 2);
-      renderConfigForm();
-      setMsg(els.configStatus, "");
-      // populate video-load dropdown (recordings/ test playback)
-      try {
-        const vids = await api("GET", "/api/recordings");
-        const sel = $("cfg-video-select");
-        sel.innerHTML = `<option value="">— Load a recording —</option>` +
-          vids.map(v => `<option value="${v}">${v}</option>`).join("");
-      } catch { /* non-fatal */ }
-    } catch (e) { setMsg(els.configStatus, e.message, "err"); }
+      commandCatalog = (await api("GET", "/api/commands")).commands || [];
+      renderCommandCatalog();
+      renderScriptPalette();   // same registry feeds the script editor's palette
+      // The catalog arriving is what makes command-name linting possible, so
+      // re-lint whatever is already open in the editor.
+      if (scriptCM) scriptCM.performLint();
+    } catch (e) { setMsg($("console-status"), e.message, "err"); }
+  }
+
+  function renderCommandCatalog() {
+    const q = $("console-palette-filter").value.trim().toLowerCase();
+    const list = $("console-command-list");
+    list.textContent = "";
+    for (const c of commandCatalog) {
+      if (q && !c.name.includes(q) && !c.summary.toLowerCase().includes(q)) continue;
+      const li = document.createElement("li");
+      const b = document.createElement("button");
+      b.type = "button";
+      const nm = document.createElement("strong"); nm.textContent = c.name;
+      const sm = document.createElement("small"); sm.textContent = c.summary;
+      const ex = document.createElement("code"); ex.textContent = JSON.stringify(c.example);
+      b.append(nm, sm, ex);
+      b.addEventListener("click", () => {
+        $("console-input").value = c.name;
+        $("console-input").focus();
+      });
+      li.appendChild(b);
+      list.appendChild(li);
+    }
+  }
+
+  /* P15: the runner is parameterised by input/status element so the floating
+     console reuses it verbatim. A second copy would drift — the two would end
+     up with different history and error handling, and the shared up/down recall
+     would only work in one of them. */
+  async function runConsoleCommand(inputEl, statusEl) {
+    const input = inputEl || $("console-input");
+    const status = statusEl || $("console-status");
+    const text = input.value.trim();
+    if (!text) return;
+    try {
+      const r = await api("POST", "/api/console/command", { input: text });
+      consoleState.history.unshift(text);
+      consoleState.history = consoleState.history.slice(0, 50);
+      consoleState.historyIdx = -1;
+      input.value = "";
+      setMsg(status, `Ran ${r.count || 1} command(s)`, "ok");
+    } catch (e) { setMsg(status, e.message, "err"); }
+  }
+
+  function recallHistory(step, inputEl) {
+    const h = consoleState.history;
+    if (!h.length) return;
+    const input = inputEl || $("console-input");
+    if (consoleState.historyIdx === -1) consoleState.historyIdx = 0;
+    else consoleState.historyIdx = Math.max(0, Math.min(h.length - 1, consoleState.historyIdx + step));
+    input.value = h[consoleState.historyIdx];
+  }
+
+  function setupConsole() {
+    $("btn-console-run").addEventListener("click", runConsoleCommand);
+    $("console-input").addEventListener("keydown", e => {
+      if (e.key === "Enter") { e.preventDefault(); runConsoleCommand(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); recallHistory(1); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); recallHistory(-1); }
+    });
+    $("console-filter").addEventListener("change", renderFeed);
+    $("console-errors").addEventListener("change", renderFeed);
+    $("console-follow").addEventListener("change", e => {
+      consoleState.paused = !e.target.checked;
+      if (!consoleState.paused) for (const f of consoleFeeds()) f.scrollTop = f.scrollHeight;
+    });
+    $("btn-console-clear").addEventListener("click", async () => {
+      consoleState.entries = [];
+      // Every feed, not just the tab's: Clear that empties one view while the
+      // floating one keeps its backlog is worse than not clearing at all.
+      for (const feed of consoleFeeds()) feed.textContent = "";
+      try { await api("DELETE", "/api/logs"); } catch (e) {}
+    });
+    $("console-palette-filter").addEventListener("input", renderCommandCatalog);
+    connectConsole();
+    loadCommandCatalog();
+  }
+
+  // ── P15: floating mini console ───────────────────────────────
+  /* A floating window onto the SAME log stream, not a second stream. It reuses
+     consoleState, logPasses and runConsoleCommand, so the filters, the category
+     list and the command history behave identically in both places. */
+  const MINI_KEY = "maldi.miniConsole";
+  const MINI_MIN_W = 320, MINI_MIN_H = 180;
+  const miniState = { open: false, collapsed: false, pos: null, size: null };
+
+  function miniSave() {
+    try {
+      localStorage.setItem(MINI_KEY, JSON.stringify({
+        open: miniState.open, collapsed: miniState.collapsed,
+        pos: miniState.pos, size: miniState.size }));
+    } catch (e) { /* private mode / quota: the panel still works, just forgets */ }
+  }
+  function miniLoad() {
+    try {
+      const s = JSON.parse(localStorage.getItem(MINI_KEY) || "null");
+      if (s && typeof s === "object") {
+        miniState.open = !!s.open; miniState.collapsed = !!s.collapsed;
+        miniState.pos = (s.pos && Number.isFinite(s.pos.x) && Number.isFinite(s.pos.y)) ? s.pos : null;
+        // A stored size from a bigger screen could exceed this one, so it is
+        // validated for shape here and clamped against the viewport in
+        // miniSize(), which is the only place that knows the current bounds.
+        miniState.size = (s.size && Number.isFinite(s.size.w) && Number.isFinite(s.size.h))
+          ? s.size : null;
+      }
+    } catch (e) { /* corrupt value: fall back to the defaults above */ }
+  }
+
+  // Clamp the stored/requested size into what the viewport can actually show.
+  // A size saved on a 4K window would otherwise be unusable on a laptop, with
+  // the bottom-right grip off-screen and the panel effectively stuck.
+  function miniSize() {
+    const maxW = Math.max(MINI_MIN_W, window.innerWidth - 24);
+    const maxH = Math.max(MINI_MIN_H, window.innerHeight - 24);
+    const w = Math.round(Math.min(maxW, Math.max(MINI_MIN_W, miniState.size?.w ?? 460)));
+    const h = Math.round(Math.min(maxH, Math.max(MINI_MIN_H, miniState.size?.h ?? 300)));
+    return { w, h, maxW, maxH };
+  }
+
+  function miniSizeApply() {
+    const { w, h } = miniSize();
+    const panel = $("mini-console");
+    panel.style.width = `${w}px`;
+    panel.style.height = `${h}px`;
+  }
+
+  // Clamp into the viewport. A stored position from a bigger screen would put
+  // the panel off-screen with no way to drag it back, since the drag handle
+  // starts where the (invisible) window is.
+  function miniPlace() {
+    const panel = $("mini-console");
+    const { w, h } = miniSize();
+    miniSizeApply();
+    let x = miniState.pos?.x, y = miniState.pos?.y;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      // First open: sit just under the show button, so the panel erupts from the
+      // control that summoned it. The button lives in the header, so bottom-right
+      // (the old default) put the origin ~1300px away and the panel appeared to
+      // fly across the screen from nowhere.
+      // The button is measured through miniButtonBox(), not a raw rect: it has
+      // a hover transform, and the pointer is still on it after a click, so the
+      // rect was a few pixels larger and the very first open parked the panel
+      // somewhere slightly different from every later one. It returns null when
+      // display:none, which is also the case on a reload restore -- there is no
+      // stored position and no visible button, so fall back to its CSS spot.
+      const b = miniButtonBox();
+      if (b) {
+        x = Math.max(8, Math.min(b.x + b.w - w, window.innerWidth - w - 8));
+        y = Math.max(8, Math.min(b.y + b.h + 8, window.innerHeight - 64));
+      } else {
+        x = window.innerWidth - w - 33;
+        y = window.innerHeight - h - 33;
+      }
+    }
+    x = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - w - 8));
+    // Clamp against the panel's OWN height, not a fixed 64px. The old constant
+    // was enough to keep a collapsed title bar on screen, but it let an expanded
+    // panel hang off the bottom — measured at top 936 with a 300px height on a
+    // 1000px window, which put the resize grip at y=1227, off-screen and
+    // therefore ungrabbable.
+    y = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - h - 8));
+    panel.style.left = `${Math.round(x)}px`;
+    panel.style.top = `${Math.round(y)}px`;
+  }
+
+  /* P24: the vortex, as the reference actually does it.
+
+     The reference (a React widget) warps every vertex of the window on an SVG
+     path. Its map, per point P, about the button centre C:
+
+         base = C + (P - C) * p
+         th   = (1 - p) * TWIST * (1 - |base - C| / maxDim)
+         out  = C + Rot(th) * (base - C)
+
+     The `1 - d/maxDim` factor is the entire look: points near the button spin
+     almost the full TWIST while distant points barely move, so the window
+     SHEARS. Applying one angle to the whole panel (which is what the previous
+     rotate3d+skew version did) tumbles it like a rigid card, which is why
+     retuning it never converged on the reference.
+
+     CSS cannot warp per-vertex, so the panel is sliced into N horizontal bands
+     and each band gets its OWN th, evaluated at that band's centre. Both
+     operations are still about the same point C, so one transform per band
+     reproduces the map exactly (see the style.css block for the algebra).
+
+     Both ends are read from LAYOUT offsets, never getBoundingClientRect(): a
+     rect read mid-warp returns the TRANSFORMED box. The show button is
+     display:none while the panel is open, so its centre is cached while it is
+     actually visible and reused afterwards. */
+  let miniButtonCentre = null;
+  function miniButtonBox() {
+    const b = $("mini-console-show");
+    if (b.offsetWidth === 0 || b.offsetHeight === 0) return null;
+    const box = { x: b.offsetLeft, y: b.offsetTop, w: b.offsetWidth, h: b.offsetHeight };
+    miniButtonCentre = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+    return box;
+  }
+
+  // TWIST is the reference's default of 45 degrees (its slider goes to 720, but
+  // 45 is what reads as a vortex rather than a windmill; the reference's own
+  // screenshots are captured at 45).
+  const WARP_TWIST = 45;
+  const WARP_MS = 300;
+  // True while p is between 0 and 1, so miniRender() keeps the stage alive and
+  // a second close cannot stack a second flight.
+  let miniWarping = false;
+  let miniWarpRAF = 0;
+  let miniWarpSeq = 0;      // flight id, so a superseded caller knows to stand down
+  let miniWarpSettle = null; // resolve() of the live flight, if any
+
+  /* The reference's easing, verbatim. easeInOutCubic is SYMMETRIC about t=0.5,
+     which is what makes the close an exact time-reverse: playing p from 1 to 0
+     retraces the identical path p took from 0 to 1. A CSS transition cannot
+     give this, because a cubic-bezier is not symmetric -- reversing one
+     requires hand-mirroring the control points, and every mirror written by
+     hand here has been wrong. One scalar, one easing, both directions. */
+
+  /* Build the band stack. This is a SNAPSHOT, not a clone of live nodes: the
+     feed can hold hundreds of rows and deep-cloning it N times on every open
+     would cost more than the animation saves. Each band holds one static slab
+     carrying the panel's chrome and a text snapshot of the feed, so the slices
+     read as the real console while they fly.
+
+     Re-run on every open AND close: the panel is draggable and resizable, so
+     both its resting box and its distance from the button move. */
+  function miniBuildWarp() {
+    const panel = $("mini-console");
+    const stack = $("mini-console-warp");
+    const W = panel.offsetWidth, H = panel.offsetHeight;
+    if (!W || !H) return null;
+    // Button hidden: use the centre cached while it was visible, and failing
+    // that its CSS spot (right:16 bottom:16, 34x34).
+    const centre = miniButtonCentre
+      || { x: window.innerWidth - 16 - 17, y: window.innerHeight - 16 - 17 };
+    const px = panel.offsetLeft, py = panel.offsetTop;
+    // maxDim is the reference's normaliser: the largest distance any point can
+    // be from C, so the attenuation reaches exactly 0 at the far corner.
+    const maxDim = Math.max(
+      Math.hypot(centre.x - px, centre.y - py),
+      Math.hypot(centre.x - (px + W), centre.y - (py + H)),
+      1);
+
+    // Band count tracks panel height so slices stay ~14px. More bands = smoother
+    // shear but more layers; 24 is well past the point of visible difference.
+    const N = Math.max(8, Math.min(24, Math.round(H / 14)));
+    const bh = H / N;
+
+    // The panel's chrome, read once. Bands must not inherit flex layout -- each
+    // slab is an absolutely positioned box of the FULL panel height, offset up
+    // by the band's top, so the band reveals exactly its own slice.
+    const head = $("mini-console-head");
+    const headText = head ? head.innerText.replace(/\s+/g, " ").trim() : "Console";
+    const feed = $("mini-console-feed");
+
+    // Measure the real chrome instead of assuming it, so the snapshot the
+    // flight shows is the same thing the panel shows on landing. The old
+    // hardcoded 18px row was wrong -- the real .log-row is 37px.
+    const headH = head ? head.offsetHeight : 33;
+
+    // Reproduce the feed's EXACT visible slice, measured per row rather than
+    // counted. The live feed is only pinned to the bottom while new lines are
+    // arriving (app.js:2503 runs only when !consoleState.paused), so it can be
+    // sitting anywhere -- measured at scrollTop 0 with the oldest line on
+    // screen. Two things rule out index arithmetic: the feed is not always at
+    // the bottom, and .log-row is NOT a fixed height (long messages wrap, so a
+    // row can be 37px or 70px). So each row's real offset and height are read
+    // off the live feed and replayed at the same offset.
+    const feedRows = [];
+    let feedTop = headH;
+    if (feed && !miniState.collapsed) {
+      // Measured against the panel's own border box, because the stack is
+      // positioned there and a 1px border would otherwise offset the whole
+      // snapshot by a pixel and let the error accumulate down the rows.
+      const fr = feed.getBoundingClientRect();
+      const pr = panel.getBoundingClientRect();
+      const feedOrigin = fr.top - pr.top;
+      feedTop = feedOrigin;
+      for (const row of feed.children) {
+        const r = row.getBoundingClientRect();
+        if (r.bottom <= fr.top - 1 || r.top >= fr.top + feed.clientHeight + 1) continue;
+        feedRows.push({
+          text: row.innerText.replace(/\s+/g, " ").trim(),
+          // Offsets are kept fractional: the live rows carry sub-pixel heights
+          // (wrapped text), and rounding here let the rows drift ~3px apart by
+          // the bottom of the feed.
+          top: r.top - fr.top,
+          h: r.height,
+        });
+      }
+    }
+    const rowH = feedRows.length ? feedRows[0].h
+      : (feed && feed.firstElementChild ? feed.firstElementChild.offsetHeight || 37 : 37);
+
+    stack.style.left = `${px}px`;
+    stack.style.top = `${py}px`;
+    stack.style.width = `${W}px`;
+    stack.style.height = `${H}px`;
+    stack.style.setProperty("--twist", WARP_TWIST);
+    stack.style.setProperty("--head-h", `${headH}px`);
+    stack.style.setProperty("--row-h", `${rowH}px`);
+    stack.innerHTML = "";
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < N; i++) {
+      const band = document.createElement("div");
+      band.className = "warp-band";
+      const top = i * bh;
+      band.style.top = `${top}px`;
+      // Neighbouring bands are rotated by different angles -- that is the
+      // shear -- so they open a wedge at their shared edge. The overlap is
+      // what keeps that wedge closed; 0.5px was too little and the shortfall
+      // showed as a hairline. The band's own background (style.css) covers
+      // whatever overlap alone cannot.
+      band.style.height = `${bh + 1.2}px`;
+      // The band's local origin is its own top-left, so the button centre has
+      // to be re-expressed relative to that, not to the stack.
+      band.style.setProperty("--top", `${top}px`);
+      band.style.setProperty("--cx", `${centre.x - px}px`);
+      band.style.setProperty("--cy", `${centre.y - (py + top)}px`);
+      // This band's centre, and therefore its share of the attenuation.
+      const bandCx = px + W / 2, bandCy = py + top + bh / 2;
+      const bd = Math.hypot(centre.x - bandCx, centre.y - bandCy) / maxDim;
+      band.style.setProperty("--bd", Math.min(1, bd).toFixed(4));
+
+      const slab = document.createElement("div");
+      slab.className = "warp-slab";
+      slab.style.height = `${H}px`;
+      // Header strip, only for the band that contains it.
+      if (top <= 4) {
+        const bar = document.createElement("div");
+        bar.className = "warp-bar";
+        bar.textContent = headText;
+
+
+        slab.appendChild(bar);
+      }
+      // Feed snapshot. Bottom-anchored, matching the live feed's own
+      // scrollTop = scrollHeight: the newest row ends up at the bottom of the
+      // panel, so the last frame and the landed panel show the same line in
+      // the same place instead of the content jumping.
+      if (feedRows.length) {
+        const box = document.createElement("div");
+        box.className = "warp-feed";
+        for (const src of feedRows) {
+          const row = document.createElement("div");
+          row.className = "warp-row";
+          row.textContent = src.text;
+          // Replay the live row's own offset and height. Rows are absolutely
+          // placed because their heights vary (wrapped messages), so a stacked
+          // layout would drift out of step with the panel it replaces.
+          row.style.position = "absolute";
+          row.style.left = "0";
+          row.style.right = "0";
+          row.style.top = `${src.top}px`;
+          row.style.height = `${src.h}px`;
+          box.appendChild(row);
+        }
+        // bottom:0 with its top under the header, so the box covers exactly the
+        // area the real feed covers and the rows land on the same lines.
+        box.style.top = `${feedTop}px`;
+        slab.appendChild(box);
+      }
+      band.appendChild(slab);
+      frag.appendChild(band);
+    }
+    stack.appendChild(frag);
+    stack.hidden = false;
+    return stack;
+  }
+
+  /* Drive p from its current value to `to` (1 = open, 0 = closed) and resolve
+     when it lands. Only --p is written per frame; the browser re-derives all N
+     band transforms from it. Starting from the CURRENT p (not from 0 or 1) is
+     what makes a click mid-flight reverse smoothly instead of snapping. */
+  function miniWarpTo(to) {
+    const stack = $("mini-console-warp");
+    if (!stack || stack.hidden) { miniWarping = false; return Promise.resolve(); }
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      stack.style.setProperty("--p", to);
+      miniWarping = false;
+      return Promise.resolve();
+    }
+    const from = parseFloat(getComputedStyle(stack).getPropertyValue("--p")) || 0;
+    if (miniWarpRAF) cancelAnimationFrame(miniWarpRAF);
+    // A new flight supersedes whatever was running. The old promise is settled
+    // immediately so its `await` unwinds instead of hanging on a frame loop
+    // that will never tick again -- that dangling await was the freeze.
+    if (miniWarpSettle) { const s = miniWarpSettle; miniWarpSettle = null; s(); }
+    const seq = ++miniWarpSeq;
+    miniWarping = true;
+    // Keep the stage alive for the whole flight. miniRender() reads
+    // miniWarping to decide whether to hide the stage, so it has to be set
+    // BEFORE the caller renders -- otherwise a close hides the stage while
+    // p is still ~1 and the whole warp animates inside a display:none box.
+    miniRender();
+    const t0 = performance.now();
+    let watchdog = 0;
+    return new Promise((res) => {
+      // A backgrounded tab gets no animation frames, so the rAF loop below can
+      // stall with `await` still pending and strand the console mid-flight.
+      // The watchdog finishes the flight on a timer that keeps running when
+      // rAF does not; the seq check makes it a no-op once the real loop lands.
+      watchdog = setTimeout(() => {
+        if (seq !== miniWarpSeq) return;
+        stack.style.setProperty("--p", to);
+        miniSpinButton(to);
+        miniWarpRAF = 0;
+        miniWarpSettle = null;
+        miniWarping = false;
+        res();
+      }, WARP_MS + 120);
+      miniWarpSettle = res;
+      const step = (now) => {
+        if (seq !== miniWarpSeq) { clearTimeout(watchdog); return; }
+        const t = Math.min(1, (now - t0) / WARP_MS);
+        const p = from + (to - from) * warpEase(t);
+        stack.style.setProperty("--p", p.toFixed(4));
+        miniSpinButton(p);
+        if (t < 1) { miniWarpRAF = requestAnimationFrame(step); return; }
+        clearTimeout(watchdog);
+        miniWarpRAF = 0;
+        miniWarpSettle = null;
+        miniWarping = false;
+        res();
+      };
+      miniWarpRAF = requestAnimationFrame(step);
+    });
+  }
+  // The reference counter-rotates the trigger through the flight, so the button
+  // and the window read as one mechanism.
+  function miniSpinButton(p) {
+    $("mini-console-show").style.transform = `rotate(${(p * WARP_TWIST).toFixed(2)}deg)`;
+  }
+  function miniDropWarp() {
+    const stack = $("mini-console-warp");
+    stack.hidden = true;
+    stack.innerHTML = "";
+    $("mini-console-show").style.transform = "";
+  }
+
+  function warpEase(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function miniRender() {
+    const panel = $("mini-console"), show = $("mini-console-show");
+    // Position FIRST. miniPlace measures the show button to drop the panel
+    // beneath it, and miniRender hides that button — so placing afterwards
+    // measured a hidden element (a 0x0 rect) and shoved the panel to 8,8.
+    if (miniState.open) miniPlace();
+    // While p is between 0 and 1 the WARP STACK is what is on screen, not the
+    // panel: the panel is the real interactive element and swapping it in
+    // mid-flight would pop. miniWarpTo() resolves at p=1 and the open/close
+    // handlers swap the two there.
+    const stage = $("mini-console-stage");
+    const warping = miniWarping;
+    if (miniState.open || warping) {
+      stage.hidden = false;
+      panel.hidden = warping;
+      $("mini-console-warp").hidden = !warping;
+    } else {
+      stage.hidden = true;
+      panel.hidden = true;
+    }
+    // The show button is visible whenever the panel is not: during a close it
+    // is warping back INTO it, and mid-flight it counter-rotates with p.
+    if (!miniState.open) show.hidden = false;
+    $("mini-console-body").hidden = miniState.collapsed;
+    // Chevron direction follows state: down = "collapse me", up = "expand me".
+    const use = $("mini-console-collapse").querySelector("use");
+    use.setAttribute("href", miniState.collapsed ? "#icon-chevron-up" : "#icon-chevron-down");
+    const label = miniState.collapsed ? "Expand console" : "Collapse console";
+    $("mini-console-collapse").title = label;
+    $("mini-console-collapse").setAttribute("aria-label", label);
+    miniSave();
+  }
+
+  function setupMiniConsole() {
+    miniLoad();
+    // The open and close flights are the SAME call with a different target, so
+    // the close is the exact time-reverse of the open by construction rather
+    // than by a second hand-written animation that has to be kept in sync.
+    // Neither entry point bails out when a flight is live: a click during the
+    // other flight is a legitimate retarget (it reverses from the current p),
+    // and dropping it is what left the console stuck open and unclosable.
+    async function miniOpen() {
+      if (miniState.open && !miniWarping) return;
+      miniState.open = true;
+      miniPlace();          // sizes + positions the panel
+      miniRender();         // button visible for now, so it can be measured
+      // Build the stack from the panel's real box, then hand over. The button
+      // must still be visible here: miniButtonBox() caches its centre from a
+      // layout read, and a display:none button measures 0x0.
+      miniBuildWarp();
+      $("mini-console-show").hidden = true;
+      await miniWarpTo(1);
+      // A close pressed during this flight supersedes it; leave the teardown to
+      // whichever flight actually landed last.
+      if (miniState.open && !miniWarping) {
+        miniDropWarp();     // swap the snapshot out for the real panel
+        miniRender();
+        $("mini-console-input").focus();
+      }
+      miniSave();
+    }
+    // The close sequence, shared by the X button and by Escape. Like miniOpen
+    // it does NOT bail on miniWarping -- it retargets the live flight to 0.
+    async function miniClose() {
+      if (!miniState.open && !miniWarping) return;
+      miniState.open = false;
+      // Build the snapshot BEFORE miniRender(). The stack is measured and
+      // populated from the live panel -- offsetWidth, the feed rows, the
+      // collapsed state -- and miniRender() hides the panel the moment
+      // miniState.open goes false, so calling it first measures a display:none
+      // element (0x0), miniBuildWarp() bails, and the close skips its flight
+      // entirely. The panel is still on screen here, which is also what the
+      // close animates away from.
+      miniBuildWarp();
+      miniRender();         // reveals the button; the panel is now the snapshot
+      await miniWarpTo(0);
+      if (!miniState.open && !miniWarping) {
+        miniDropWarp();
+        $("mini-console-stage").hidden = true;
+        $("mini-console").hidden = true;
+        miniRender();
+      }
+      miniSave();
+    }
+    $("mini-console-show").addEventListener("click", miniOpen);
+    $("mini-console-close").addEventListener("click", miniClose);
+    // Escape closes it. This replaced "click the dimmed background", which was
+    // only possible because the stage was a full-screen pointer-events:auto
+    // layer -- and that layer also ate every click meant for the app, so the
+    // console could be closed but never used alongside the rest of the UI.
+    // The panel is the only clickable part of the stage now, so the stage
+    // stays click-through and the camera view underneath keeps working.
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && miniState.open) miniClose();
+    });
+    $("mini-console-collapse").addEventListener("click", () => {
+      miniState.collapsed = !miniState.collapsed; miniRender();
+    });
+    $("btn-mini-console-run").addEventListener("click", () =>
+      runConsoleCommand($("mini-console-input"), $("mini-console-status")));
+    $("mini-console-input").addEventListener("keydown", e => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runConsoleCommand($("mini-console-input"), $("mini-console-status"));
+      } else if (e.key === "ArrowUp") { e.preventDefault(); recallHistory(1, $("mini-console-input")); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); recallHistory(-1, $("mini-console-input")); }
+    });
+
+    // Drag by the title bar. Pointer capture, so the drag survives the cursor
+    // leaving the bar (and the panel itself).
+    const head = $("mini-console-head");
+    head.addEventListener("pointerdown", e => {
+      if (e.target.closest("button")) return;   // collapse/close are not drags
+      const panel = $("mini-console");
+      const r = panel.getBoundingClientRect();
+      const offX = e.clientX - r.left, offY = e.clientY - r.top;
+      head.setPointerCapture(e.pointerId);
+      const move = ev => {
+        const x = Math.max(0, Math.min(window.innerWidth - 40, ev.clientX - offX));
+        const y = Math.max(0, Math.min(window.innerHeight - 34, ev.clientY - offY));
+        miniState.pos = { x, y };
+        miniPlace();
+      };
+      const up = () => {
+        head.removeEventListener("pointermove", move);
+        head.removeEventListener("pointerup", up);
+        head.removeEventListener("pointercancel", up);
+        miniSave();
+      };
+      head.addEventListener("pointermove", move);
+      head.addEventListener("pointerup", up);
+      head.addEventListener("pointercancel", up);
+    });
+
+    // Arrow keys nudge, so the panel is reachable without a pointer.
+    head.tabIndex = 0;
+    head.addEventListener("keydown", e => {
+      const step = e.shiftKey ? 40 : 12;
+      const p = miniState.pos || { x: window.innerWidth - 500, y: window.innerHeight - 300 };
+      if (e.key === "ArrowLeft") miniState.pos = { x: p.x - step, y: p.y };
+      else if (e.key === "ArrowRight") miniState.pos = { x: p.x + step, y: p.y };
+      else if (e.key === "ArrowUp") miniState.pos = { x: p.x, y: p.y - step };
+      else if (e.key === "ArrowDown") miniState.pos = { x: p.x, y: p.y + step };
+      else return;
+      e.preventDefault();
+      miniRender();
+    });
+
+    // P19: resize from any of the four corners. Which corner was grabbed decides
+    // which corner stays PUT — grabbing the bottom-left moves the left and
+    // bottom edges and leaves the top-right anchored, so the panel grows away
+    // from the grabbed corner instead of always away from the bottom-right.
+    // The single-grip version ignored the grab point entirely, so a
+    // bottom-left drag resized the right edge and the panel appeared to jump.
+    for (const grip of document.querySelectorAll(".mini-grip")) {
+      const corner = grip.dataset.corner;
+      const west = corner.includes("w"), north = corner.includes("n");
+      grip.addEventListener("pointerdown", (e) => {
+        const panel = $("mini-console");
+        const r = panel.getBoundingClientRect();
+        // The fixed edges: west grips keep the right edge, north grips the bottom.
+        const anchorX = west ? r.right : r.left;
+        const anchorY = north ? r.bottom : r.top;
+        const startX = e.clientX, startY = e.clientY;
+        const { maxW, maxH } = miniSize();
+        grip.setPointerCapture(e.pointerId);
+        grip.classList.add("dragging");
+        const move = (ev) => {
+          // Width is measured from the anchored edge, so a west grip's delta is
+          // negated: dragging left must make the panel WIDER.
+          const rawW = (west ? anchorX - ev.clientX : ev.clientX - anchorX);
+          const rawH = (north ? anchorY - ev.clientY : ev.clientY - anchorY);
+          miniState.size = {
+            w: Math.round(Math.min(maxW, Math.max(MINI_MIN_W, rawW))),
+            h: Math.round(Math.min(maxH, Math.max(MINI_MIN_H, rawH))),
+          };
+          miniSizeApply();
+          // The fixed corner must not slide, or the panel would crawl as it
+          // grows. Re-derive left/top from the anchor on every move.
+          const nr = panel.getBoundingClientRect();
+          panel.style.left = `${Math.round(west ? anchorX - nr.width : anchorX)}px`;
+          panel.style.top = `${Math.round(north ? anchorY - nr.height : anchorY)}px`;
+        };
+        const up = () => {
+          grip.removeEventListener("pointermove", move);
+          grip.removeEventListener("pointerup", up);
+          grip.removeEventListener("pointercancel", up);
+          grip.classList.remove("dragging");
+          try { grip.releasePointerCapture(e.pointerId); } catch (err) {}
+          miniState.pos = { x: parseFloat(panel.style.left), y: parseFloat(panel.style.top) };
+          miniSave();
+        };
+        grip.addEventListener("pointermove", move);
+        grip.addEventListener("pointerup", up);
+        grip.addEventListener("pointercancel", up);
+        e.preventDefault();
+      });
+      // Keyboard resize, so every grip is operable without a pointer.
+      grip.addEventListener("keydown", (e) => {
+        const cur = miniSize();
+        const step = e.shiftKey ? 48 : 16;
+        const { maxW, maxH } = cur;
+        let w = cur.w, h = cur.h;
+        if (e.key === "ArrowRight") w += step;
+        else if (e.key === "ArrowLeft") w -= step;
+        else if (e.key === "ArrowDown") h += step;
+        else if (e.key === "ArrowUp") h -= step;
+        else return;
+        e.preventDefault();
+        miniState.size = { w: Math.min(maxW, Math.max(MINI_MIN_W, w)),
+                           h: Math.min(maxH, Math.max(MINI_MIN_H, h)) };
+        miniSizeApply();
+        miniSave();
+      });
+    }
+
+    // A window resize moves the button and re-clamps the panel, so the warp's
+    // aim is stale. miniPlace() can clamp the panel to a different spot, so
+    // re-place after it. Nothing to re-aim: the stack is rebuilt from the live
+    // box on every open and close, and there is no persistent vector to keep.
+    window.addEventListener("resize", () => {
+      if (miniState.open) miniPlace();
+    });
+    miniDropWarp();
+    miniRender();
+    // A panel restored from localStorage is deliberately NOT animated. There is
+    // nothing to erupt out of -- the button was never pressed this session, so
+    // it is display:none and the warp would have no origin. miniRender() above
+    // has already made the real panel visible, which is what a reload should
+    // look like. The stack is dropped first so a half-finished flight can never
+    // come back from localStorage as a frozen overlay.
+  }
+
+  // ── P5: video transport ────────────────────────────────────
+  // The transport mirrors real source state. It never infers "paused" from a
+  // missing frame — video_paused comes from the state payload, so a live camera
+  // is never mistaken for a paused clip and vice versa.
+  function setTransportIcon(id) {
+    const btn = $("btn-video-toggle"), use = btn.querySelector("use");
+    const paused = lastSource && lastSource.video_paused;
+    use.setAttribute("href", paused ? "#icon-play" : "#icon-pause");
+    const label = paused ? "Resume" : "Pause";
+    btn.title = label; btn.setAttribute("aria-label", label);
+  }
+
+  function renderTransport(source) {
+    lastSource = source || {};
+    const isVideo = lastSource.type === "video";
+    // P24: the status line no longer repeats the bar. It used to read
+    // "Paused · test.mkv" / "test.mkv · frame N", and every part of that is
+    // already on the bar — the pause button says Pause/Resume, and
+    // #transport-position carries the frame counter — which is what made the bar
+    // wrap to two rows. It now carries only what the bar does NOT show: which
+    // SOURCE is loaded, and whether the stream has no signal at all. That is the
+    // information you need precisely when the bar looks normal and nothing is
+    // moving.
+    const name = (lastSource.path || "").split("/").pop();
+    $("transport-status").textContent =
+      lastSource.type === "live" ? "Live camera"
+      : isVideo ? (name || "recording")
+      : "No source";
+    // P14: position readout. Kept separate so it stays a short label.
+    const total = lastSource.total_frames || 0;
+    const pos = $("transport-position");
+    if (isVideo && total) {
+      const frame = lastSource.frame || 0;
+      const dur = Number(lastSource.duration) || 0;
+      const elapsed = dur ? (frame / total) * dur : 0;
+      const secs = (v) => `${Math.floor(v / 60)}:${String(Math.floor(v % 60)).padStart(2, "0")}`;
+      pos.textContent = `${frame} / ${total} · ${secs(elapsed)}`;
+    } else {
+      pos.textContent = "—";
+    }
+    // The rate is a property of the clip, so reflect the server's value rather
+    // than assuming 1x: a reload mid-clip at 2x must not show 1x.
+    const speed = $("video-speed");
+    if (isVideo && speed && lastSource.speed != null) {
+      const v = String(lastSource.speed);
+      if ([...speed.options].some(o => o.value === v)) speed.value = v;
+    }
+    if (speed) speed.disabled = !isVideo;
+    for (const id of ["btn-video-toggle", "btn-video-restart"])
+      if ($(id)) $(id).disabled = !isVideo;
+    setTransportIcon();
+  }
+
+  async function loadRecordings() {
+    try {
+      const d = await api("GET", "/api/recordings");
+      // A greyed placeholder, not a selectable entry. It is NOT disabled: a
+      // disabled first option cannot be re-selected to get back to "nothing
+      // chosen" once the list is repopulated, and it renders as selectable
+      // anyway on some platforms. The grey styling is what communicates it.
+      const nothing = d.length ? "" : " (none found)";
+      $("video-select").innerHTML = `<option value="" selected>Load recording…${nothing}</option>` +
+        d.map(v => `<option value="${v}">${v.split("/").pop()}</option>`).join("");
+    } catch (e) { /* non-fatal: the control keeps its placeholder */ }
   }
 
   $("btn-load-video").addEventListener("click", async () => {
-    const p = $("cfg-video-select").value;
-    if (!p) return setMsg(els.configStatus, "Select a video first", "err");
+    const path = $("video-select").value;
+    if (!path) return toast("Select a recording first", "err");
     try {
-      await api("POST", `/api/camera/start?filepath=${encodeURIComponent(p)}`);
-      setMsg(els.configStatus, `Loaded ${p}`, "ok");  // sim badge updates on next /api/state poll
-      setMsg(els.configStatus, `Loaded ${p}`, "ok");
-    } catch (e) { setMsg(els.configStatus, e.message, "err"); }
+      await api("POST", `/api/camera/start?filepath=${encodeURIComponent(path)}`);
+      toast(`Loaded ${path.split("/").pop()}`, "ok");
+    } catch (e) { toast(`Load video: ${e.message}`, "err"); }
   });
 
-  $("btn-config-mode").addEventListener("click", () => {
-    configAdvanced = !configAdvanced;
-    $("config-form").style.display = configAdvanced ? "none" : "";
-    els.configEditor.style.display = configAdvanced ? "" : "none";
-    $("btn-config-mode").textContent = configAdvanced ? "Simple (form)" : "Advanced (raw JSON)";
-    if (configAdvanced) els.configEditor.value = JSON.stringify(cfgCache, null, 2);
-    else loadConfig();
+  $("btn-video-toggle").addEventListener("click", async () => {
+    if (!(lastSource && lastSource.type === "video")) return;
+    const route = lastSource.video_paused ? "/api/video/resume" : "/api/video/pause";
+    try { await api("POST", route); }
+    catch (e) { toast(`Transport: ${e.message}`, "err"); }
   });
 
-  async function saveConfig() {
-    let cfg;
-    if (configAdvanced) {
-      try { cfg = JSON.parse(els.configEditor.value); }
-      catch (e) { return setMsg(els.configStatus, `Invalid JSON: ${e.message}`, "err"); }
-    } else {
-      cfg = cfgCache;
-    }
-    try {
-      await api("POST", "/api/config", cfg);
-      setMsg(els.configStatus, "Saved", "ok");
-    } catch (e) { setMsg(els.configStatus, e.message, "err"); }
-  }
-  $("btn-config-save").addEventListener("click", saveConfig);
+  $("btn-video-restart").addEventListener("click", async () => {
+    try { await api("POST", "/api/video/restart"); toast("Clip restarted", "ok"); }
+    catch (e) { toast(`Restart: ${e.message}`, "err"); }
+  });
 
-  async function applyCurrentConfig() {
-    let cfg;
-    if (configAdvanced) {
-      try { cfg = JSON.parse(els.configEditor.value); }
-      catch (e) { return setMsg(els.configStatus, `Invalid JSON: ${e.message}`, "err"); }
-    } else {
-      cfg = cfgCache;
-    }
+  // P14 playback rate. Sent to the server, which owns the pacer; the local
+  // select is only a request. On failure it is put back to the value the server
+  // last reported, so the control never claims a rate that isn't running.
+  $("video-speed")?.addEventListener("change", async (e) => {
+    const sel = e.target, want = Number(sel.value);
     try {
-      const r = await api("POST", "/api/system/apply-config", cfg);
-      setMsg(els.configStatus, `Applied — source: ${r.source}, pumps: ${r.pumps}, stage: ${r.stage}`, "ok");
-      refreshPumpRanges();
-    } catch (e) { setMsg(els.configStatus, e.message, "err"); }
+      const r = await api("POST", "/api/video/speed", { rate: want });
+      if (r.rate != null && String(r.rate) !== sel.value) sel.value = String(r.rate);
+    } catch (err) {
+      toast(`Speed: ${err.message}`, "err");
+      const back = lastSource && lastSource.speed != null ? String(lastSource.speed) : "1";
+      if ([...sel.options].some(o => o.value === back)) sel.value = back;
+    }
+  });
+
+  $("btn-camera-live").addEventListener("click", async () => {
+    try { await api("POST", "/api/camera/live"); toast("Live camera requested", "ok"); }
+    catch (e) { toast(`Camera: ${e.message}`, "err"); }
+  });
+
+  /* P19: the camera bar. The overlay controls ARE the controls now — they were
+     moved out of the Camera pane, ids and all, so there is one implementation
+     rather than a bar delegating to a pane copy that could rot. What is left
+     here is the bar's own behaviour: hover reveal and fullscreen. */
+  function setupCamBar() {
+    const container = $("stream-container");
+    const bar = $("cam-bar");
+    /* Reveal on hover near the BOTTOM of the camera, like YouTube: the pointer
+       has to be in the lower band, not anywhere over the image, or the bar
+       flickers whenever the cursor crosses the frame. It also reveals on
+       focus-within (CSS) so the controls are keyboard-reachable. */
+    const band = () => Math.max(80, Math.round(container.getBoundingClientRect().height * 0.28));
+    const show = () => container.classList.add("cam-bar-hover");
+    const hide = (e) => {
+      // Don't hide while the pointer is still over the bar itself, or moving
+      // onto a control makes it vanish under the cursor.
+      if (bar.contains(e.relatedTarget)) return;
+      container.classList.remove("cam-bar-hover");
+    };
+    container.addEventListener("mousemove", (e) => {
+      const r = container.getBoundingClientRect();
+      if (e.clientY >= r.bottom - band()) show(); else hide(e);
+    });
+    container.addEventListener("mouseleave", hide);
+    bar.addEventListener("mouseenter", show);
+
+    // Fullscreen on the stream container only.
+    const fsBtn = $("btn-cam-fullscreen");
+    const setFsIcon = () => {
+      const on = document.fullscreenElement === container;
+      fsBtn.querySelector("use").setAttribute("href", on ? "#icon-fullscreen-exit" : "#icon-fullscreen");
+      fsBtn.title = on ? "Exit fullscreen" : "Fullscreen";
+      fsBtn.setAttribute("aria-label", fsBtn.title);
+      // The container's size changes wholesale in fullscreen, so the overlay
+      // canvas and image must be re-measured or the gate overlay desyncs.
+      if (on) { syncCanvasSize(); redrawCanvas(); }
+    };
+    fsBtn.addEventListener("click", async () => {
+      try {
+        if (document.fullscreenElement === container) await document.exitFullscreen();
+        else await container.requestFullscreen();
+      } catch (e) { toast(`Fullscreen: ${e.message}`, "err"); }
+    });
+    document.addEventListener("fullscreenchange", () => { setFsIcon(); syncCanvasSize(); });
   }
-  $("btn-config-apply").addEventListener("click", applyCurrentConfig);
 
   $("btn-restart-all").addEventListener("click", async () => {
     try {
@@ -1009,8 +3416,6 @@ $("btn-tracker-save").addEventListener("click", async () => {
       refreshPumpRanges();
     } catch (e) { toast(`Restart: ${e.message}`, "err"); }
   });
-
-  $("btn-config-reload").addEventListener("click", loadConfig);
 
   // Defer MJPEG src to after load: an endless multipart stream never fires
   // the window load event, which breaks automated browsers waiting on load.
@@ -1021,7 +3426,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   $("stream").addEventListener("load", () => { syncCanvasSize(); redrawCanvas(); });
 
   // ── v3: zoom/pan, gate-bar drag, keyboard jog, hist line drag, buttons ──
-  let gateDrag = null, panDrag = null, zoom = 1, panX = 0, panY = 0;
+  let panDrag = null, zoom = 1, panX = 0, panY = 0;
 
   function distToSeg(px, py, x1, y1, x2, y2) {
     const dx = x2 - x1, dy = y2 - y1;
@@ -1031,22 +3436,43 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   function hitGate(x, y) {
+    const [imageX, imageY] = viewportToImage(x, y);
     const d = streamDims();
-    const dx = canvas.width / d.w, dy = canvas.height / d.h;
+    const { W, H } = viewSize();
+    const dx = W / d.w, dy = H / d.h;
     for (const t of trackersCache) {
-      if (!t.gates || !t.gates.length) continue;
+      // Arrays have two gates; only the line gate is draggable, so arrays are
+      // picked up by the "Redraw Gates" buttons rather than by dragging.
+      if (t.type === "array" || !t.gates || !t.gates.length) continue;
       const g = t.gates[0];
-      if (distToSeg(x, y, g.point_a[0] * dx, g.point_a[1] * dy,
-                    g.point_b[0] * dx, g.point_b[1] * dy) < 8)
+      if (distToSeg(imageX, imageY, g.point_a[0] * dx, g.point_a[1] * dy,
+                    g.point_b[0] * dx, g.point_b[1] * dy) < 8 / zoom)
         return { t, y0: y, paY: g.point_a[1], pbY: g.point_b[1] };
     }
     return null;
   }
 
   function applyZoomTransform() {
-    $("zoomer").style.transform = `scale(${zoom}) translate(${panX}px, ${panY}px)`;
+    const r = canvas.getBoundingClientRect();
+    const size = viewSize();
+    const vw = r.width || size.W, vh = r.height || size.H;
+    const iw = r.width || size.W, ih = r.height || size.H;
+    const p = geometry.clampPan(panX, panY, zoom, vw, vh, iw, ih);
+    panX = p.x; panY = p.y;
+    // Translate in viewport pixels before scaling: CSS transforms apply
+    // right-to-left, and pan is stored in untransformed image pixels.
+    $("zoomer").style.transform = `translate(${panX * zoom}px, ${panY * zoom}px) scale(${zoom})`;
   }
   function startPan(e) {
+    if (zoom <= 1 || !setInteractionState(ISTATE.PAN)) return;
+    panDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+  }
+  // Ctrl-pan while a gate draw is armed. Deliberately does NOT go through
+  // setInteractionState: the state machine only allows a draw to move to IDLE,
+  // so requesting PAN from GATE_DRAW is refused and the override silently did
+  // nothing. Panning is a transient pointer gesture, not a mode — the armed
+  // draw must survive it, which is the whole point of the override.
+  function startPanOverride(e) {
     if (zoom <= 1) return;
     panDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
   }
@@ -1060,17 +3486,15 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const delta = e.deltaY < 0 ? 1.2 : 1 / 1.2;
     const nz = Math.max(1, Math.min(8, zoom * delta));
     if (nz === zoom) return;
-    // zoom to cursor: keep the content point under the mouse fixed
     const rect = $("stream-container").getBoundingClientRect();
     const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-    // screen = z * (content + pan)  →  pan' = s/z' - s/z + pan
-    panX = sx / nz - sx / zoom + panX;
-    panY = sy / nz - sy / zoom + panY;
-    zoom = nz;
-    if (zoom === 1) { panX = panY = 0; }
+    const point = geometry.zoomAtPoint(zoom, nz, panX, panY, sx, sy);
+    zoom = point.zoom; panX = point.panX; panY = point.panY;
     applyZoomTransform();
   }, { passive: false });
-  $("stream-container").addEventListener("dblclick", () => { zoom = 1; panX = panY = 0; applyZoomTransform(); });
+  $("stream-container").addEventListener("dblclick", () => {
+    zoom = 1; panX = panY = 0; applyZoomTransform(); redrawCanvas();
+  });
 
   // keyboard stage jog (document-level; only when stream container focused).
   // Game-style continuous jog: own repeat timer while key held (no OS key-repeat delay).
@@ -1088,8 +3512,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     return e.key === "Shift" ? "shift" : e.key.toLowerCase();
   }
   document.addEventListener("keydown", e => {
-    if (document.activeElement !== $("stream-container")) return;
-    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    const stagePane = document.querySelector('.mini-pane[data-pane="stage"]');
+    const stageActive = stagePane?.classList.contains("active");
+    if (document.activeElement !== $("stream-container") && !stageActive) return;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName) || e.target.isContentEditable) return;
     const k = jogKey(e);
     if (!KEYMAP[k]) return;
     e.preventDefault();
@@ -1110,28 +3536,88 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // draggable histogram min/max lines
   let histDrag = null;
-  els.histCanvas.addEventListener("pointerdown", e => {
+  function histogramValueAt(clientX) {
     const r = els.histCanvas.getBoundingClientRect();
-    const x = (e.clientX - r.left) * els.histCanvas.width / r.width;
-    const mn = (+$("hist-min").value / 255) * els.histCanvas.width;
-    const mx = (+$("hist-max").value / 255) * els.histCanvas.width;
-    if (Math.abs(x - mn) < 7) histDrag = "min";
-    else if (Math.abs(x - mx) < 7) histDrag = "max";
+    // Fraction across the element, straight to a 0..255 bin. Expressing it as a
+    // fraction (rather than via the backing store) makes it dpr-independent for
+    // free — the old form cancelled out but read as if it did not.
+    return Math.max(0, Math.min(255, Math.round((clientX - r.left) / r.width * 255)));
+  }
+  // P24: the Histogram Mask card is now the ONLY place hist_min/hist_max live.
+  // The duplicate spin boxes and the "Apply Range Mask" checkbox that used to sit
+  // under the plot are gone — that checkbox was the same as the card's own enable
+  // box, and two controls writing one filter is how they end up disagreeing.
+  // Values are resolved fresh each time because the card is re-rendered whenever
+  // server state changes, so a cached number would go stale.
+  // P24: the canvas is created here rather than lazily on first mount, because the
+  // drag listeners below bind to `els.histCanvas` immediately. It stays detached
+  // until renderFilters() puts it in the card.
+  createHistogramCanvas();
+  const HIST_LIVE_APPLY_MS = 60;
+  let histLiveAt = 0, histLiveTimer = null;
+
+  // Found by data attributes, not a fixed id: the card is rebuilt on every render.
+  // The enable checkbox is `.fc-enable` (it marks the whole filter on/off, so it
+  // carries no data-p); the parameter inputs all do.
+  const histCardInput = (param) =>
+    document.querySelector(`#filter-cards input[data-f="histogram_mask"][data-p="${param}"]`);
+  const histCardEnabled = () =>
+    document.querySelector('#filter-cards .filter-card[data-name="histogram_mask"] .fc-enable');
+  function histRange() {
+    const lo = histCardInput("hist_min"), hi = histCardInput("hist_max");
+    return { min: lo ? +lo.value : 0, max: hi ? +hi.value : 255, lo, hi };
+  }
+  function applyHistogramRangeNow() {
+    histLiveAt = performance.now();
+    const { min, max } = histRange();
+    const on = histCardEnabled();
+    applyFilterDirect("histogram_mask", on ? on.checked : false,
+      { hist_min: min, hist_max: max });
+  }
+  function scheduleHistogramRangeApply() {
+    const wait = HIST_LIVE_APPLY_MS - (performance.now() - histLiveAt);
+    if (wait <= 0) { applyHistogramRangeNow(); return; }
+    if (histLiveTimer) return;           // a trailing apply is already queued
+    histLiveTimer = setTimeout(() => { histLiveTimer = null; applyHistogramRangeNow(); }, wait);
+  }
+  function flushHistogramRange() {
+    if (histLiveTimer) { clearTimeout(histLiveTimer); histLiveTimer = null; }
+    applyHistogramRangeNow();
+  }
+  els.histCanvas.addEventListener("pointerdown", e => {
+    const x = histogramValueAt(e.clientX);
+    const { min, max } = histRange();
+    histDrag = Math.abs(x - min) < 7 ? "min" : Math.abs(x - max) < 7 ? "max" : null;
     if (histDrag) els.histCanvas.setPointerCapture(e.pointerId);
   });
   els.histCanvas.addEventListener("pointermove", e => {
     if (!histDrag) return;
-    const r = els.histCanvas.getBoundingClientRect();
-    const x = (e.clientX - r.left) * els.histCanvas.width / r.width;
-    const v = Math.max(0, Math.min(255, Math.round(x / els.histCanvas.width * 255)));
-    if (histDrag === "min") $("hist-min").value = Math.min(v, +$("hist-max").value - 1);
-    else $("hist-max").value = Math.max(v, +$("hist-min").value + 1);
-    applyFilterDirect("histogram_mask", $("hist-mask-enable").checked,
-      { hist_min: +$("hist-min").value, hist_max: +$("hist-max").value });
+    const v = histogramValueAt(e.clientX);
+    // Re-resolved every move, not captured in pointerdown: the card is rebuilt
+    // with innerHTML whenever filter state comes back from the server, which
+    // replaces the input elements. A captured reference would then be detached
+    // and the drag would silently stop writing.
+    const { lo, hi } = histRange();
+    if (!lo || !hi) return;
+    // Writing into the card's own inputs keeps the number the operator sees and
+    // the number the filter uses identical by construction.
+    if (histDrag === "min") lo.value = Math.min(v, +hi.value - 1);
+    else hi.value = Math.max(v, +lo.value + 1);
+    scheduleHistogramRangeApply();       // live, throttled
   });
-  els.histCanvas.addEventListener("pointerup", () => { histDrag = null; });
+  els.histCanvas.addEventListener("pointerup", () => { if (histDrag) flushHistogramRange(); histDrag = null; });
+  els.histCanvas.addEventListener("pointercancel", () => { histDrag = null; });
 
-  // buttons: bit depth, restart camera, refresh devices
+  // P24: the card's Min/Max inputs are already wired by the per-param `change`
+  // binding in renderFilterCards, so they need no listeners here.
+  // P20: the frame-diff spin boxes moved onto the frame_diff filter card, where
+  // the existing per-param `change` binding picks them up.
+
+  // buttons: bit depth, restart camera
+  // P24: the stream bar's "Refresh Devices" button was removed. It POSTed
+  // /api/devices/refresh, which is exactly what btn-restart-all already does,
+  // so the two buttons were the same action under two labels. The endpoint
+  // stays (restart-all calls the same re-detection path server-side).
   $("btn-bd-apply").addEventListener("click", async () => {
     try {
       await api("POST", "/api/camera/settings", { bit_depth: +$("cam-bitdepth").value });
@@ -1143,12 +3629,6 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const r = await api("POST", "/api/system/restart-camera");
       toast(`Camera source: ${r.source}`, "ok");
     } catch (e) { toast(`Restart: ${e.message}`, "err"); }
-  });
-  $("btn-refresh-devices").addEventListener("click", async () => {
-    try {
-      const r = await api("POST", "/api/devices/refresh");
-      toast(r.cameras.length ? `Found: ${r.cameras.join(", ")}` : "No cameras found — sim active", r.cameras.length ? "ok" : "err");
-    } catch (e) { toast(`Refresh: ${e.message}`, "err"); }
   });
 
   // collapsible sections: wrap each mini-pane fieldset in <details>
@@ -1169,8 +3649,82 @@ $("btn-tracker-save").addEventListener("click", async () => {
     d.appendChild(fs);
   });
 
+  // P12: a settings dialog sends only the fragment it owns (one filter, one
+  // axis), so POST /api/config has to MERGE into the saved config rather than
+  // replace it — otherwise saving one filter would wipe the others' entries.
+  function deepMerge(target, patch) {
+    for (const [k, v] of Object.entries(patch || {})) {
+      if (v === undefined) continue;
+      if (v && typeof v === "object" && !Array.isArray(v))
+        target[k] = deepMerge(target[k] && typeof target[k] === "object" ? target[k] : {}, v);
+      else target[k] = v;
+    }
+    return target;
+  }
+
+  // ── P10: per-pane settings ────────────────────────────────
+  // One gear per pane, placed in that pane's first section header (the summary
+  // the collapsible wrapper above just built) or in its existing pane header.
+  // Clicking it opens the shared dialog; pane_settings.js owns the contents.
+  const PANE_GEARS = ["camera", "trackers", "stage", "recording"];
+  PANE_GEARS.forEach((name) => {
+    const pane = document.querySelector(`.mini-pane[data-pane="${name}"]`);
+    if (!pane) return;
+    const anchor = pane.querySelector(".pane-header, details.collapsible > summary");
+    if (!anchor) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-icon pane-gear";
+    btn.dataset.pane = name;
+    btn.title = `${name[0].toUpperCase()}${name.slice(1)} settings`;
+    btn.setAttribute("aria-label", btn.title);
+    btn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-gear"/></svg>';
+    // A click inside a <summary> toggles the section, so the gear has to
+    // swallow the event or every settings click also collapses the pane.
+    btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); });
+    anchor.appendChild(btn);
+  });
+  // Sections that need their OWN gear rather than their pane's. They cannot go
+  // in the <legend>: the collapsible wrapper above strips the legend and moves
+  // its text into a <summary>, so anything inside it is deleted on boot. Match
+  // the summary by its title text instead.
+  [["Filter Order", "filterorder"], ["Histogram", "histogram"]].forEach(([title, pane]) => {
+    const summary = [...document.querySelectorAll("details.collapsible > summary")]
+      .find((s) => s.textContent.trim().startsWith(title));
+    if (!summary) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-icon pane-gear section-gear";
+    btn.dataset.pane = pane;
+    btn.title = `${title} settings`;
+    btn.setAttribute("aria-label", btn.title);
+    btn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-gear"/></svg>';
+    btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); });
+    summary.appendChild(btn);
+  });
+  window.PaneSettings.init({
+    api,
+    reload: (what) => {
+      if (what === "filters") loadFilters();
+      if (what === "trackers") loadTrackers();
+      if (what === "stage") loadStageSettings();
+    },
+    filters: () => filterDefs,
+    savedConfig: () => configCache,
+    trackers: () => ({ list: trackersCache, selected: selectedTracker }),
+    stage: () => stageSettingsCache,
+  });
+
+  initScriptEditor();
+  loadSavedConfig();
   refreshPumpRanges();
   loadCameraInfo();
   loadStageSettings();
+  loadRecordings();
+  loadEncoderInfo();
   connect();
+  connectTrackers();
+  setupConsole();
+  setupMiniConsole();
+  setupCamBar();
 })();
