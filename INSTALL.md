@@ -15,9 +15,9 @@ cd MALDI-WEB
 ## 3. Set up the environment and run
 ```bash
 uv sync                      # creates .venv + installs everything from uv.lock
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
 ```
-Open http://localhost:8000
+Open http://localhost:8765
 
 **Note for cloud-synced / network folders** (rclone, Google Drive, Dropbox...):
 venvs need real symlinks, which those mounts don't support. Put the venv on
@@ -50,12 +50,11 @@ it automatically; it includes native libraries for Windows/macOS/Linux.
 
 Only the **Fluigent hardware driver / line manager** (from Fluigent's
 Software Suite installer) needs to be on the machine for pumps to connect.
-If the driver is absent the app reports `fallback-sim` for pumps.
-
+The app runs without hardware and reports `unavailable` for absent pump/stage devices. Manual commands still update desired pump setpoints locally, so script timing can be tested safely.
 Verify: `python -c "import Fluigent.SDK as S; print(S.__version__)"` → 23.0.0
 
 
-The app already uses it (guarded import) — when present, pumps show `connected`; otherwise `fallback-sim`.
+The app uses the bundled SDK automatically; pumps show `connected` when hardware is detected, otherwise `unavailable`.
 
 ## 7. Arduino stage
 `pyserial` (installed by `uv sync`) is all that's needed. Plug the Arduino in, and the app auto-detects COM ports matching Arduino/CH340/CP210/FTDI at 115200 baud.
@@ -77,8 +76,8 @@ pause
 ## Troubleshooting
 | Symptom | Fix |
 |---|---|
-| `pypylon not installed` banner | pylon suite/pip pypylon missing, or camera used by pylon Viewer |
-| pumps `fallback-sim` | Fluigent SDK not installed / line not powered |
-| stage `fallback-sim` | no COM port matching Arduino VID/PID; check Device Manager driver |
+| `pypylon not installed` banner | run `uv sync`; the self-contained pypylon wheel should import |
+| pumps `unavailable` | Fluigent hardware/driver absent; desired setpoints still work locally |
+| stage `unavailable` | no matching Arduino/CH340/CP210/FTDI port; check Device Manager |
 | recording fails | ffmpeg not on PATH |
 | firewall prompt | allow Python on private networks |

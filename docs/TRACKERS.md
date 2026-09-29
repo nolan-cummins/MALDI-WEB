@@ -1,0 +1,47 @@
+# Trackers
+
+`app/trackers.py`. Two tracker types, both drawn on the stream and evaluated
+every frame.
+
+## Line gate
+
+A single line across the channel. When the mean grey along it crosses the
+threshold, the gate fires — an instant detection.
+
+## Channel array
+
+A quad spanning the channel. Instead of firing instantly it measures each
+droplet that passes through:
+
+- **Size** — the distance between the droplet's entry and exit crossings.
+- **Speed** — how far that droplet moves between frames.
+
+Along the channel the mean grey trace is thresholded, and the excursions of
+that trace are paired: an entry crossing followed by an exit crossing is one
+droplet, and the pair's width is the droplet's size. A droplet is counted when
+its pair **completes** — when the exit crossing appears — so at that moment
+both edges are inside the channel and the width needs no clipping correction.
+
+Detection is reported per droplet in `droplet_edges`, drawn on the plot at
+each crossing.
+
+Set `inverted` for a channel where droplets are bright against a dark
+background.
+
+A good use for the two types together: the array upstream measures size and
+speed, and a line gate at the needle tip fires on the droplet's trailing edge.
+The array is a monitor; the gate is the trigger.
+
+## Wall detection
+
+Both types can find the channel walls and fit their ROI to them:
+
+- **Arrays** — a *Recalibrate* button snaps the gates to the detected walls.
+- **Line gates** — a *Fit to walls* button lays the gate across the channel.
+
+Fitting intersects the two wall lines with a perpendicular through the gate
+midpoint, so the result is square to the flow whatever direction the channel
+runs. A failed fit leaves the geometry exactly as drawn.
+
+Fitting is always an explicit button, never automatic — a hand-placed gate is
+what you want in the cases that matter.

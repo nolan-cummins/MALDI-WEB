@@ -1,40 +1,68 @@
 # MALDI-WEB
 
-FastAPI + vanilla JS port of the Qt-based MALDI controller (Basler camera,
-Fluigent pumps, Arduino XYZ stage, JSON scripts, channel trackers, recording).
+FastAPI + vanilla JS port of the Qt-based MALDI controller: Basler camera,
+Fluigent pumps, Arduino XYZ stage, JSON scripts, channel trackers, recording.
 The original Qt app lives in `../MALDI` (read-only reference).
 
-## Run
+## Install
+
+See [INSTALL.md](INSTALL.md) for the full walkthrough, including the
+network-folder venv caveat.
 
 ```bash
-cd MALDI-WEB
-PYTHONUNBUFFERED=1 python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8765
+uv sync
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
 ```
 
-Open http://localhost:8765. With no `pypylon` / `Fluigent` / `pyserial`
-installed the app runs in **SIM** mode (badge in header): simulated camera,
-pumps and stage.
+Open <http://localhost:8765>. Hardware that isn't installed reports itself as
+`unavailable` in the header and the rest of the app keeps working.
 
-## UI layout (Qt parity)
+## After editing code
 
-- **Control** tab: camera stream on the left (FPS / REC / elapsed overlay);
-  right column top: Camera Controls (exposure, gain, width, height — slider +
-  value + Apply), Pumps (per-channel setpoint slider/spinbox, live pressure,
-  zero), Recording (save location, target FPS, Record/Stop/Screenshot);
-  right bottom: Stage Controls (per axis: live position, MoveTo, ±step,
-  step/speed/accel apply, Zero).
-- **Scripts** (JSON IDE), **Filters** (pipeline), **Trackers** (gates + edge
-  actions), **Config** (raw config.json) tabs.
+| Changed | Do this |
+| --- | --- |
+| `app/**.py` | **Restart the server.** Python imports the module once at startup. |
+| `static/**.js`, `static/**.css`, `static/**.html` | Reload the browser. Static files are read per request. |
+
+A browser reload cannot pick up a Python change. If backend edits appear to do
+nothing, the server is the reason, not your code.
+
+## Usage
+
+- **Control** — camera stream with FPS/REC overlay, plus camera, pumps, stage
+  and recording panels.
+- **Scripts** — JSON script IDE and a run/stop list.
+- **Console** — command console and the mini console (button, lower right). See
+  [docs/CONSOLE.md](docs/CONSOLE.md).
+- **Filters** — the filter pipeline, applied in order to the stream. See
+  [docs/FILTERS.md](docs/FILTERS.md).
+- **Trackers** — line gates and channel arrays, with wall detection, droplet
+  sizing and speed. See [docs/TRACKERS.md](docs/TRACKERS.md).
 
 ## API
 
-REST + WebSocket (`/ws`), MJPEG at `/stream.mjpeg`. State at `/api/state`.
-See `app/main.py` for the full route list; everything doable in the UI is
-also doable via REST.
+REST + WebSocket (`/ws`), MJPEG at `/stream.mjpeg`, state at `/api/state`.
+See `app/main.py` for the route list; everything doable in the UI is also
+doable via REST.
+
+## Documentation
+
+| Document | Covers |
+| --- | --- |
+| [INSTALL.md](INSTALL.md) | Setup, dependencies, running |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Frame path, ROI scoping, recording |
+| [docs/FILTERS.md](docs/FILTERS.md) | Filter registry, scope, adding a filter |
+| [docs/TRACKERS.md](docs/TRACKERS.md) | Gates, arrays, wall fitting, droplets |
+| [docs/CONSOLE.md](docs/CONSOLE.md) | Command language, mini console, warp |
+| [docs/TESTING.md](docs/TESTING.md) | Running the check suites |
+| [docs/VENDORING.md](docs/VENDORING.md) | Vendored third-party code |
 
 ## Tests
 
 ```bash
-python3 tools/smoke_test.py [base_url]   # headless checks against a running sim server
+python3 tools/smoke_test.py [base_url]   # headless checks against a running server
 python3 tools/gen_test_clip.py           # regenerate assets/test_clip.avi
 ```
+
+The `tools/phase*.py` suites cover individual features; each takes an optional
+base URL. See [docs/TESTING.md](docs/TESTING.md).
