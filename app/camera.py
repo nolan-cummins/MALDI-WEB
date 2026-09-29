@@ -1,9 +1,8 @@
-"""Camera capture: Basler (pypylon) or simulation fallback."""
+"""Basler and video-frame capture sources."""
 from __future__ import annotations
 import threading, time, os
 from pathlib import Path
 from .state import state, state_lock, broadcast_frame, bus
-from .filters import ingest_frame
 from .filters import ingest_frame
 
 try:
@@ -27,6 +26,8 @@ class CameraThread(threading.Thread):
         self._converter = None
         self.fps = 60
         self.frame_id = 0
+        self._fps_count = 0
+        self._fps_started = time.monotonic()
 
     def set_settings(self, exposure=None, gain=None, width=None, height=None, fps=None, bit_depth=None):
         """Apply settings live to an open Basler camera; store for later open."""
@@ -83,6 +84,12 @@ class CameraThread(threading.Thread):
             try: self.camera.ExposureAuto.Value = "Off"
             except Exception as e: print(f"[camera] exposure auto: {e}")
             self._set(self.camera.ExposureTime, self.exposure, "exposure")
+            try:
+                self.fps = float(self.camera.ResultingFPS.Value)
+            except Exception:
+                self.fps = 1_000_000.0 / max(float(self.exposure), 1.0)
+            with state_lock:
+                state.fps_nominal = self.fps
             self._set(self.camera.Gain, self.gain, "gain")
             self._set(self.camera.Width, self.width, "width")
             self._set(self.camera.Height, self.height, "height")
@@ -128,8 +135,14 @@ class CameraThread(threading.Thread):
                     frame = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
                     ingest_frame(frame)
                     self.frame_id += 1
-                    with state_lock:
-                        state.fps = 60.0
+                    self._fps_count += 1
+                    elapsed = time.monotonic() - self._fps_started
+                    if elapsed >= 0.5:
+                        with state_lock:
+                            state.fps_measured = self._fps_count / elapsed
+                            state.fps = self.fps
+                        self._fps_count = 0
+                        self._fps_started = time.monotonic()
                     broadcast_frame(frame)
                     errors = 0
                 grab.Release()
@@ -177,6 +190,38 @@ class VideoLoader(threading.Thread):
         self.paused = False
         self.cap = None
         self.fps = 30
+        self.frame_index = 0
+        self.total_frames = 0
+        self._control_lock = threading.Lock()
+        self._restart = threading.Event()
+        # Playback rate multiplier. 1.0 is real time; 0.5 is half speed. The
+        # pacer divides frame_time by it, so a slower rate means LONGER between
+        # frames (easy to get backwards).
+        self.speed = 1.0
+        # The rate the pacer's clock is currently anchored to. Diffed against
+        # `speed` each frame to detect a mid-clip change (see run()).
+        self._speed_applied = 1.0
+
+    def set_speed(self, rate: float):
+        """Set the playback rate. Clamped to a sane 0.1x..8x range.
+
+        Read under the same lock as `paused` so the pacer always sees a
+        consistent pair, and rejects nonsense rather than dividing by zero.
+        """
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            raise ValueError("speed must be a number")
+        rate = max(0.1, min(8.0, rate))
+        with self._control_lock:
+            self.speed = rate
+        # Published to state so the UI shows the true rate after a reload, the
+        # same way `paused` is. Guarded by token: a straggler from a source the
+        # operator already replaced must not stamp its rate on the new one.
+        with state_lock:
+            if getattr(self, "token", None) == state.source_token:
+                state.video_speed = rate
+        return rate
 
     def set_settings(self, exposure=None, gain=None, width=None, height=None, fps=None, bit_depth=None):
         """Video file source: nothing to apply live (fps comes from the file)."""
@@ -189,6 +234,20 @@ class VideoLoader(threading.Thread):
             print(f"[video] Failed to open {self.filepath}")
             return
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30
+        self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        with state_lock:
+            state.fps = state.fps_nominal = self.fps
+            state.fps_measured = 0.0
+            state.source_type = "video"
+            state.source_path = self.filepath
+            state.source_token += 1
+            self.token = state.source_token
+            state.video_total_frames = self.total_frames
+            state.video_duration = self.total_frames / max(self.fps, 1)
+            # A new clip always starts at real time; the previous source's rate
+            # must not silently carry over into the next recording.
+            state.video_speed = 1.0
+            self.speed = self._speed_applied = 1.0
         if self._stop_evt.is_set():  # stopped before we finished opening
             self.cap.release()
             return
@@ -196,29 +255,81 @@ class VideoLoader(threading.Thread):
         frame_time = 1.0 / max(self.fps, 1)
         start = time.monotonic()
         frame_idx = 0
+        # Measured rate is tracked separately from the file's nominal rate: if
+        # decode + filter + track cannot keep up, the operator must see the real
+        # number rather than the number printed in the container header.
+        measure_start = start
+        measure_frames = 0
         with state_lock:
             state.devices.camera = "video"
             state.fps = self.fps
         while self.running and not self._stop_evt.is_set():
-            if self.paused:
-                time.sleep(0.1)
-                start = time.monotonic() - frame_idx * frame_time  # keep pace
+            if self._restart.is_set():
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                frame_idx = self.frame_index = 0
+                start = time.monotonic()
+                self._restart.clear()
+            with self._control_lock:
+                paused = self.paused
+                speed = self.speed
+            if paused:
+                time.sleep(0.03)
+                # Re-anchor the clock to "now" so resuming does not try to catch
+                # up on the frames that elapsed while paused (which at speed > 1
+                # is a burst of dozens of instant frames).
+                start = time.monotonic() - frame_idx * frame_time
+                with state_lock:
+                    if state.source_token == self.token:
+                        state.video_paused = True
                 continue
+            with state_lock:
+                if state.source_token == self.token:
+                    state.video_paused = False
             ret, frame = self.cap.read()
             if not ret:
                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                frame_idx = 0
+                frame_idx = self.frame_index = 0
                 start = time.monotonic()
                 continue
             ingest_frame(frame)
             frame_idx += 1
-            # absolute-deadline pacing: decode time doesn't slow the rate
-            deadline = start + frame_idx * frame_time
-            delay = deadline - time.monotonic()
+            self.frame_index = frame_idx
+            measure_frames += 1
+            with state_lock:
+                if state.source_token == self.token:
+                    state.video_frame = frame_idx
+            now = time.monotonic()
+            window = now - measure_start
+            if window >= 0.5:
+                with state_lock:
+                    if state.source_token == self.token:
+                        state.fps_measured = measure_frames / window
+                measure_frames = 0
+                measure_start = now
+            # absolute-deadline pacing: decode time doesn't slow the rate.
+            # `speed` divides the interval, so 0.5x doubles the wait and 2x
+            # halves it. Re-anchored on every change so switching rate mid-clip
+            # does not make the loop try to replay (or skip) the whole backlog.
+            if speed != self._speed_applied:
+                start = now - frame_idx * frame_time / speed
+                self._speed_applied = speed
+            deadline = start + frame_idx * frame_time / speed
+            delay = deadline - now
             if delay > 0:
                 time.sleep(delay)
         if self.cap:
             self.cap.release()
+
+    def pause(self):
+        with self._control_lock: self.paused = True
+
+    def resume(self):
+        with self._control_lock: self.paused = False
+
+    def restart(self):
+        with self._control_lock: self.paused = False
+        self._restart.set()
+
 
     def stop(self):
         self.running = False

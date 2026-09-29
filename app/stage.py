@@ -128,16 +128,7 @@ class ArduinoController:
             print(f"[Arduino] Closed {self.port_name}")
 
 
-def create_stage_controller(sim: bool):
-    """Factory: return SimStage or real ArduinoController (with sim fallback)."""
-    from .sim import SimStage
-
-    if sim:
-        return SimStage()
-
+def create_stage_controller():
+    """Return a connected Arduino controller, or None when hardware is absent."""
     ctrl = ArduinoController()
-    if ctrl.connect():
-        return ctrl
-
-    print("[stage] Falling back to SimStage")
-    return SimStage()
+    return ctrl if ctrl.connect() else None

@@ -113,19 +113,15 @@ class FluigentController:
             self.initialized = False
 
 
-def create_pump_controller(sim: bool):
-    """Factory: return SimPump or real FluigentController (with sim fallback)."""
-    from .sim import SimPump
-
-    if sim:
-        return SimPump(num_channels=2)
-
+def create_pump_controller():
+    """Return a real Fluigent controller, or None when hardware is absent."""
     ctrl = FluigentController()
     if ctrl.detect():
         try:
             ctrl.initialize()
-            return ctrl
+            if ctrl.initialized:
+                return ctrl
         except Exception as e:
-            print(f"[pumps] Fluigent init failed: {e}")
-    print("[pumps] Falling back to SimPump")
-    return SimPump(num_channels=2)
+            print(f"[pumps] Fluigent init failed: {e}", flush=True)
+    print("[PUMPS] hardware unavailable; desired setpoints remain local", flush=True)
+    return None

@@ -1,153 +1,1319 @@
-"""Channel Detection - line-gate based droplet tracking."""
+"""Full-rate line-gate and notebook-derived spatial array trackers."""
 from __future__ import annotations
-import time, cv2, numpy as np
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+import threading, time
+import cv2
+import numpy as np
+
 
 def _bresenham_line(start, end):
     x0, y0 = start; x1, y1 = end; points = []
-    dx = abs(x1 - x0); dy = abs(y1 - y0)
-    sx = 1 if x0 < x1 else -1; sy = 1 if y0 < y1 else -1; err = dx - dy
+    dx, dy = abs(x1-x0), abs(y1-y0)
+    sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
+    err = dx-dy
     while True:
         points.append((x0, y0))
         if x0 == x1 and y0 == y1: break
-        e2 = 2 * err
+        e2 = 2*err
         if e2 > -dy: err -= dy; x0 += sx
         if e2 < dx: err += dx; y0 += sy
     return points
 
-def _find_channel_edges(intensity_profile, inverted, threshold):
-    if len(intensity_profile) < 3: return None, None
-    signal = 255.0 - intensity_profile.astype(np.float64) if inverted else intensity_profile.astype(np.float64)
-    above = signal > threshold
-    if not np.any(above): return None, None
-    indices = np.where(above)[0]; return int(indices[0]), int(indices[-1])
+
+def _runs(active: np.ndarray):
+    padded = np.pad(active.astype(np.int8), (1, 1))
+    edges = np.flatnonzero(np.diff(padded))
+    return list(zip(edges[0::2].tolist(), edges[1::2].tolist()))
+
+
+def _edge_pairs(signal, threshold, inverted, length):
+    """Droplets as (entry, exit) threshold crossings of the rectified profile.
+
+    A droplet is the pair of edges that bound it: the trace crosses the
+    threshold on the way in and again on the way out, and the distance between
+    those two crossings IS its size. Reading the crossings directly is what
+    fixes the overcount this replaced.
+
+    The old detector ran `_runs` over a binarized profile and counted one
+    droplet per sub-threshold RUN, then tried to decide which runs were the same
+    physical droplet by matching them against the previous frame. A real droplet
+    has ragged shoulders, so one dip produced several runs; most failed to match
+    (the forward-advance guard rejected them, the gap-bridge cap rejected the
+    rest), and every orphan coasted out and counted on its own. Measured 31
+    counts for one droplet.
+
+    Here a single dip produces exactly one pair: the pairs come from the
+    EXCURSIONS (maximal stretches on the droplet side of the threshold), not
+    from individual crossings, so the pair is bounded by the outermost crossing
+    on each side. No history is needed to answer "is this the same droplet" --
+    the answer is inside the frame.
+
+    Crossings are sub-pixel (linear interpolation between the straddling
+    samples), so size does not quantise to whole columns the way run indices did.
+
+    A shoulder that jitters back across the threshold is a separate excursion and
+    would read as a second pair. That is deliberate and is the reason the
+    operator can see the fix: the threshold is on the plot, and setting it clear
+    of the shoulder noise is the whole remedy. There is no hidden smoothing or
+    hysteresis here to disagree with what is drawn.
+
+    `inverted` only decides which side of the threshold counts as a droplet; the
+    pair is always reported in left-to-right order, so `width` is positive
+    either way. A pair with no partner is dropped, which is what makes counting
+    on completion exact: a droplet is only ever reported once both of its edges
+    are inside the channel, so its width never needs clipping or averaging.
+
+    Returns a list of dicts: {"fall", "rise", "width"} in profile columns.
+    """
+    if signal is None or length <= 1: return []
+    sig = np.asarray(signal, dtype=np.float32)
+    if sig.size != length: return []
+    th = float(threshold)
+    # `below` is the "dip" side: a droplet is darker than the surrounding
+    # liquid, so a non-inverted tracker looks for stretches BELOW the
+    # threshold and an inverted one for stretches above it.
+    droplet_side = (sig >= th) if inverted else (sig < th)
+    padded = np.concatenate(([droplet_side[0]], droplet_side, [droplet_side[-1]]))
+    # A change in `droplet_side` is a crossing; `padded[idx + 1]` is the side
+    # the signal moved ONTO, so True means it is now on the droplet side (a
+    # fall) and False that it has left it (a rise). The ends are padded with
+    # their own first/last value, so a change is never reported at index 0 or
+    # past the end: a droplet running off either end of the channel stays
+    # unpaired instead of being measured against the channel wall.
+    changes = np.flatnonzero(padded[1:] != padded[:-1])
+    crossings = []
+    for idx in changes:
+        # A change at the very last sample has no following sample to interpolate
+        # against, so it falls back to that sample's own position. The crossing
+        # itself is still real and is reported; only the sub-pixel refinement is
+        # unavailable at the end of the channel.
+        hi = sig[idx + 1] if idx + 1 < sig.size else sig[idx]
+        lo = sig[idx]
+        frac = 0.0 if hi == lo else (th - lo) / (hi - lo)
+        crossings.append((idx + float(np.clip(frac, 0.0, 1.0)), bool(padded[idx + 1])))
+    # Each maximal on-the-droplet-side stretch is bounded by the crossing that
+    # entered it and the crossing that left it -- one pair per excursion.
+    pairs = []
+    for i in range(len(crossings) - 1):
+        (pos, entered), (npos, left) = crossings[i], crossings[i + 1]
+        if not entered or left: continue    # not a full entry->exit excursion
+        width = npos - pos
+        if not _is_droplet_span(width, length): continue
+        pairs.append({"fall": round(float(pos), 2), "rise": round(float(npos), 2),
+                      "width": round(float(width), 2)})
+    return pairs
+
+
+# ── Channel wall detection (from main-contour.ipynb cell 0) ──────────────
+# The notebook is rotation-invariant: it never assumes the channel is
+# horizontal, and it never treats the drawn line as the channel boundary. It
+# thresholds adaptively, takes a THICK band around the start->end centreline,
+# reduces every contour in that band to the two LONG sides of its min-area rect,
+# and picks the pair bracketing the bright run found by walking the centreline.
+#
+# The long sides matter. An earlier version reduced each contour to every edge
+# of an approxPolyDP polygon and took whichever edge sat nearest each drawn gate
+# endpoint. Those edges are short fragments of one large contour, anchored far
+# from the gate, so projecting them as infinite lines onto the gate midpoint
+# amplified their slope error: the same 33px channel came out 66px wide at the
+# start gate and 42px at the end. Long sides are ~600px spans of the channel
+# itself, so the projection is well conditioned and the two gates agree.
+WALL_BLUR = 17
+WALL_ADAPT_AREA = 21
+WALL_ADAPT_C = -5
+WALL_THICKNESS = 300
+# A contour whose perimeter is under this is a speck of noise, not a wall.
+WALL_MIN_SEGMENT = 6.0
+# Half-width of the averaging window the notebook walks the centreline with.
+WALL_RUN_KERNEL = 2
+# A droplet must be matched across at least this many frames before its
+# departure counts. One-frame threshold flicker is noise, not a droplet.
+# P24: the widest gap (px) that still counts as one droplet moving rather
+# than a new one appearing. Bounds the sub-width overcount so two separate
+# droplets close together are not merged: measured 80 px merged into a
+# single count without it.
+# P25: how many frames a vanished edge pair is remembered for, so a droplet
+# that flickers out of the profile is still recognised as the same one when it
+# returns instead of being counted again. Carries identity only.
+_COAST_FRAMES = 3
+GAP_BRIDGE_LIMIT = 24.0
+# How many consecutive frames a droplet may vanish from the profile and still be
+# the same droplet when it returns. Without this, a momentary drop in contrast
+# splits one passage into two, and the counter reports the droplet twice.
+
+
+def _segment_distance(segment, point):
+    """Signed point-to-segment distance, via the notebook's pointPolygonTest."""
+    (x0, y0), (x1, y1) = segment
+    contour = np.float32([[[x0, y0], [x1, y1]]])
+    return abs(cv2.pointPolygonTest(contour, (float(point[0]), float(point[1])), True))
+
+
+def _long_sides(contour):
+    """The two long sides of a contour's min-area rect, as line segments.
+
+    A min-area rect has two long sides and two short ones, and the long pair is
+    what runs along a channel. Comparing the short sides' lengths is the
+    notebook's way of telling them apart, and it is orientation-independent.
+    """
+    box = np.array(cv2.boxPoints(cv2.minAreaRect(contour))).astype(int)
+    p0, p1, p2, p3 = box
+    if np.sum((p0 - p1) ** 2) > np.sum((p1 - p2) ** 2):
+        return [((int(p0[0]), int(p0[1])), (int(p1[0]), int(p1[1]))),
+                ((int(p2[0]), int(p2[1])), (int(p3[0]), int(p3[1])))]
+    return [((int(p1[0]), int(p1[1])), (int(p2[0]), int(p2[1]))),
+            ((int(p3[0]), int(p3[1])), (int(p0[0]), int(p0[1])))]
+
+
+def _channel_run(thresholded, start_mid, end_mid):
+    """First and last bright point along the start->end centreline.
+
+    The notebook walks the centreline with a small averaging window and records
+    where the bright run starts and stops. Those two points are what identify
+    which long side is the entry wall and which is the exit wall; the run length
+    is the channel's extent along the flow, not its thickness.
+    """
+    points = _bresenham_line(tuple(int(round(v)) for v in start_mid),
+                             tuple(int(round(v)) for v in end_mid))
+    k = WALL_RUN_KERNEL
+    entry = exit_ = None
+    for point in points:
+        x, y = point
+        patch = thresholded[max(0, y - k):y + k + 1, max(0, x - k):x + k + 1]
+        if patch.size and float(patch.mean()) >= 127:
+            if entry is None:
+                entry = point
+            exit_ = point
+        elif entry is not None:
+            break
+    if entry is None or exit_ is None:
+        return None
+    return np.array(entry, float), np.array(exit_, float)
+
+
+def _span_to_rows(span: float) -> int:
+    """Pixel rows covered by a corner-to-corner span.
+
+    The wall corners are the FIRST and LAST channel rows, so the distance
+    between them is one LESS than the number of rows they enclose. Sizing the
+    rectified strip from the raw distance dropped a row off the channel: a
+    20-row channel became 19, which cost a droplet one row of its own extent
+    (10 of 19 instead of 10 of 20) and pushed it over the 0.5 decision
+    boundary, so a real droplet was scored as "not oil" and never detected.
+    """
+    return max(2, int(round(span)) + 1)
+
+
+def _line_intersect(p1, d1, p2, d2):
+    denominator = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(denominator) < 1e-9:
+        return None                       # parallel: no corner to report
+    t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / denominator
+    return (p1[0] + t * d1[0], p1[1] + t * d1[1])
+
+
+def _as_line(segment):
+    (x0, y0), (x1, y1) = segment
+    norm = np.hypot(x1 - x0, y1 - y0)
+    if norm < 1e-6:
+        return None
+    return ((float(x0), float(y0)),
+            ((x1 - x0) / norm, (y1 - y0) / norm))
+
+
+def _line_hit(line, origin, direction):
+    """Where `line` (a (point, unit-direction) pair) meets the ray
+    `origin + t*direction`. None when the two are parallel.
+
+    Solved by crossing both sides of  t*dir - s*along = point - origin  with
+    `along`, which cancels `s` and leaves t = cross(delta, along) / cross(dir,
+    along). Crossing with `dir` instead does not cancel anything and silently
+    returns a point that is not on either line.
+    """
+    point, along = line
+    denom = direction[0] * along[1] - direction[1] * along[0]
+    if abs(denom) < 1e-9: return None
+    delta = (point[0] - origin[0], point[1] - origin[1])
+    t = (delta[0] * along[1] - delta[1] * along[0]) / denom
+    return (origin[0] + t * direction[0], origin[1] + t * direction[1])
+
+
+def _wall_corners_at(walls, point, flow, max_len=float("inf")):
+    """Where each wall crosses the perpendicular to the flow through `point`.
+
+    Returns the two wall-hit points, or None when the walls are parallel to
+    that perpendicular. This is the array's own measurement (see
+    _corners_from_walls) reused: the walls are long spans of the channel, so
+    slicing them with a perpendicular to the flow is well conditioned. Slicing
+    two short contour fragments instead was measured at 66px at one gate and
+    42px at the other for the same 33px channel.
+
+    The POINTS matter, not just their distance: a gate has to be laid out
+    across the flow, so callers need where the walls are, not how far apart.
+
+    A wall that has drifted parallel to the flow would meet the perpendicular at
+    infinity, so its length grows without bound -- a bad fit is silently
+    enormous rather than obviously wrong. Any corner further than `max_len` from
+    `point` is that case, and the fit is refused (leaving the gate as drawn)
+    instead of writing coordinates thousands of pixels off the frame.
+    """
+    flow = np.asarray(flow, float)
+    norm = np.linalg.norm(flow)
+    if norm < 1e-6: return None
+    across = np.array([-flow[1] / norm, flow[0] / norm])
+    first = _line_hit(walls["first"], point, across)
+    second = _line_hit(walls["second"], point, across)
+    if first is None or second is None: return None
+    max_len = float(max_len)
+    for hit in (first, second):
+        if np.hypot(hit[0] - point[0], hit[1] - point[1]) > max_len:
+            return None
+    return first, second
+
+
+def _wall_span_at(walls, point, flow):
+    """Distance between the two walls, measured across the flow at `point`."""
+    corners = _wall_corners_at(walls, point, flow)
+    if corners is None: return None
+    first, second = corners
+    return float(np.hypot(first[0] - second[0], first[1] - second[1]))
+
+
+def _detect_walls(gray, start_mid, end_mid):
+    """The two channel walls, as (point, unit-direction) lines, plus the flow axis.
+
+    Notebook-faithful: one band along the centreline, min-area-rect long sides,
+    entry/exit from the bright run. Returns None when the channel cannot be
+    found, so the caller can fall back to the drawn gates.
+    """
+    blurred = cv2.GaussianBlur(gray, (WALL_BLUR, WALL_BLUR), 0)
+    thresholded = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                        cv2.THRESH_BINARY, WALL_ADAPT_AREA, WALL_ADAPT_C)
+    run = _channel_run(thresholded, start_mid, end_mid)
+    if run is None:
+        return None
+    entry, exit_ = run
+    mask = np.zeros(thresholded.shape[:2], np.uint8)
+    cv2.line(mask, tuple(int(round(v)) for v in start_mid),
+             tuple(int(round(v)) for v in end_mid), 255, WALL_THICKNESS)
+    roi = cv2.bitwise_and(thresholded, thresholded, mask=mask)
+    contours, _ = cv2.findContours(roi, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    segments, d_entry, d_exit = [], [], []
+    for contour in contours:
+        if cv2.arcLength(contour, True) < WALL_MIN_SEGMENT * 2:
+            continue
+        for side in _long_sides(contour):
+            segments.append(side)
+            d_entry.append(_segment_distance(side, entry))
+            d_exit.append(_segment_distance(side, exit_))
+    if not segments:
+        return None
+    axis = np.array(end_mid, float) - np.array(start_mid, float)
+    norm = np.linalg.norm(axis)
+    if norm < 4:
+        return None
+    axis = axis / norm
+
+    bracketed = _walls_bracket_centreline(segments, axis, norm, start_mid)
+    if bracketed is not None:
+        first, second = bracketed
+    else:
+        # Fallback to the notebook's literal rule: the long side nearest the
+        # entry point and the one nearest the exit point.
+        first = _as_line(segments[int(np.argmin(d_entry))])
+        second = _as_line(segments[int(np.argmin(d_exit))])
+    if first is None or second is None or first == second:
+        return None
+    # boxPoints walks each rect in its own winding, so the two walls can come
+    # back pointing opposite ways. Flip both onto the start->end axis before
+    # averaging, or they cancel to zero and the flow direction is NaN.
+    flow = np.zeros(2)
+    for line in (first, second):
+        direction = np.array(line[1], float)
+        if float(np.dot(direction, axis)) < 0:
+            direction = -direction
+        flow += direction
+    if np.linalg.norm(flow) < 1e-9:
+        return None
+    return first, second, flow / np.linalg.norm(flow)
+
+
+# A candidate wall must be long enough and aligned enough with the channel to be
+# a wall rather than a speck of noise or a droplet boundary.
+WALL_MIN_SPAN_FRACTION = 0.25
+WALL_MIN_ALIGNMENT = 0.7
+
+
+def _walls_bracket_centreline(segments, axis, span, centre):
+    """The pair of candidate walls that bracket the channel centreline.
+
+    The notebook picks the long side nearest the channel entry and the one
+    nearest the exit. That depends on where the bright run happens to *start*,
+    and the run's first bright pixel sits nearer whichever wall it clipped
+    first — so on some frames the "nearest" side is the upper wall and on others
+    the lower one. When it flipped, the same side won both picks and the whole
+    detection was thrown away (measured: frames 120 and 300 of test.mkv fell
+    back to the drawn gates, i.e. the 57px gate length instead of the true
+    33px channel).
+
+    A wall is defined by what it does, not by where it was found: it brackets
+    the channel. So take the nearest candidate on each side of the centreline.
+    That is orientation-invariant and gives the same answer on every frame.
+    """
+    perp = np.array([-axis[1], axis[0]])
+    above, below = [], []
+    for side in segments:
+        line = _as_line(side)
+        if line is None:
+            continue
+        point, direction = line
+        length = float(np.hypot(side[1][0] - side[0][0], side[1][1] - side[0][1]))
+        if length < WALL_MIN_SPAN_FRACTION * span:
+            continue
+        if abs(float(np.dot(direction, axis))) < WALL_MIN_ALIGNMENT:
+            continue
+        # Signed offset from the centreline, not from the image origin: a wall
+        # at y=470 is "above" the channel when the channel is at y=480, and the
+        # origin knows nothing about that.
+        offset = float(np.dot(np.array(point, float) - np.array(centre, float), perp))
+        (above if offset < 0 else below).append((offset, line))
+    if not above or not below:
+        return None
+    # Closest to the centreline on each side: the least-negative above, the
+    # least-positive below.
+    first = max(above, key=lambda item: item[0])[1]
+    second = min(below, key=lambda item: item[0])[1]
+    if first == second:
+        return None
+    return first, second
+
+
+def _scalar_kalman(value, state, covariance, q=1e-7, r=1e-5):
+    if state is None: return value, 1.0
+    predicted = state; covariance += q
+    gain = covariance / (covariance + r)
+    return predicted + gain * (value-predicted), (1-gain)*covariance
+
 
 @dataclass
 class TrackerAction:
-    target: str = "stage"; command: str = "move_x"
-    params: dict = field(default_factory=dict)
-    edge: str = "falling"; enabled: bool = True
+    target: str = "script"; command: str = ""; params: dict = field(default_factory=dict)
+    edge: str = "rising"; enabled: bool = True
+
 
 @dataclass
 class TrackerResult:
     tracker_name: str = ""; timestamp: float = 0.0; frame_idx: int = 0
-    intensity_a: float = 0.0; intensity_b: Optional[float] = None
-    active: bool = False; edge_event: Optional[str] = None
-    droplet_length_um: Optional[float] = None
+    intensity_a: float = 0.0; intensity_b: float | None = None
+    active: bool = False; edge_event: str | None = None
+    droplet_id: int | None = None; profile: list[float] = field(default_factory=list)
+    count: int = 0; speed_px_s: float = 0.0; width_px: float = 0.0
+
+
+# An interval covering essentially the whole channel is not a droplet, it is a
+# mis-set threshold: the profile sat on one side of the threshold from end to
+# end. Drawn as a droplet box it reads as "always on", which is exactly the
+# symptom. A real droplet is a local event.
+MIN_DROPLET_FRACTION = 0.02
+MAX_DROPLET_FRACTION = 0.95
+
+
+def _is_droplet_span(span: float, length: int) -> bool:
+    if length <= 0 or span < MIN_DROPLET_FRACTION * length:
+        return False
+    return span <= MAX_DROPLET_FRACTION * length
+
+
 @dataclass
 class LineGate:
-    point_a: tuple = (0, 0); point_b: tuple = (0, 0)
-    name: str = "Gate"; inverted: bool = False
-    threshold: float = 128.0; hysteresis: float = 10.0
+    point_a: tuple = (0, 0); point_b: tuple = (0, 0); name: str = "Gate"
+    inverted: bool = False; threshold: float = 128.0
     edge_trigger: str = "both"; enabled: bool = True
     _prev_active: bool = field(default=False, repr=False)
-    _prev_median: float = field(default=0.0, repr=False)
+    _initialized: bool = field(default=False, repr=False)
+
     def as_dict(self):
-        return {"point_a":self.point_a,"point_b":self.point_b,"name":self.name,
-                "inverted":self.inverted,"threshold":self.threshold,
-                "hysteresis":self.hysteresis,"edge_trigger":self.edge_trigger}
+        return {"point_a": list(self.point_a), "point_b": list(self.point_b), "name": self.name,
+                "inverted": self.inverted, "threshold": self.threshold,
+                "edge_trigger": self.edge_trigger}
+
     @classmethod
     def from_dict(cls, data):
-        return cls(name=data.get("name","Gate"),point_a=tuple(data.get("point_a",(0,0))),
-                   point_b=tuple(data.get("point_b",(0,0))),inverted=data.get("inverted",False),
-                   threshold=data.get("threshold",128.0),hysteresis=data.get("hysteresis",10.0),
-                   edge_trigger=data.get("edge_trigger","both"))
-    def _get_pixels(self): return _bresenham_line(self.point_a, self.point_b)
-    def intensity_profile(self, frame_gray):
-        pixels=self._get_pixels(); h,w=frame_gray.shape[:2]
-        return np.array([float(frame_gray[y,x]) if 0<=x<w and 0<=y<h else 0.0 for x,y in pixels])
-    def mean_intensity(self, frame_gray):
-        profile=self.intensity_profile(frame_gray)
-        return float(np.mean(profile)) if len(profile)>0 else 0.0
-    def is_active(self, median):
-        if self.hysteresis<=0:
-            return median<self.threshold if self.inverted else median>self.threshold
-        upper=self.threshold+self.hysteresis; lower=self.threshold-self.hysteresis
-        if self._prev_active:
-            return median<=upper if self.inverted else median>=lower
-        else:
-            return median<lower if self.inverted else median>upper
-    def detect_edge(self, curr_active):
-        if curr_active and not self._prev_active: edge="rising"
-        elif not curr_active and self._prev_active: edge="falling"
-        else: edge=None
-        self._prev_active=curr_active; return edge
-    def reset_state(self): self._prev_active=False; self._prev_median=0.0
+        # `hysteresis` was removed from the schema; tolerate it in stored files
+        # so old trackers.json still loads instead of failing the whole engine.
+        return cls(name=data.get("name", "Gate"), point_a=tuple(data.get("point_a", (0, 0))),
+                   point_b=tuple(data.get("point_b", (0, 0))), inverted=bool(data.get("inverted", False)),
+                   threshold=float(data.get("threshold", 128)),
+                   edge_trigger=data.get("edge_trigger", "both"))
+
+    def _pixels(self):
+        # Bresenham needs ints. The Ax/Ay spin boxes accept fractional input, and
+        # a float coordinate used to propagate into gray[y, x] and raise.
+        return _bresenham_line(tuple(int(round(v)) for v in self.point_a),
+                               tuple(int(round(v)) for v in self.point_b))
+
+    def mean_intensity(self, gray):
+        """Mean grey along the gate, or None when the gate samples nothing.
+
+        None, not 0.0. A gate that lies outside the frame yields an empty pixel
+        list, and 0.0 is the darkest possible reading — indistinguishable from
+        "the channel went black". That produced a spurious falling+rising edge
+        pair on every out-of-frame frame: the intensity history showed an
+        isolated 0.0 spike sitting in an otherwise steady ~106 signal, and the
+        detector counted two crossings that never happened. A caller that skips
+        None keeps the state machine still; a caller that treats it as 0.0 does
+        not.
+        """
+        h, w = gray.shape[:2]
+        values = [float(gray[y, x]) for x, y in self._pixels() if 0 <= x < w and 0 <= y < h]
+        return float(np.mean(values)) if values else None
+
+    def is_active(self, intensity):
+        """First call establishes the baseline state instead of firing an edge."""
+        if not self._initialized:
+            self._prev_active = self.is_active_value(intensity)
+            self._initialized = True
+            return self._prev_active
+        return self.is_active_value(intensity)
+
+    def is_active_value(self, intensity):
+        if self.inverted:
+            return intensity < self.threshold
+        return intensity > self.threshold
+
+    def detect_edge(self, active):
+        previous, self._prev_active = self._prev_active, active
+        if active and not previous: return "rising"
+        if not active and previous: return "falling"
+        return None
+
+    def reset_state(self):
+        self._prev_active = False; self._initialized = False
+
+
 @dataclass
 class ChannelTracker:
-    name: str = "Tracker"; gates: list = field(default_factory=list)
-    actions: list = field(default_factory=list); color: tuple = (0, 255, 0)
-    enabled: bool = True
+    name: str = "Tracker"; type: str = "gate"; gates: list[LineGate] = field(default_factory=list)
+    actions: list[TrackerAction] = field(default_factory=list); color: tuple = (255, 40, 40)
+    enabled: bool = True; start_gate: LineGate | None = None; end_gate: LineGate | None = None
+    threshold: float = 128.0; inverted: bool = False
+    length_tolerance: float = 0.03
+    _intensity_history: deque = field(default_factory=lambda: deque(maxlen=500), repr=False)
+    _edge_history: deque = field(default_factory=lambda: deque(maxlen=500), repr=False)
+    _profile: list[float] = field(default_factory=list, repr=False)
+    # Mean grey of the same rectified strip, kept only so Otsu has a real grey
+    # histogram to split. Detection uses _profile (a 0..1 liquid fraction).
+    _raw_profile: list[float] | None = field(default=None, repr=False)
+    _quad: list[list[float]] = field(default_factory=list, repr=False)
+    _contours: list[dict] = field(default_factory=list, repr=False)
+    _wall_cache: dict | None = field(default=None, repr=False)
+    _wall_cache_key: tuple | None = field(default=None, repr=False)
+    _wall_detections: int = field(default=0, repr=False)
+    # Where wall detection looks, as (start_mid, end_mid). This is the
+    # hand-drawn ROI and it is deliberately SEPARATE from the gates: the gates
+    # are rewritten to the detected channel's edges on every frame (see
+    # _adopt_channel_corners), so if the cache key were derived from the gates
+    # the key would change with the geometry it is supposed to be stable
+    # against, and the expensive detection would re-run forever.
+    _roi: tuple | None = field(default=None, repr=False)
+    # P25: last frame's (fall, rise) edge pairs, each carrying a `counted`
+    # flag. This is the ONLY cross-frame state the detector keeps: just enough
+    # to measure speed and to count a droplet once. It replaced a pool of
+    # tracked intervals that existed only to answer the same question, and
+    # whose per-interval departure count multiplied one droplet into 31.
+    _prev_pairs: list[dict] = field(default_factory=list, repr=False)
+    _prev_pair_time: float = field(default=0.0, repr=False)
+    _live_pairs: list[dict] = field(default_factory=list, repr=False)
+    _edges: list[dict] = field(default_factory=list, repr=False)
+    _next_droplet_id: int = field(default=1, repr=False)
+    _emitted: deque = field(default_factory=lambda: deque(maxlen=256), repr=False)
+    _count: int = field(default=0, repr=False)
+    _speed: float = field(default=0.0, repr=False)
+    _width: float = field(default=0.0, repr=False)
+    _last_edge: str | None = field(default=None, repr=False)
+    _last_edge_at: float = field(default=0.0, repr=False)
+    # P24: WHICH gate fired. The array's start and end are separate crossings,
+    # and without this the UI had no way to light one without the other.
+    _last_edge_gate: str | None = field(default=None, repr=False)
     _prev_active: bool = field(default=False, repr=False)
-    _intensity_history: list = field(default_factory=list, repr=False)
-    _edge_history: list = field(default_factory=list, repr=False)
-    last_result: object = field(default=None, repr=False)
-    last_action: str = ""
+    _last_result: TrackerResult | None = field(default=None, repr=False)
+    _sample_total: int = field(default=0, repr=False)
+
     def __post_init__(self):
-        if not self.gates: self.gates = [LineGate()]
-        if not self.color: self.color = _random_neon_color()
-    def evaluate(self, frame_bgr, frame_idx=0, timestamp=0.0, px_um=1.0):
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if len(frame_bgr.shape)==3 else frame_bgr
-        gate_a = self.gates[0] if self.gates else None
-        gate_b = self.gates[1] if len(self.gates)>1 else None
-        intensity_a = gate_a.mean_intensity(gray) if gate_a else 0.0
-        intensity_b = gate_b.mean_intensity(gray) if gate_b else None
-        if gate_a: active = gate_a.is_active(intensity_a); edge_event = gate_a.detect_edge(active)
-        else: active = False; edge_event = None
-        self._intensity_history.append(intensity_a)
-        self._edge_history.append(edge_event)
-        if len(self._intensity_history) > 500:
-            self._intensity_history.pop(0)
-            self._edge_history.pop(0)
-        droplet_length = None
-        if gate_b and active and intensity_b is not None: droplet_length = abs(intensity_a-intensity_b)*px_um
+        if self.type == "array":
+            if self.start_gate is None: self.start_gate = LineGate(name="Start", threshold=self.threshold, inverted=self.inverted)
+            if self.end_gate is None: self.end_gate = LineGate(name="End", threshold=self.threshold, inverted=self.inverted)
+            for gate in (self.start_gate, self.end_gate):
+                gate.threshold, gate.inverted = self.threshold, self.inverted
+
+    @property
+    def last_result(self): return self._last_result
+
+    def _action_accepts(self, edge):
+        return any(action.enabled and action.edge in (edge, "both") for action in self.actions)
+
+    def _adopt_channel_corners(self, corners) -> None:
+        """Make the gates BE the detected channel edges.
+
+        The operator's hand-drawn lines only say *where along the channel* to
+        look. The channel decides how wide it is and at what angle, so the gates
+        that actually measure it are the quad's own end edges — what the user
+        asked for: "set the start and end gates as those edges of the blue
+        rectangle, rather than the lines I drew to cross them". Before this the
+        gates stayed where they were drawn, so the red overlay lines and the
+        blue channel disagreed.
+
+        This is a fixed point: detecting again on the adopted gates returns the
+        same corners, because they ARE the corners.
+        """
+        if self.type != "array" or not (self.start_gate and self.end_gate):
+            return
+        # quad order is [start_a, start_b, end_b, end_a]
+        self.start_gate.point_a = (float(corners[0][0]), float(corners[0][1]))
+        self.start_gate.point_b = (float(corners[1][0]), float(corners[1][1]))
+        self.end_gate.point_a = (float(corners[3][0]), float(corners[3][1]))
+        self.end_gate.point_b = (float(corners[2][0]), float(corners[2][1]))
+
+    def _channel_midpoints(self):
+        """The stable ROI wall detection looks in, taken from _roi.
+
+        Deliberately NOT derived from the gates: the gates are rewritten to the
+        detected channel edges every frame, so a gate-derived key would change
+        with the geometry the cache is meant to be stable against, and the
+        expensive detection would re-run forever.
+        """
+        if self._roi is not None:
+            return self._roi
+        if not (self.start_gate and self.end_gate):
+            return None
+        sa, sb = np.array(self.start_gate.point_a, float), np.array(self.start_gate.point_b, float)
+        ea, eb = np.array(self.end_gate.point_a, float), np.array(self.end_gate.point_b, float)
+        self._roi = (tuple((sa + sb) / 2.0), tuple((ea + eb) / 2.0))
+        return self._roi
+
+    def set_roi(self, start_mid, end_mid) -> None:
+        """Latch a new hand-drawn ROI; the operator drew new gates."""
+        self._roi = ((float(start_mid[0]), float(start_mid[1])),
+                     (float(end_mid[0]), float(end_mid[1])))
+        self._invalidate_walls()
+
+    def _channel_corners(self, gray=None):
+        """Channel quad for rectification, from detected walls when possible.
+
+        The hand-drawn ROI says WHERE along the channel to look. The walls
+        define the channel itself: which way it runs, how wide it is, and
+        therefore how to rectify it. Treating the gates as the boundary, as an
+        earlier version did, gets the orientation wrong for any channel that is
+        not axis-aligned, which breaks the profile and with it droplet matching.
+        """
+        start, end = self.start_gate, self.end_gate
+        if not start or not end: return None
+        mids = self._channel_midpoints()
+        if mids is None: return None
+        start_mid, end_mid = (np.array(m, float) for m in mids)
+        axis = end_mid - start_mid
+        if np.linalg.norm(axis) < 4: return None
+
+        walls = self._channel_walls(gray, start_mid, end_mid)
+        if walls is not None:
+            corners, width, length = self._corners_from_walls(walls, start_mid, end_mid)
+            if corners is not None:
+                self._adopt_channel_corners(corners)
+                return corners, width, length
+        sa, sb = np.array(start.point_a, float), np.array(start.point_b, float)
+        ea, eb = np.array(end.point_a, float), np.array(end.point_b, float)
+        return self._corners_from_gates(sa, sb, ea, eb, axis)
+
+    def _channel_walls(self, gray, start_mid, end_mid):
+        """Detect the channel walls once per gate geometry.
+
+        Wall detection is contour work over the full frame, far too expensive to
+        repeat at 100 fps, so it is keyed on the gate geometry and recomputed
+        only when a gate actually MOVES — not on every threshold, edge or save.
+        (load_dict used to rebuild the tracker and drop this cache on every
+        PUT /api/trackers, which made the overlay jump each time.) An explicit
+        Recalibrate clears it; see _invalidate_walls.
+        """
+        key = (round(float(start_mid[0]), 2), round(float(start_mid[1]), 2),
+               round(float(end_mid[0]), 2), round(float(end_mid[1]), 2))
+        if self._wall_cache_key == key:
+            return self._wall_cache
+        result = None
+        if gray is not None and getattr(gray, "size", 0):
+            detected = _detect_walls(gray, start_mid, end_mid)
+            self._wall_detections += 1
+            if detected is not None:
+                first, second, flow = detected
+                result = {"flow": flow, "first": first, "second": second}
+        self._wall_cache_key, self._wall_cache = key, result
+        return result
+
+    def _invalidate_walls(self):
+        """Force the next evaluate() to re-detect. Backs the Recalibrate button."""
+        self._wall_cache_key = None
+        self._wall_cache = None
+
+    def snap_gates(self, gray) -> bool:
+        """Re-measure the channel and re-adopt it as the gates.
+
+        Kept as the explicit Recalibrate action, but it is now just
+        "detect again": _channel_corners adopts the corners as the gates on
+        every frame (_adopt_channel_corners), so there is no separate snapping
+        step left to get wrong. Returns False when the channel cannot be found,
+        leaving the gates exactly as they were.
+        """
+        if self.type == "gate": return self.fit_gate(gray)
+        if self.type != "array" or gray is None or not getattr(gray, "size", 0):
+            return False
+        self._invalidate_walls()
+        geometry = self._channel_corners(gray)
+        if not geometry:
+            self._invalidate_walls()
+            return False
+        return True
+
+    def fit_gate(self, gray) -> bool:
+        """Snap a LINE gate across the detected channel walls.
+
+        The array has always been able to do this; a line gate could not, because
+        wall detection is handed a start->end centreline and a line gate has only
+        one gate, not a pair. So the centreline here is synthesised from the gate
+        itself: the gate is a cross-section of the channel, so the flow axis is
+        its PERPENDICULAR through its own midpoint, and the walls are found by
+        walking that.
+
+        The gate is then rewritten to span wall to wall and square to the flow.
+        That is the whole point of fitting rather than measuring: a hand-drawn
+        gate is however long and at whatever angle it was clicked, which makes
+        the sampled strip pinch along its length and biases the mean grey. A
+        fitted gate has constant width for the whole run.
+
+        OPT-IN, never automatic. A line gate is usually placed deliberately at a
+        specific point -- the needle tip, say -- and silently re-fitting one on
+        load would move it somewhere the operator did not ask for. This runs only
+        when the button is pressed, and returns False (leaving the gate exactly
+        as drawn) when no channel is found.
+        """
+        gate = self.gates[0] if self.gates else None
+        if gate is None or gray is None or not getattr(gray, "size", 0):
+            return False
+        a = np.array(gate.point_a, float); b = np.array(gate.point_b, float)
+        if np.linalg.norm(b - a) < 4: return False
+        mid = (a + b) / 2
+        # Scan ACROSS the gate. A line gate is a cross-section, so the flow
+        # runs perpendicular to it; _channel_run walks this line and finds the
+        # bright run, and _detect_walls turns that into the two side walls.
+        # (Scanning along the gate instead finds no run at all: a line gate has
+        # no second gate to walk to, so the walk leaves the channel.)
+        axis = np.array([-(b - a)[1], (b - a)[0]], float)   # perpendicular
+        if np.linalg.norm(axis) < 1e-6: return False
+        axis = axis / np.linalg.norm(axis)
+        # Walk far enough either way to clear the channel, bounded so a gate
+        # drawn far from any channel cannot scan the whole frame.
+        reach = max(200.0, float(np.linalg.norm(b - a)) * 4)
+        start_mid = mid - axis * reach
+        end_mid = mid + axis * reach
+        walls = _detect_walls(gray, start_mid, end_mid)
+        if walls is None: return False
+        # _detect_walls returns (first, second, flow) lines, not the dict the
+        # cached _channel_walls path builds. Keep the two shapes straight here.
+        walls = {"first": walls[0], "second": walls[1], "flow": walls[2]}
+        flow = np.array(walls["flow"], float)
+        # Intersect the detected wall lines with the perpendicular through the
+        # gate's own midpoint. Both walls are long spans of the channel itself,
+        # so this is well conditioned; the fitted gate is then square to the
+        # flow axis rather than to however the operator happened to drag it.
+        # A fitted gate is a channel cross-section, so it can only be as long as
+        # the channel is wide. reach bounds the scan, so a corner much further
+        # than that means the walls came back parallel to the flow and the
+        # intersection has run away -- refuse rather than write it.
+        corners = _wall_corners_at(walls, mid, flow, max_len=reach)
+        if corners is None: return False
+        # Use the wall-hit POINTS. The previous version measured the span here
+        # and then rebuilt the endpoints as mid +/- flow*half -- i.e. it laid
+        # the gate out ALONG the flow, so a horizontal channel got a horizontal
+        # gate lying on top of it instead of one crossing it.
+        # Plain floats: these are persisted to JSON, and numpy scalars are not
+        # json-serialisable.
+        gate.point_a = (float(corners[0][0]), float(corners[0][1]))
+        gate.point_b = (float(corners[1][0]), float(corners[1][1]))
+        self._invalidate_walls()
+        return True
+
+    def _corners_from_walls(self, walls, start_mid, end_mid):
+        """Quad bounded by the detected walls, spanning gate-to-gate.
+
+        The two wall lines are ~600px spans of the channel itself, so slicing
+        them with a perpendicular through each gate midpoint is well conditioned
+        and both gates recover the same width. (The previous version sliced two
+        per-gate contour fragments instead, and got 66px at one gate and 42px at
+        the other for the same 33px channel.)
+        """
+        (p1, d1), (p2, d2) = walls["first"], walls["second"]
+        flow = np.array(walls["flow"], float)
+        # Perpendicular to the flow axis — not to d1. The walls are the measured
+        # thing; the perpendicular has to be taken with respect to it.
+        perp = (-flow[1], flow[0])
+        corners, widths = [], []
+        for mid in (start_mid, end_mid):
+            corner_a = _line_intersect(p1, d1, mid, perp)
+            corner_b = _line_intersect(p2, d2, mid, perp)
+            if corner_a is None or corner_b is None:
+                return None, 0, 0
+            corners.append((corner_a, corner_b))
+            widths.append(float(np.hypot(corner_b[0] - corner_a[0],
+                                         corner_b[1] - corner_a[1])))
+        quad = np.float32([corners[0][0], corners[0][1], corners[1][1], corners[1][0]])
+        return (quad,
+                _span_to_rows(sum(widths) / 2),
+                max(2, int(round(np.linalg.norm(np.array(end_mid, float)
+                                               - np.array(start_mid, float))))))
+
+    @staticmethod
+    def _corners_from_gates(sa, sb, ea, eb, axis):
+        """Fallback when no wall is detected: use the gates as the boundary."""
+        direction = axis / np.linalg.norm(axis)
+        a, b, c, d = sa, sb, ea, eb
+        cross = float((b - a)[0] * direction[1] - (b - a)[1] * direction[0])
+        if cross < 0:
+            a, b, c, d = b, a, d, c
+        corners = np.float32([a, b, d, c])
+        width = _span_to_rows((np.linalg.norm(b - a) + np.linalg.norm(d - c)) / 2)
+        length = max(2, int(round(np.linalg.norm(axis))))
+        return corners, width, length
+
+    def _rectify(self, gray, geometry=None):
+        """Mean GREY per column along the rectified channel.
+        P25: this is now the DETECTION signal, not just the display trace --
+        it is what the plot draws AND what the edge pairs are cut from, so
+        there is exactly one threshold in the system and it is the one the
+        operator can see and move.
+
+        Deliberately NOT cropped. With INTER_LINEAR the source sampling
+        depends on the transform's absolute origin: building the transform
+        from crop-shifted corners measurably changes which pixels are read
+        (verified: every column moves by up to 77 grey). The full-frame warp
+        costs 0.01 ms, so there is nothing to win by cropping.
+        """
+        if geometry is None: geometry = self._channel_corners(gray)
+        if not geometry: return None
+        corners, width, length = geometry
+        transform = cv2.getPerspectiveTransform(corners, self._dest_rect(width, length))
+        rectified = cv2.warpPerspective(gray, transform, (length, width), flags=cv2.INTER_LINEAR)
+        return np.mean(rectified, axis=0).astype(np.float32)
+
+    @staticmethod
+    def _dest_rect(width, length):
+        return np.float32([[0, 0], [0, width-1], [length-1, width-1], [length-1, 0]])
+
+    def _droplet_contours(self, geometry):
+        """Map each edge pair back to frame coordinates as a quad.
+
+        Mirrors the notebook (cells 205-276): the droplet is a span in the
+        rectified profile, so its outline is that span's two edges projected
+        back through the same perspective transform used to read the profile.
+        The span is now the (fall, rise) edge pair rather than a tracked
+        interval -- the same two numbers, but they are edges of the droplet
+        rather than the bounds of a sub-threshold run.
+
+        It spans the FULL rectified height. This used to inset the box to 12
+        rows, which drew a thin band floating inside the channel instead of a
+        box that fits inside it -- visible as a green rectangle about half the
+        channel's height. The notebook uses the whole width (tl/tr to bl/br),
+        and so does this.
+        """
+        if not geometry or not self._live_pairs: return []
+        corners, width, length = geometry
+        try:
+            inverse = cv2.getPerspectiveTransform(self._dest_rect(width, length), corners)
+        except cv2.error:
+            return []
+        rows = max(1, width - 1)          # full height of the rectified strip
+        out = []
+        for pair in self._live_pairs:
+            start = float(np.clip(pair["fall"], 0, length - 1))
+            stop = float(np.clip(pair["rise"], 0, length - 1))
+            if stop - start < 1: continue
+            corners_rect = np.float32([[start, 0], [start, rows], [stop, rows], [stop, 0]])
+            points = cv2.perspectiveTransform(corners_rect.reshape(1, 4, 2), inverse)[0]
+            out.append({"id": pair.get("id", 0),
+                        # The span as a fraction of the channel, in the SAME space
+                        # the droplet-span guard uses. Callers must not re-derive
+                        # this from the projected points: the perspective
+                        # transform foreshortens, so a drawn length and a
+                        # rectified length are not comparable.
+                        "frac": round((stop - start) / max(1, length), 4),
+                        "points": [[round(float(x), 1), round(float(y), 1)] for x, y in points]})
+        return out
+
+    def _edge_markers(self, geometry):
+        """The crossings themselves, in the 0..1 along-channel space.
+
+        The plot draws a green dot where the trace meets the threshold, so the
+        operator can see the exact pair the counter acted on instead of
+        inferring it from a box. `frac` is along the channel; `y` is the
+        threshold value, which is where the dot belongs on the trace.
+        """
+        if not geometry or not self._live_pairs: return []
+        length = max(1, geometry[2])
+        out = []
+        for pair in self._live_pairs:
+            for kind in ("fall", "rise"):
+                out.append({"id": pair.get("id", 0), "kind": kind,
+                            "frac": round(float(pair[kind]) / length, 4),
+                            "y": round(float(self.threshold), 1)})
+        return out
+
+    def _counts_detection(self, accepted):
+        """One detection per droplet passage, not per transition.
+
+        A line gate normally reports a rising then a falling edge for the same
+        droplet, so counting both would double every passage. Prefer the rising
+        edge; only fall back to falling when the configured action ignores it.
+
+        A tracker with NO actions at all still counts on the rising edge. The old
+        rule required an action to accept the edge first, which meant a tracker
+        set up purely to *watch* the channel — draw it, see the crossings, watch
+        the number go up — reported a permanent zero while its plot filled with
+        markers. Counting is observation; only *firing a command* needs an action.
+        """
+        if not accepted:
+            return False
+        if not any(a.enabled for a in self.actions):
+            return accepted == "rising"
+        if self._action_accepts("rising"):
+            return accepted == "rising"
+        return self._action_accepts("falling") and accepted == "falling"
+
+    def _evaluate_gate(self, gray, frame_idx, timestamp):
+        gate = self.gates[0] if self.gates else None
+        intensity = gate.mean_intensity(gray) if gate else None
+        if intensity is None:
+            # The gate samples nothing this frame. Skipping keeps _prev_active as
+            # it was, so the state machine resumes where it left off instead of
+            # firing a falling edge into the dark and a rising edge back out of
+            # it. Neither crossing corresponds to a droplet. The last result is
+            # re-stated, or a zero-valued one before the first real sample, so
+            # the caller always gets a TrackerResult back.
+            return self._last_result or TrackerResult(
+                self.name, timestamp, frame_idx, 0.0, None,
+                self._prev_active, None, count=self._count)
+        active = gate.is_active(intensity) if gate else False
+        accepted = gate.detect_edge(active) if gate else None
+        if accepted:
+            self._last_edge, self._last_edge_at = accepted, time.time()
+            if self._counts_detection(accepted):
+                self._count += 1
         self._prev_active = active
-        self.last_result = TrackerResult(tracker_name=self.name, timestamp=timestamp, frame_idx=frame_idx,
-                                         intensity_a=intensity_a, intensity_b=intensity_b, active=active,
-                                         edge_event=edge_event, droplet_length_um=droplet_length)
-        return self.last_result
+        self._append_sample(intensity, accepted)
+        self._last_result = TrackerResult(self.name, timestamp, frame_idx, intensity, None,
+                                          active, accepted, profile=[intensity], count=self._count)
+        return self._last_result
+
+    def _action_edge(self, detected, source, current_intervals, length):
+        """Fire at most one action per (droplet, edge).
+
+        Rise/fall is implied by the start->end ordering plus `inverted`, so there
+        is no source selector: the gate that reports an edge identifies the
+        droplet, and the dedupe key stops both gates double-firing the script.
+        """
+        if not detected or not self._action_accepts(detected) or not current_intervals:
+            return None, None
+        # "start" picks the pair whose entry edge is nearest the channel entrance,
+        # "end" the pair whose exit edge is nearest the exit. The keys are the
+        # edge pair's fall/rise, which is what the detector emits now; the old
+        # code read start/stop, the keys of a tracked interval.
+        if source == "start": item = min(current_intervals, key=lambda v: abs(v["fall"]))
+        else: item = min(current_intervals, key=lambda v: abs(v["rise"] - length))
+        key = (item["id"], detected)
+        if key in self._emitted: return None, None
+        self._emitted.append(key)
+        return detected, item["id"]
+
+    def _evaluate_array(self, gray, frame_idx, timestamp, scene=None):
+        # Geometry comes from the scene (unfiltered) frame; the profile is read
+        # through the filtered one, because that is the view being measured.
+        geometry = self._channel_corners(scene if scene is not None else gray)
+        if not geometry: return TrackerResult(self.name, timestamp, frame_idx, count=self._count)
+        # P25: the detection signal is the MEAN GREY of the rectified strip --
+        # the same trace the plot draws, against the same threshold the operator
+        # can see and move. The array sits inside the channel, so the mean
+        # tracks the liquid level directly and a droplet is simply the excursion
+        # below (or, when inverted, above) the threshold.
+        #
+        # The liquid-FRACTION profile this used is gone. It existed to stop a
+        # near-flat signal fragmenting the channel into hundreds of phantom
+        # droplets, but it hid the very thing the operator needs to see: with
+        # two different signals there was a threshold on screen that was not the
+        # one doing the detecting.
+        raw_profile = self._rectify(gray, geometry)
+        if raw_profile is None or not raw_profile.size:
+            return TrackerResult(self.name, timestamp, frame_idx, count=self._count)
+        length = geometry[2]
+        pairs = _edge_pairs(raw_profile, self.threshold, self.inverted, length)
+
+        # Speed needs to know where the pair was LAST frame, so pairs are still
+        # matched across frames. That is the only history kept: a `counted` flag
+        # rides along so a droplet is counted once, on completion, and never
+        # recounted while it sits in the channel.
+        previous = self._prev_pairs
+        dt = max(timestamp - self._prev_pair_time, 1e-9) if self._prev_pair_time else 0.0
+        current = []
+        used = set()
+        for pair in pairs:
+            match = None
+            for index, before in enumerate(previous):
+                if index in used: continue
+                overlap = min(pair["rise"], before["rise"]) - max(pair["fall"], before["fall"])
+                if overlap > 0:
+                    match = (index, before); break
+                # A droplet moving faster than its own width per frame has no
+                # overlap with where it was last frame, and would otherwise look
+                # like a brand new droplet every frame (and be counted again).
+                # Bridge a gap no wider than the droplet itself. The cap stops
+                # two genuinely separate droplets from being merged: measured 80
+                # px apart, they were counted as one without it.
+                gap = max(pair["fall"], before["fall"]) - min(pair["rise"], before["rise"])
+                advance = (pair["fall"] + pair["rise"]) / 2 - (before["fall"] + before["rise"]) / 2
+                if gap <= min(max(1.0, pair["width"]), GAP_BRIDGE_LIMIT) and advance > 0:
+                    match = (index, before); break
+            if match is None:
+                item = dict(pair, counted=False, timestamp=timestamp)
+            else:
+                index, before = match; used.add(index)
+                item = dict(pair, counted=before.get("counted", False), timestamp=timestamp)
+                if dt > 0 and pair["width"] > 0:
+                    advance = (pair["fall"] + pair["rise"]) / 2 - (before["fall"] + before["rise"]) / 2
+                    if advance > 0:
+                        self._speed = advance / dt
+            # Count on COMPLETION. A pair only exists once both of its edges are
+            # inside the channel, so this fires once per droplet and the width
+            # here is exact -- no clipping, no averaging, and no need to detect
+            # the droplet's ABSENCE later, which is what used to multiply one
+            # droplet into thirty-one counts.
+            #
+            # A pair whose `counted` flag came from last frame is the SAME
+            # droplet, however briefly it went missing in between -- contrast
+            # flicker that costs a frame must not renumber a droplet that was
+            # already counted. See _COAST_FRAMES.
+            if not item["counted"]:
+                item["counted"] = True
+                self._count += 1
+                self._width = pair["width"]
+                item["id"] = self._next_droplet_id
+                self._next_droplet_id += 1
+            else:
+                item["id"] = before.get("id", 0)
+            current.append(item)
+        # Pairs that vanished this frame are carried for a frame or two, carrying
+        # nothing but their `counted` flag and id. This is NOT the old coasting
+        # pool: nothing is measured from it, no count is derived from its
+        # departure, and it is dropped as soon as the limit passes. It exists
+        # only so a droplet that flickers out of the profile for a frame is
+        # still recognised as the same droplet when it returns -- without it a
+        # momentary loss of contrast renumbers and recounts a droplet that was
+        # already counted (measured 4 counts for one flickering droplet).
+        for index, before in enumerate(previous):
+            if index in used: continue
+            missed = before.get("missed", 0) + 1
+            if missed <= _COAST_FRAMES:
+                current.append(dict(before, missed=missed))
+        # The coasted entries exist only to carry identity. They are NOT part of
+        # the current detection: drawing them would put a droplet box on a
+        # droplet that is not there, and the edge-action lookup would fire for
+        # one. Both read the live pairs, kept separately for one line.
+        self._live_pairs = [item for item in current if "missed" not in item]
+        self._prev_pairs = current
+        self._prev_pair_time = timestamp
+        self._profile = raw_profile.astype(float).tolist()
+        self._raw_profile = raw_profile.tolist() if raw_profile is not None else None
+        self._quad = [[float(x), float(y)] for x, y in geometry[0]]
+        self._walls_found = self._wall_cache is not None
+        self._contours = self._droplet_contours(geometry)
+        self._edges = self._edge_markers(geometry)
+        start_intensity = self.start_gate.mean_intensity(gray)
+        end_intensity = self.end_gate.mean_intensity(gray)
+        if start_intensity is None or end_intensity is None:
+            # A gate off the frame this sample: hold the previous state rather
+            # than reading it as a black crossing. See mean_intensity().
+            return self._last_result
+        start_active = self.start_gate.is_active(start_intensity)
+        end_active = self.end_gate.is_active(end_intensity)
+        start_edge, end_edge = self.start_gate.detect_edge(start_active), self.end_gate.detect_edge(end_active)
+        edge, droplet_id = self._action_edge(start_edge, "start", self._live_pairs, length)
+        gate_tag = "start" if edge else None
+        if not edge:
+            edge, droplet_id = self._action_edge(end_edge, "end", self._live_pairs, length)
+            if edge: gate_tag = "end"
+        if edge:
+            self._last_edge, self._last_edge_at = edge, time.time()
+            self._last_edge_gate = gate_tag
+        self._prev_active = start_active or end_active
+        self._append_sample(start_intensity, edge)
+        self._last_result = TrackerResult(self.name, timestamp, frame_idx, start_intensity, end_intensity,
+                                          self._prev_active, edge, droplet_id, self._profile,
+                                          self._count, self._speed, self._width)
+        return self._last_result
+
+    def evaluate(self, frame_bgr, frame_idx=0, timestamp=0.0, px_um=1.0):
+        """`frame_bgr` may be BGR or already grey.
+
+        TrackerEngine.process() converts once per frame and hands the grey down,
+        so the common path does no conversion at all. A BGR frame is still
+        accepted because this is a public entry point used directly by the
+        checks, and silently measuring a colour image as if it were grey would
+        be a wrong answer rather than a slow one.
+        """
+        gray = frame_bgr if frame_bgr.ndim == 2 else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        if self.type == "array":
+            return self._evaluate_array(gray, frame_idx, timestamp,
+                                        scene=self._scene_frame(gray))
+        return self._evaluate_gate(gray, frame_idx, timestamp)
+
+    @staticmethod
+    def _scene_frame(gray_frame):
+        """The unfiltered frame, as grey, for geometry.
+
+        Wall detection is measurement, not display: it must describe the channel
+        as the microscope sees it. Running it on the post-filter frame made the
+        channel outline move whenever the operator toggled log transform or a
+        histogram mask, because those change the very pixels being thresholded.
+
+        The raw frame is fetched by shape only; the stored copy is BGR, so it
+        still needs its own conversion — but that is once per array tracker, not
+        once per tracker per frame.
+        """
+        from .state import get_raw_frame
+        raw = get_raw_frame()
+        if raw is None or raw.shape[:2] != gray_frame.shape[:2]:
+            return gray_frame
+        if raw.ndim == 3:
+            return cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+        return raw
+
+    def _append_sample(self, intensity, edge):
+        """Append one observation and advance the monotonic sample counter.
+
+        `_sample_total` is what makes delta telemetry possible: it counts every
+        sample ever produced, so a client can be told "you have missed N"
+        instead of the server re-sending the whole retained window every tick.
+        """
+        self._intensity_history.append(intensity)
+        self._edge_history.append(edge)
+        self._sample_total += 1
+
+    def telemetry(self, cursor=None):
+        """Build one telemetry frame.
+
+        With `cursor` (the number of samples the client already holds) this
+        sends only the samples produced since then. Re-sending the full retained
+        window at the UI rate was measured at 0.42 ms of json.dumps per client
+        per tick -- 12.7% of a core at 10 sessions, ~32% at 24 -- all of it on
+        the event loop holding the GIL, which starved the video producer thread.
+        A seed (full retained window) is sent on connect and after a reset.
+        """
+        history, edges = self._intensity_history, self._edge_history
+        total = self._sample_total
+        seed = cursor is None
+        if not seed:
+            missing = total - cursor
+            if missing < 0 or missing > len(history):
+                # Client is ahead of us (server restarted) or fell so far behind
+                # that the retained window no longer covers the gap.
+                seed = True
+            elif missing:
+                history = list(history)[len(history) - missing:]
+                edges = list(edges)[len(edges) - missing:]
+            else:
+                history, edges = [], []
+        data = {"name": self.name, "type": self.type, "enabled": self.enabled,
+                "active": bool(self._prev_active), "total": total, "seed": seed,
+                "h": [round(v, 2) for v in history], "e": list(edges),
+                "count": self._count, "speed_px_s": round(self._speed, 3),
+                "width_px": round(self._width, 3), "last_edge": self._last_edge,
+                "last_edge_gate": self._last_edge_gate,
+                "last_edge_at": self._last_edge_at,
+                "droplet_id": getattr(self._last_result, "droplet_id", None)}
+        if self.type == "array":
+            # The spatial profile is a per-frame snapshot, not a stream of
+            # samples, so it cannot be delta-encoded. 1 decimal is ample for
+            # plotting and keeps the payload small.
+            data["profile"] = [round(v, 1) for v in self._profile]
+            # Mean GREY per column, 0..255. Detection is literally
+            # `gray > threshold`, so this is the signal the threshold actually
+            # cuts, and it is the only array signal on a 0..255 scale. The UI
+            # plots this one; the 0..1 liquid fraction above is a derived,
+            # post-binarisation quantity and cannot be plotted against a
+            # 0..255 threshold at all (which is why the drag did nothing).
+            data["raw_profile"] = ([round(v, 1) for v in self._raw_profile]
+                                   if self._raw_profile else None)
+            # Outline overlay, also per-frame: the channel quad plus one contour
+            # per tracked droplet, in frame pixels.
+            data["quad"] = self._quad
+            data["contours"] = self._contours
+            data["droplet_edges"] = self._edges
+            # How many times the channel has actually been re-detected. Exposed
+            # so a check can assert the expensive part is NOT running per frame
+            # and NOT re-running on a settings save — both of which happened.
+            data["wall_detections"] = self._wall_detections
+        return data
+
     def as_dict(self):
-        return {"name":self.name,"gates":[g.as_dict() for g in self.gates],
-                "actions":[{"target":a.target,"command":a.command,"params":a.params,"edge":a.edge,"enabled":a.enabled} for a in self.actions],
-                "color":list(self.color),"enabled":self.enabled,
-                "active":bool(self._prev_active)}
+        data = {"name": self.name, "type": self.type, "enabled": self.enabled,
+                "actions": [{"target": a.target, "command": a.command, "params": a.params,
+                             "edge": a.edge, "enabled": a.enabled} for a in self.actions],
+                "color": list(self.color), "active": bool(self._prev_active)}
+        if self.type == "array":
+            data.update({"start_gate": self.start_gate.as_dict(), "end_gate": self.end_gate.as_dict(),
+                         "threshold": self.threshold, "inverted": self.inverted,
+                         "roi": [list(m) for m in self._roi] if self._roi else None,
+                         "length_tolerance": self.length_tolerance})
+        else: data["gates"] = [gate.as_dict() for gate in self.gates]
+        return data
+
     @classmethod
     def from_dict(cls, data):
-        gates=[LineGate.from_dict(g) for g in data.get("gates",[])]
-        actions=[TrackerAction(**a) for a in data.get("actions",[])]
-        return cls(name=data.get("name","Tracker"),gates=gates,actions=actions,
-                   color=tuple(data.get("color",(0,255,0))),enabled=data.get("enabled",True))
-    def reset_state(self):
-        self._prev_active=False; self._intensity_history.clear(); self._edge_history.clear()
-        for g in self.gates: g.reset_state()
+        kind = data.get("type", "gate")
+        if kind == "array":
+            tracker = cls(name=data.get("name", "Array"), type="array",
+                       actions=[TrackerAction(**a) for a in data.get("actions", [])],
+                       color=tuple(data.get("color", (255, 40, 40))), enabled=data.get("enabled", True),
+                       start_gate=LineGate.from_dict(data.get("start_gate", {})),
+                       end_gate=LineGate.from_dict(data.get("end_gate", {})),
+                       threshold=float(data.get("threshold", 128)),
+                       inverted=bool(data.get("inverted", False)),
+                       length_tolerance=float(data.get("length_tolerance", 0.03)))
+            roi = data.get("roi")
+            if roi and len(roi) == 2:
+                # The gates are now the DETECTED channel edges, so they change
+                # on their own as the channel is re-measured. The ROI is the
+                # operator's original draw and is what wall detection keys on;
+                # without it a reload would re-derive it from the already
+                # adopted gates and the channel would jump on every save.
+                tracker._roi = ((float(roi[0][0]), float(roi[0][1])),
+                                (float(roi[1][0]), float(roi[1][1])))
+            return tracker
+        return cls(name=data.get("name", "Tracker"), type="gate",
+                   gates=[LineGate.from_dict(g) for g in data.get("gates", [])],
+                   actions=[TrackerAction(**a) for a in data.get("actions", [])],
+                   color=tuple(data.get("color", (255, 40, 40))), enabled=data.get("enabled", True))
 
-def _random_neon_color():
-    import random, colorsys
-    h=random.random(); r,g,b=colorsys.hsv_to_rgb(h,1.0,1.0)
-    return (int(b*255),int(g*255),int(r*255))
+    def reset_state(self):
+        self._prev_pairs.clear(); self._live_pairs.clear(); self._prev_pair_time = 0.0
+        self._edges.clear()
+        self._intensity_history.clear(); self._edge_history.clear()
+        self._profile.clear(); self._quad.clear(); self._contours.clear()
+        self._emitted.clear(); self._prev_active = False
+        # Reset clears the run: droplet count plus the size/speed averages that
+        # are accumulated until the next reset.
+        self._count = 0
+        self._speed = self._width = 0.0
+        # Rewind the sample counter too: connected clients hold a cursor that now
+        # exceeds our total, which makes telemetry() emit a fresh seed so their
+        # plot clears instead of keeping the pre-reset window.
+        self._sample_total = 0
+        # Clear the last-edge marker so the UI stops reporting a pre-reset
+        # detection and the gate colour returns to its default immediately.
+        self._last_edge = None
+        self._last_edge_at = 0.0
+        self._last_edge_gate = None
+        for gate in self.gates + ([self.start_gate, self.end_gate] if self.type == "array" else []):
+            if gate: gate.reset_state()
+
 
 class TrackerEngine:
-    def __init__(self): self.trackers={}
-    def add_tracker(self, tracker):
-        if tracker.name in self.trackers: return False
-        self.trackers[tracker.name]=tracker; return True
-    def remove_tracker(self, name): return self.trackers.pop(name,None) is not None
+    def __init__(self):
+        self.trackers = {}; self._lock = threading.RLock()
+    def add_tracker(self, tracker): self.trackers[tracker.name] = tracker; return True
+    def remove_tracker(self, name): return self.trackers.pop(name, None) is not None
     def get_tracker(self, name): return self.trackers.get(name)
     def has_active(self): return any(t.enabled for t in self.trackers.values())
     def clear_all(self): self.trackers.clear()
     def process(self, frame_bgr, px_um=1.0):
-        results=[]; now=time.perf_counter()
-        for tracker in self.trackers.values():
-            if not tracker.enabled: continue
-            try: results.append(tracker.evaluate(frame_bgr,timestamp=now,px_um=px_um))
-            except Exception as e: print(f"Tracker error: {e}")
+        results = []; now = time.perf_counter()
+        # Convert the frame to grey ONCE per frame, here, rather than inside
+        # each tracker's evaluate(). With two trackers that was two identical
+        # full-frame cvtColor calls, and profiling put 0.268 s of 0.381 s in
+        # cvtColor — it was the single largest cost in the whole engine, larger
+        # than any measurement. Every tracker reads the same pixels, so the
+        # conversion is pure duplicated work.
+        gray = frame_bgr if getattr(frame_bgr, "ndim", 0) == 2 else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        with self._lock:
+            for tracker in self.trackers.values():
+                if tracker.enabled:
+                    try: results.append(tracker.evaluate(gray, timestamp=now, px_um=px_um))
+                    except Exception as exc: print(f"[TRACKERS] {tracker.name} error: {exc}", flush=True)
         return results
     def intensity_history(self, name, max_len=200):
-        t=self.trackers.get(name)
-        if not t: return [], []
-        return t._intensity_history[-max_len:], t._edge_history[-max_len:]
-    def as_dict(self): return [t.as_dict() for t in self.trackers.values()]
+        tracker = self.trackers.get(name)
+        return (list(tracker._intensity_history)[-max_len:], list(tracker._edge_history)[-max_len:]) if tracker else ([], [])
+    def telemetry(self, cursors=None):
+        """Per-connection telemetry.
+
+        `cursors` maps tracker name -> samples that client already holds, so
+        each connection gets only what it has not seen. Connections without a
+        cursor (first frame) get a seed.
+        """
+        with self._lock:
+            return [t.telemetry(None if cursors is None else cursors.get(t.name))
+                    for t in self.trackers.values()]
+    def as_dict(self):
+        with self._lock: return [t.as_dict() for t in self.trackers.values()]
     def load_dict(self, data):
-        self.trackers.clear()
-        for d in data: t=ChannelTracker.from_dict(d); self.trackers[t.name]=t
+        with self._lock:
+            previous = self.trackers
+            loaded = (ChannelTracker.from_dict(value) for value in data)
+            fresh = {tracker.name: tracker for tracker in loaded}
+            for name, tracker in fresh.items():
+                # Carry the wall cache across a reload. Every settings save goes
+                # through PUT /api/trackers -> here, and rebuilding the tracker
+                # used to discard the cache, so the channel was re-detected from
+                # one arbitrary frame on every threshold/edge/save — the
+                # overlay jumped around each time. The cache is keyed on the gate
+                # geometry, so a save that does not move a gate is free; a save
+                # that DOES move one re-detects on its own.
+                old = previous.get(name)
+                if old is not None and old.type == tracker.type:
+                    # The detection counter is a lifetime statistic of this
+                    # tracker and always carries. It is deliberately OUTSIDE
+                    # the cache branch below: if it were carried only when the
+                    # cache is, then losing the cache would also reset the
+                    # counter, and a redundant re-detection would look like no
+                    # re-detection to anything measuring it.
+                    tracker._wall_detections = old._wall_detections
+                    # Carry the wall cache across a reload. Every settings save
+                    # goes through PUT /api/trackers -> here, and rebuilding the
+                    # tracker used to discard the cache, so the channel was
+                    # re-detected from one arbitrary frame on every
+                    # threshold/edge/save — the overlay jumped around each time.
+                    # The cache is keyed on the gate geometry, so a save that
+                    # does not move a gate is free; a save that DOES move one
+                    # re-detects on its own.
+                    tracker._wall_cache = old._wall_cache
+                    tracker._wall_cache_key = old._wall_cache_key
+                    # The hand-drawn ROI is what the cache is keyed on and the
+                    # gates are now derived from it, so it must survive a reload
+                    # too. Without this the ROI would be re-derived from the
+                    # already-adopted gates and the channel would drift.
+                    tracker._roi = old._roi
+            self.trackers = fresh
+
+    def recalibrate(self, name: str | None = None, snap: bool = False,
+                    gray=None) -> list[str]:
+        """Drop the cached wall geometry so the next frame re-detects it.
+
+        The channel is static for a run, so nothing else should trigger this —
+        but the stage drifts sub-pixel over a long session, and a recalibrate is
+        the honest way to refresh it. The gates are re-derived from the detected
+        channel on every frame (_adopt_channel_corners), so this needs no
+        separate snap step.
+        """
+        with self._lock:
+            targets = ([self.trackers[name]] if name in self.trackers
+                       else list(self.trackers.values()))
+            for tracker in targets:
+                if snap:
+                    tracker.snap_gates(gray)
+                tracker._invalidate_walls()
+            return [t.name for t in targets]
