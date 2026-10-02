@@ -423,15 +423,13 @@ def check_text(page):
     if not _select_array(page):
         print("note: no array tracker; skipping the hint check")
         return
-    hint = page.eval_on_selector("#trk-thresh-hint",
-                                  "e => ({txt: e.textContent, title: e.title})")
-    meas = page.eval_on_selector("#trk-measurements", "e => e.textContent")
-    if "No profile" in meas:
-        check("no-profile state says so plainly", len(meas) <= 60, meas)
-    else:
-        check("the hint carries the numbers in its tooltip", bool(hint["title"]), str(hint))
-    check("the hint line is short when nothing is wrong",
-          len(hint["txt"]) <= 60, f"{len(hint['txt'])} chars: {hint['txt']!r}")
+    # P7B: the #trk-thresh-hint line was removed -- it appeared and vanished with
+    # the 30 Hz profile tick and the panel visibly flinched. Asserted absent
+    # rather than just left unchecked: a check that stops mentioning an element
+    # cannot tell "deliberately removed" from "quietly broken".
+    check("the flinching threshold hint is gone from the panel",
+          page.locator("#trk-thresh-hint").count() == 0,
+          "the hint line is supposed to have been deleted in P7B")
     rec = page.eval_on_selector("#btn-trk-recalibrate", "e => e.title")
     check("the Recalibrate explanation moved into a tooltip",
           "drift" in rec.lower() and len(rec) > 40, rec[:60])

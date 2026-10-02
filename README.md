@@ -38,6 +38,9 @@ nothing, the server is the reason, not your code.
   [docs/FILTERS.md](docs/FILTERS.md).
 - **Trackers** — line gates and channel arrays, with wall detection, droplet
   sizing and speed. See [docs/TRACKERS.md](docs/TRACKERS.md).
+- **Recording** — a lossless `raw.mkv` science copy plus a `processed.mkv`
+  operator view, with per-frame telemetry in `data.csv`. See
+  [docs/RECORDING.md](docs/RECORDING.md).
 
 ## API
 
@@ -50,7 +53,8 @@ doable via REST.
 | Document | Covers |
 | --- | --- |
 | [INSTALL.md](INSTALL.md) | Setup, dependencies, running |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Frame path, ROI scoping, recording |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Threads, frame path, queue design |
+| [docs/RECORDING.md](docs/RECORDING.md) | The two outputs, the losslessness contract, session files |
 | [docs/FILTERS.md](docs/FILTERS.md) | Filter registry, scope, adding a filter |
 | [docs/TRACKERS.md](docs/TRACKERS.md) | Gates, arrays, wall fitting, droplets |
 | [docs/CONSOLE.md](docs/CONSOLE.md) | Command language, mini console, warp |

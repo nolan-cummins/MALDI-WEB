@@ -5,11 +5,12 @@ Written because the session work shipped with NO automated coverage — it had
 been verified by hand exactly once, which is how a real reporting bug survived
 (see "counters are read after the drain" below).
 
-Deliberate non-assertion: the CSV is NOT required to have the same number of
-rows as the video. The CSV logs at the SOURCE rate and the video is
-rate-governed, so they differ by design; the sidecar (raw.frames.csv) is what
-joins them. What IS asserted is that every recorded frame maps back to a real
-source frame, and that the reported counters match the files on disk.
+P7H: the deliberate non-assertion below has been INVERTED. The CSV is now
+REQUIRED to have the same number of rows as the video, because the rate governor
+is gone -- every captured frame is encoded. The operator's fps is the
+container's playback rate only. The old rule ("the CSV logs at the source rate
+and the video is rate-governed, so they differ by design") described the
+frame-discarding behaviour that P7H removed as a defect.
 """
 import csv
 import hashlib
@@ -146,8 +147,20 @@ def main():
               str(o.get("dropped")))
 
     manifest = json.loads((session / "manifest.json").read_text())
-    check("the manifest records the recording as lossless",
+    # This recording ran ffv1 for BOTH outputs (see the start payload above), so
+    # it genuinely is bit-exact and `lossless` is true. It previously passed for
+    # the wrong reason -- the key was really "no frames dropped" -- which is why
+    # no_frames_dropped is asserted separately just below.
+    check("the manifest records the recording as bit-exact",
           manifest.get("lossless") is True)
+    check("no_frames_dropped is reported under its own name",
+          manifest.get("no_frames_dropped") is True)
+    check("every output reports its own pix_fmt",
+          all(o.get("pix_fmt") for o in (manifest.get("outputs") or {}).values()),
+          str({n: o.get("pix_fmt") for n, o in (manifest.get("outputs") or {}).items()}))
+    check("every output reports its own bit-exactness",
+          all(isinstance(o.get("lossless"), bool)
+              for o in (manifest.get("outputs") or {}).values()))
     csv_rows = sum(1 for _ in (session / "data.csv").open()) - 1
     check("the manifest's csv_rows matches data.csv",
           manifest.get("csv_rows") == csv_rows,
@@ -166,6 +179,44 @@ def main():
            (session / "raw.frames.csv").read_text().splitlines()[1:]]
     check("every recorded frame maps to a CSV row", set(rec) <= set(src),
           f"{len(set(rec) - set(src))} recorded frames have no CSV row")
+    proc_rec = [int(l.split(",")[1]) for l in
+                (session / "processed.frames.csv").read_text().splitlines()[1:]]
+
+    # P7H, corrected invariant. raw.mkv, its sidecar and data.csv are all fed by
+    # the CAPTURE thread, so those three are 1:1 and any difference is a bug.
+    # processed.mkv is fed by the FILTER thread and is legitimately a SUBSET: a
+    # frame dropped in the single-slot Q_raw before ingest_frame ran never had a
+    # filtered version to record. So equality is required for raw and inclusion
+    # for processed -- asserting equality for both was wrong, and the shortfall
+    # is accounted for in the manifest.
+    drops = (manifest.get("pipeline_drops_during_session") or {}).get("raw_pool")
+    check("raw: encoded frames == captured frames (no frames discarded)",
+          len(rec) == len(src), f"{len(rec)} encoded vs {len(src)} captured")
+    check("processed: every encoded frame is a real captured frame",
+          set(proc_rec) <= set(src),
+          f"{len(set(proc_rec) - set(src))} processed frames have no CSV row")
+    short = len(src) - len(proc_rec)
+    # Symmetric boundary band, for the same reason as phase7g: the shortfall and
+    # the drop counter are sampled microseconds apart, so they differ by a frame
+    # or two in either direction. Anything larger is unaccounted loss.
+    check("processed: its shortfall matches the pre-filter drops (boundary band)",
+          drops is None or abs(short - int(drops)) <= 8,
+          f"processed is short {short}, {drops} dropped at the capture->filter "
+          f"hop, difference {short - int(drops or 0)} at the stop boundary")
+    for nm in ("raw", "processed"):
+        check(f"{nm}: no frame was skipped by a rate governor",
+              (manifest.get("outputs", {}).get(nm) or {}).get("skipped") == 0,
+              f"skipped={(manifest.get('outputs', {}).get(nm) or {}).get('skipped')}")
+    # Contiguity is the only thing that actually proves the science copy is
+    # complete: the three raw-side artefacts share a feed, so they agree with
+    # each other even when all three are short.
+    gaps = [b - a for a, b in zip(src, src[1:]) if b - a != 1]
+    check("raw: the captured sequence is CONTIGUOUS (no refused frames)",
+          not gaps, f"{len(gaps)} gap(s), {sum(g - 1 for g in gaps)} frames missing")
+    feeds = manifest.get("recording_feeds") or {}
+    check("no recorder feed ever hit its bound",
+          feeds.get("raw_full") == 0 and feeds.get("filtered_full") == 0,
+          str(feeds))
 
     # Times must follow the SOURCE, not the container. The clip is 100 Hz and
     # was recorded at 30 fps, so the median row gap must be near 10 ms. A

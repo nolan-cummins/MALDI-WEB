@@ -26,6 +26,9 @@ x/
 *.tar.gz
 
 # --- IDE / OS ---
+*.npy
+png/
+
 .vscode/
 .idea/
 .DS_Store

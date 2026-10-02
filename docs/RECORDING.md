@@ -1,0 +1,86 @@
+# Recording
+
+Two outputs, deliberately not equal.
+
+| | `raw.mkv` | `processed.mkv` |
+|---|---|---|
+| What | **the science copy** | a derived operator view |
+| Content | gray, unfiltered, lossless | BGR, filtered, overlays burned in |
+| Codec | `ffv1` or `libx264 -qp 0` | usually `hevc_nvenc` (lossy) |
+| Fed from | the capture thread | the filter thread |
+| At 434 fps | **complete, 0 refused** | **sampled — by design** |
+
+`processed.mkv` exists to be looked at, so it is fed from the filter thread and
+inherits that thread's single-slot drop-oldest pool. When the filter thread falls
+behind, frames are dropped before they reach the filtered feed at all. That is the
+intended behaviour, not a defect: `raw.mkv` plus `data.csv` is the record, and
+every frame `processed.mkv` skipped is still in both. See
+[ARCHITECTURE.md](ARCHITECTURE.md) for why the two feeds are fed from different
+threads.
+
+**Reading the manifest.** `feeds_refused` counts frames the feed *refused*. It
+does not count frames that never reached the feed, because they were already
+dropped upstream by a live pool. The three counters are independent and do not
+sum to `csv_rows`; treat them as three separate figures, not a reconciliation.
+
+## What each file is
+
+| File | Contents |
+|---|---|
+| `raw.mkv` | The science copy. Lossless, every captured frame. |
+| `processed.mkv` | Operator visual reference, sampled at 30 fps with ROI, gates, and droplet contours drawn in at high quality (HEVC NVENC p4/cq 15 or x264 medium/crf 16). |
+| `data.csv` | Per-frame telemetry at **capture** rate: timestamp, `source_frame`, `perf_counter_ns`, pumps, stage XYZ, every filter's state, every tracker's fields. |
+| `raw.frames.csv` | `video_frame, source_frame` — the join key from `raw.mkv` to `data.csv`. |
+| `processed.frames.csv` | Same for `processed.mkv`. |
+| `manifest.json` | Geometry, fps, per-output encoder/pix_fmt/lossless/dropped, `csv_rows`, **`feeds_refused`**, `no_frames_dropped`, and what was *requested* vs *used*. |
+| `data.events.jsonl` | Append-only session log: `record_start`, `recording_stop`. Survives restarts. |
+| `*.mkv.log` | ffmpeg's stderr. |
+
+## The contract
+
+- **`raw.mkv` is lossless, and the manifest says which codec made it.** Both
+  options are verified byte-for-byte in `tools/codec_bench.py` — it decodes the
+  output and compares every byte against the source. `lossless: true` is never
+  taken on trust from the encoder settings.
+- **No frame on the raw path is ever dropped silently.** A frame refused at the
+  feed bound, or at the ring's bound, is counted, and the count reaches
+  `/api/state` while recording and `manifest.json` afterwards. `raw.mkv` is fed
+  from the capture thread, so "captured but not recorded" cannot happen to it.
+- **`no_frames_dropped` means it.** It includes the *feed* refusals, not just
+  spool losses. This was the bug that let a session refuse 14257 of 19243 frames
+  and still report `true`.
+- **`processed.mkv` is sampled, and `no_frames_dropped` will be `false` when it
+  is.** That flag is the AND of the two outputs, so a sparse processed view
+  makes it false even on a session where `raw.mkv` is complete. Check the
+  per-output `captured` / `dropped` rather than the global flag.
+- **`source_frame` is the only join key.** Every producer stamps it at the grab,
+  so a sparse `processed.mkv` is still fully traceable to complete raw data.
+  `raw.frames.csv` is strictly increasing. `processed.frames.csv` is too, unless
+  a recorder thread outlives its join at Stop — `stop_recording_thread` then
+  skips its settle pass rather than putting two consumers on one queue.
+
+## Request options
+
+`POST /api/record/start`:
+
+| Field | Default | Notes |
+|---|---|---|
+| `fps` | 30 | The **container's declared playback rate only.** There is no rate governor — every captured frame is encoded, and real timing is recovered from `data.csv`. |
+| `raw_codec` | `ffv1` | `ffv1` or `libx264_lossless`. Both lossless; measured 452–487 fps vs 694 fps on real camera data under load. |
+| `spool_backend` | `ram` | `ram` or `disk`. The ring is the default; disk is kept for comparison. |
+| `bit_depth` | 8 | `source` follows the camera. |
+
+The processed encoder is chosen in the UI and does **not** affect `raw.mkv`, which
+is always pinned lossless.
+
+## Diagnostics
+
+- `GET /api/record/debug` — live per-output state: spool depth, whether the
+  feeder thread is alive, the ffmpeg pid. A stalled output is otherwise
+  indistinguishable from a slow one.
+- `GET /api/timings` → `Recording` group — `raw_spool` and `proc_spool` in ms.
+  Compare against the frame budget in `Total/frame_total`.
+- `tools/verify_session.py <dir>` — offline: manifest, CSV contiguity, sidecar
+  joins, and a decoded round-trip of `raw.mkv`.
+- `tools/codec_bench.py` — which lossless codec sustains a given rate, verified
+  bit-exact, on real captured frames.

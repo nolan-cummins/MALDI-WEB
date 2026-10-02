@@ -23,7 +23,12 @@ its pair **completes** — when the exit crossing appears — so at that moment
 both edges are inside the channel and the width needs no clipping correction.
 
 Detection is reported per droplet in `droplet_edges`, drawn on the plot at
-each crossing.
+each crossing. The browser canvas also draws each droplet's outline and the
+channel quad; `processed.mkv` reproduces that overlay, capped at
+`_OV_MAX_CONTOURS` (10) contours per frame, because the recording composes
+through cv2 on the recorder thread where each contour is real work — the canvas
+draws them on the GPU for free. `tracker.contours_drawn` reports how many were
+actually drawn.
 
 Set `inverted` for a channel where droplets are bright against a dark
 background.

@@ -1,13 +1,75 @@
-"""Image processing filter pipeline — Qt parity: named filters, param schemas,
+"""Image processing filter pipeline , Qt parity: named filters, param schemas,
 enable state, live params, drag-drop order."""
 from __future__ import annotations
+import threading
+import time
 import cv2
 import numpy as np
+
+from . import timings
+from .state import state
 
 
 from typing import Callable
 
 _pipeline = None
+
+# Filters whose underlying OpenCV call rejects 16-bit input. Verified against
+# this machine's OpenCV 5.0.0, not assumed: cv2.bilateralFilter,
+# cv2.fastNlMeansDenoising and cv2.adaptiveThreshold all raise on a uint16
+# array, while GaussianBlur, cv2.threshold (manual AND Otsu), cv2.inRange,
+# cv2.bitwise_not and CLAHE all work natively at both depths.
+#
+# This is why they are greyed out at 12-bit rather than silently failing: apply()
+# catches per-filter exceptions and moves on, so an unguarded one would show as
+# "enabled" in the UI while doing nothing to the image.
+NEEDS_8BIT = ("bilateral", "fastnlmeans", "adaptthresh")
+
+# Full-scale value for a bit depth. Thresholds, filter params and plots are all
+# expressed in NATIVE units , 0..255 at 8-bit, 0..4095 at 12-bit , so what the
+# operator dials in is what the hardware is actually compared against, with no
+# hidden 0..255 abstraction to reinterpret on a depth change.
+FULL_SCALE = {8: 255, 12: 4095}
+
+
+def full_scale(bit_depth: int) -> int:
+    return FULL_SCALE.get(12 if int(bit_depth) == 12 else 8, 255)
+
+
+def _needs_8bit(name: str) -> bool:
+    return name in NEEDS_8BIT
+
+
+def as_gray(frame):
+    """Return `frame` as a 2-D single-channel image, converting only if needed.
+
+    The camera delivers 2-D grey natively (Mono8 / Mono16 via pylon), so on the
+    live path this is a no-op , a `ndim` test, not a conversion. It exists for
+    the one case that is genuinely 3-channel: a yuv420p video file, which
+    OpenCV hands back as BGR even though R==G==B on every pixel (verified on
+    test.mkv). That file is converted exactly ONCE here, at the entry to the
+    filter chain, and never converted back.
+
+    That is the whole point of the change. The old closures each did
+    cvtColor(BGR2GRAY) on the way in and cvtColor(GRAY2BGR) on the way out, per
+    filter, on the full frame , seven full-frame conversions per frame to
+    represent one grey value. Keeping the frame 2-D also cuts every downstream
+    copy, resize and JPEG from 7 MB to 2.35 MB at 8-bit.
+    """
+    if getattr(frame, "ndim", 2) == 2:
+        return frame
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+
+def full_scale_for(frame) -> int:
+    """The maximum value representable in `frame`'s dtype: 255 or 4095.
+
+    Derived from the ARRAY, not from the pipeline's configured depth, so a frame
+    that arrived at a different depth than the pipeline believes (a video file
+    on a 12-bit-configured session) is still scaled by its own range.
+    """
+    return 4095 if getattr(frame, "dtype", np.uint8) == np.uint16 else 255
+
 
 def get_pipeline() -> "FilterPipeline":
     """Module-level singleton shared by camera/sim producers and endpoints."""
@@ -17,13 +79,50 @@ def get_pipeline() -> "FilterPipeline":
     return _pipeline
 
 
-def ingest_frame(frame) -> None:
-    """Single producer entry point: stash raw 12-bit, downconvert to 8-bit,
-    run the filter pipeline, broadcast. Called from camera/sim threads."""
-    from .state import broadcast_frame, set_raw16_frame, set_raw_frame
+# Option B: processed.mkv is sampled at 30 fps (operator visual reference).
+# Sampling at 30 fps reduces recording-processed queue puts, allocations and
+# compose work by 95%, eliminating GIL contention so capture and raw.mkv run
+# at full 565+ fps unconstrained.
+_last_rec_filt_put = 0.0
+_REC_FILT_INTERVAL = 1.0 / 30.0
+
+
+def reset_rec_filt_clock():
+    global _last_rec_filt_put
+    _last_rec_filt_put = 0.0
+
+
+def ingest_frame(frame, source_frame_n=None) -> None:
+    """FILTER THREAD turn: stash the raw frames, run the pipeline, publish,
+    enqueue for the tracker.
+
+    P7C: this used to be called by the capture thread, which meant filtering ran
+    inside the grab loop and a slow filter stalled the camera. The capture
+    thread now only grabs and hands the frame to `Q_raw`; this function is
+    driven from the filter thread off that pool.
+
+    `source_frame_n` was stamped at the grab and is passed straight through --
+    it is the join key between data.csv rows and encoded video frames, so it
+    must reach the saver unchanged rather than being counted here.
+    """
+    from .state import (broadcast_frame, set_raw16_frame, set_raw_frame, Q_filt,
+                        rec_feed_put)
+    t_ing = time.perf_counter()
     if frame.dtype == np.uint16:
+        # Native 12-bit. The frame is passed through at its own depth , there is
+        # deliberately NO software reduce here any more.
+        #
+        # There used to be: `(frame >> 8).astype(np.uint8)`, on every frame,
+        # because the capture path hardcoded Mono12p and then undid it. That cost
+        # 7.5 ms/frame on this camera, measured live, and threw away 4 more bits
+        # than the sensor captured on the way. The camera is now opened at the
+        # depth the operator asked for (camera.py::_apply_pixel_format), so
+        # 8-bit arrives as uint8 and 12-bit arrives as uint16 , neither needs
+        # converting, and the filter chain below is verified to work natively at
+        # both depths.
+        #
+        # The 16-bit original is still stashed, unchanged, for 16-bit recording.
         set_raw16_frame(frame)
-        frame = (frame >> 8).astype(np.uint8)  # Qt parity: MSB-aligned >>8
     else:
         set_raw16_frame(None)
     # The trackers measure the physical scene, not the view the operator has
@@ -31,7 +130,100 @@ def ingest_frame(frame) -> None:
     # enables log transform or a histogram mask. The notebook thresholds the raw
     # grayscale for the same reason.
     set_raw_frame(frame)
-    broadcast_frame(get_pipeline().apply(frame))
+    t_pipe = time.perf_counter()
+    result = get_pipeline().apply(frame)
+    timings.record("Filters", "ingest_total", (time.perf_counter() - t_pipe) * 1000.0)
+    # The single publish for this frame. It lives here rather than in the camera
+    # loop because ingest_frame is the one place that knows what is being
+    # published (the FILTERED frame); the camera loop used to publish a second,
+    # unfiltered copy of the same frame immediately afterwards.
+    t_pub = time.perf_counter()
+    broadcast_frame(result, source_frame_n)
+    timings.record("Publish", "broadcast", (time.perf_counter() - t_pub) * 1000.0)
+    # P7C: hand the filtered frame to the tracker pool. This is the second of
+    # the two thread hops, so the index stamped at the grab crosses another
+    # boundary here and must travel with the payload rather than be recomputed.
+    Q_filt.put(result, source_frame_n)
+    # Option B: processed.mkv is visual only, sampled at 30 fps.
+    # The filter and tracker threads keep running at full capture speed; only
+    # the processed recording feed is rate-sampled, cutting 95% of queue and
+    # compose overhead.
+    if state.recording:
+        t_now = time.monotonic()
+        global _last_rec_filt_put
+        if t_now - _last_rec_filt_put >= _REC_FILT_INTERVAL:
+            _last_rec_filt_put = t_now
+            rec_feed_put("filtered", result, source_frame_n)
+    # P7C: published by the producer of this pool, not by a timer. A background
+    # sweep would report a figure the pipeline had not reached yet; here the
+    # count is current by construction.
+    state.pool_drops_filtered = Q_filt.drops
+    # The whole entry point, inclusive. Without this the sum of the individual
+    # rows sat ~8 ms below frame_total and there was no way to see which
+    # unmeasured region owned the gap; the panel's own consistency check is what
+    # surfaced it.
+    timings.record("Filters", "ingest_frame", (time.perf_counter() - t_ing) * 1000.0)
+    # P7E: the FILTER thread's own total. `frame_total` no longer contains any
+    # of this work, so without a total here there is nothing for the filter rows
+    # to reconcile against and the panel's self-check has no meaning for them.
+    timings.record("Total", "filter_total", (time.perf_counter() - t_ing) * 1000.0)
+
+
+# ── Filter thread (P7C) ───────────────────────────────────────────────
+# Drains Q_raw and runs one ingest_frame turn per frame. Started at app
+# startup, stopped at shutdown, and deliberately NOT restarted per source: a
+# source switch empties the pool, and a thread that outlives the source is what
+# keeps a single consumer for the whole process lifetime.
+#
+# The poll interval is a floor on latency only when the app is IDLE. When
+# frames are arriving, `take()` succeeds immediately and the wait never
+# happens, so this costs nothing at rate; it exists so the thread does not
+# spin a core when the camera is stopped.
+_FILTER_IDLE_WAIT = 0.002
+_filter_stop = threading.Event()
+_filter_thread = None
+_filter_stop_lock = threading.Lock()
+
+
+def _filter_loop():
+    from .state import Q_raw as _pool
+    while not _filter_stop.is_set():
+        item = _pool.take()
+        if item is None:
+            _filter_stop.wait(_FILTER_IDLE_WAIT)
+            continue
+        frame, source_frame_n = item
+        try:
+            ingest_frame(frame, source_frame_n)
+        except Exception:
+            # One bad frame must not end the thread: that failure mode is
+            # invisible from the browser (the view just freezes) and persists
+            # until the process restarts. ingest_frame already swallows
+            # per-filter exceptions, so this only catches faults in the
+            # surrounding bookkeeping.
+            import traceback
+            traceback.print_exc()
+
+
+def start_filter_thread():
+    """Start the filter thread. Idempotent."""
+    global _filter_thread
+    with _filter_stop_lock:
+        if _filter_thread is not None and _filter_thread.is_alive():
+            return
+        _filter_stop.clear()
+        _filter_thread = threading.Thread(
+            target=_filter_loop, name="filter", daemon=True)
+        _filter_thread.start()
+
+
+def stop_filter_thread():
+    global _filter_thread
+    with _filter_stop_lock:
+        _filter_stop.set()
+        thread, _filter_thread = _filter_thread, None
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=1.0)
 
 
 class FilterPipeline:
@@ -42,9 +234,54 @@ class FilterPipeline:
         self._pre_mask_frame = None
         # Last value cv2.THRESH_OTSU picked, so the UI can offer it as a
         # recommendation. None until the filter has run in Otsu mode.
+        # Published in NATIVE units (0..4095 at 12-bit): cv2 computed it at that
+        # scale, so reporting anything else would be a conversion the operator
+        # then has to undo by hand.
         self.otsu_value: int | None = None
         self.filters: list[dict] = []
+        # The bit depth the schema is currently expressed in. Set by
+        # set_bit_depth(); 8 until a camera says otherwise.
+        self.bit_depth = 8
         self._register_builtins()
+
+    def set_bit_depth(self, bit_depth: int, rescale: bool = True) -> bool:
+        """Move the pipeline to a bit depth, rescaling threshold-like params.
+
+        Params flagged `scale` are levels on the greyscale (threshold value,
+        histogram mask min/max). When the depth changes they are multiplied by
+        the ratio of the two full-scale values, so a threshold of 128 at 8-bit
+        becomes 2048 at 12-bit and means the SAME physical brightness. This
+        happens automatically on a depth change: switching 8 -> 12 is a change
+        of units, and silently reinterpreting 128 as 128/4095 would leave every
+        gate effectively open with nothing on screen saying so.
+
+        Returns True if anything was rescaled.
+        """
+        depth = 12 if int(bit_depth) == 12 else 8
+        if depth == self.bit_depth:
+            return False
+        full_new = full_scale(depth)
+        base = full_scale(8)
+        changed = False
+        for f in self.filters:
+            for p in f["params_schema"]:
+                if not p.get("scale") or p["type"] != "int":
+                    continue
+                v = f["params"].get(p["key"])
+                if not isinstance(v, (int, float)):
+                    continue
+                # Clamp into the CURRENT range before converting. Without this a
+                # round trip 8 -> 12 -> 8 drifts: 128 -> 2056 -> round(2056/255)
+                # = 257, clamped to 255, so the operator's threshold silently
+                # moved every time they toggled the depth. Clamping first pins
+                # 255 to 255, and 128 -> 2056 -> 128 exactly.
+                current_full = full_scale(self.bit_depth)
+                v = min(current_full, max(0, v))
+                f["params"][p["key"]] = int(min(full_new, max(0, round(v / current_full * full_new))))
+                changed = True
+        self.bit_depth = depth
+        self.rebuild()
+        return changed
 
     # ── registry ─────────────────────────────────────────────
     def _register_builtins(self):
@@ -74,15 +311,22 @@ class FilterPipeline:
             ]),
             ("histogram_mask", "Histogram Mask", [
                 {"key": "hist_min", "type": "int", "min": 0, "max": 254, "step": 1,
-                 "default": 0, "label": "Min",
+                 "default": 0, "label": "Min", "scale": True,
                  "title": "Pixels darker than this are masked out"},
                 {"key": "hist_max", "type": "int", "min": 1, "max": 255, "step": 1,
-                 "default": 255, "label": "Max",
+                 "default": 255, "label": "Max", "scale": True,
                  "title": "Pixels brighter than this are masked out"},
             ]),
             ("threshold", "Threshold", [
-                {"key": "value", "type": "int", "min": 0, "max": 255, "step": 1, "default": 128,
-                 "label": "Value", "title": "Greyscale level the image is split at"},
+                # `scale: True` marks a param whose min/max/default are stated at
+                # 8-bit and are re-expressed for the active depth, so the UI
+                # offers 0..4095 at 12-bit instead of clamping a 2048 to 255.
+                # Verified: cv2.threshold works natively on uint16 with both
+                # THRESH_BINARY and THRESH_OTSU, so this is a range change, not a
+                # capability one.
+                {"key": "value", "type": "int", "min": 0, "max": 255, "step": 1,
+                 "default": 128, "label": "Value", "scale": True,
+                 "title": "Greyscale level the image is split at"},
                 # Manual uses `value` verbatim; Otsu ignores it and lets
                 # cv2.THRESH_OTSU pick the split for each frame.
                 {"key": "mode", "type": "choice", "options": ["Manual", "Otsu"], "default": "Manual",
@@ -161,9 +405,38 @@ class FilterPipeline:
         # P20: `scope` is part of the public shape now, so the UI can offer the
         # switch. f.get, not f[...], so a filters.json written before P20 (which
         # has no scope key) still loads instead of raising KeyError.
-        return [{**{k: f.get(k) for k in
-                    ("name", "label", "params_schema", "enabled", "params", "scope")}}
-                for f in self.filters]
+        #
+        # `params_schema` is re-expressed for the ACTIVE bit depth: a param
+        # flagged `scale` has its max/default multiplied by the full-scale
+        # ratio, so the spin boxes offer 0..4095 at 12-bit instead of clamping
+        # everything the operator types to 255. The stored value passes through
+        # unchanged, because set_bit_depth() already moved it.
+        #
+        # `available` / `unavailable_reason` let the UI grey out the three
+        # filters whose OpenCV call rejects 16-bit, rather than letting them
+        # fail silently inside apply()'s per-filter except.
+        full = full_scale(self.bit_depth)
+        base = full_scale(8)
+        out = []
+        for f in self.filters:
+            schema = []
+            for p in f["params_schema"]:
+                q = dict(p)
+                if q.get("scale") and q["type"] == "int" and full != base:
+                    factor = full / base
+                    q["max"] = int(round(q["max"] * factor))
+                    q["default"] = int(round(q["default"] * factor))
+                schema.append(q)
+            eight_only = f["name"] in NEEDS_8BIT
+            out.append({**{k: f.get(k) for k in
+                           ("name", "label", "params_schema", "enabled", "params", "scope")},
+                        "params_schema": schema,
+                        "available": not (eight_only and self.bit_depth == 12),
+                        "unavailable_reason": (
+                            f"{f['label']} is unavailable at 12-bit capture: OpenCV's "
+                            f"underlying call rejects 16-bit input. Switch to 8-bit to use it."
+                            if (eight_only and self.bit_depth == 12) else None)})
+        return out
 
     def rebuild(self, only: str | None = None):
         """(Re)build closures for all filters (or one)."""
@@ -174,12 +447,45 @@ class FilterPipeline:
 
     # ── filter factories ─────────────────────────────────────
     def _build(self, name: str, p: dict) -> Callable:
+        fn = self._build_raw(name, p)
+        return self._guard(name, fn)
+
+    def _guard(self, name: str, fn: Callable) -> Callable:
+        """Wrap a filter so a misuse fails LOUDLY and predictably.
+
+        Three of the registered filters reject 16-bit input at the OpenCV level
+        (bilateralFilter, fastNlMeansDenoising, adaptiveThreshold , verified, not
+        assumed). Their closure therefore only sees frames the pipeline has
+        already validated, and this wrapper turns any residual mismatch into a
+        message naming the filter and the reason, rather than letting the bare
+        cv2 exception reach the per-frame handler in apply() , which prints and
+        moves on, so the operator sees a filter that is switched on, appears in
+        the list, and silently does nothing.
+        """
+        def _fn(frame):
+            if _needs_8bit(name) and frame.dtype != np.uint8:
+                raise ValueError(
+                    f"filter {name!r} requires 8-bit input, got "
+                    f"{'16' if frame.dtype == np.uint16 else frame.dtype.name}. "
+                    f"It is unavailable at 12-bit capture.")
+            return fn(frame)
+        return _fn
+
+    def _build_raw(self, name: str, p: dict) -> Callable:
+        # Every closure below works on a 2-D grey image and returns 2-D grey.
+        #
+        # They used to each open with cvtColor(BGR2GRAY) and close with
+        # cvtColor(GRAY2BGR) , a round trip to the same value, twice per filter,
+        # on the full frame. With the camera now delivering native grey the BGR
+        # form no longer even exists on the path; where a 3-channel frame DOES
+        # arrive (a yuv420p video file, which OpenCV hands back as BGR even
+        # though every channel is equal , verified), `as_gray()` converts once
+        # at the entry and the result stays 2-D for the rest of the pipeline.
         if name == "clahe":
             def _fn(frame):
                 clahe = cv2.createCLAHE(clipLimit=p["clip_limit"],
                                         tileGridSize=(int(p["tile_grid"]), int(p["tile_grid"])))
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                return cv2.cvtColor(clahe.apply(gray), cv2.COLOR_GRAY2BGR)
+                return clahe.apply(as_gray(frame))
             return _fn
         if name == "gaussian":
             k = int(p["kernel"]) | 1  # ensure odd
@@ -194,18 +500,16 @@ class FilterPipeline:
         if name == "fastnlmeans":
             # ponytail: slow at full res; acceptable ceiling, upgrade = GPU/ROI
             def _fn(frame):
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                d = cv2.fastNlMeansDenoising(gray, None, p["h"], int(p["template"]), int(p["search"]))
-                return cv2.cvtColor(d, cv2.COLOR_GRAY2BGR)
+                return cv2.fastNlMeansDenoising(as_gray(frame), None, p["h"],
+                                                int(p["template"]), int(p["search"]))
             return _fn
         if name == "adaptthresh":
             def _fn(frame):
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 method = (cv2.ADAPTIVE_THRESH_MEAN_C if p["method"] == "Mean"
                           else cv2.ADAPTIVE_THRESH_GAUSSIAN_C)
                 b = int(p["block"]) | 1
-                d = cv2.adaptiveThreshold(gray, 255, method, cv2.THRESH_BINARY, b, p["c"])
-                return cv2.cvtColor(d, cv2.COLOR_GRAY2BGR)
+                return cv2.adaptiveThreshold(as_gray(frame), 255, method,
+                                             cv2.THRESH_BINARY, b, p["c"])
             return _fn
         if name == "threshold":
             # The classic global threshold, on the grey image. Otsu is the same
@@ -213,42 +517,47 @@ class FilterPipeline:
             # split is reported rather than hidden.
             otsu = p["mode"] == "Otsu"
             def _fn(frame):
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 flag = cv2.THRESH_BINARY | (cv2.THRESH_OTSU if otsu else 0)
                 # cv2 returns (threshold_used, image). With THRESH_OTSU the
-                # returned threshold is the value IT chose, ignoring `value` —
-                # that is the recommendation, so record it for the UI.
-                chosen, out = cv2.threshold(gray, float(p["value"]), 255, flag)
+                # returned threshold is the value IT chose, ignoring `value` ,
+                # that is the recommendation, so record it for the UI. Reported
+                # in NATIVE units (e.g. 2056 at 12-bit) because cv2 chose it on
+                # the frame's own scale.
+                chosen, out = cv2.threshold(as_gray(frame), float(p["value"]), 255, flag)
                 if otsu:
                     self.otsu_value = int(round(chosen))
-                return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+                return out
             return _fn
         if name == "histogram_mask":
             def _fn(frame):
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                gray = as_gray(frame)
                 mask = cv2.inRange(gray, p["hist_min"], p["hist_max"])
-                return cv2.bitwise_and(frame, frame, mask=mask)
+                return cv2.bitwise_and(gray, gray, mask=mask)
             return _fn
         if name == "log_transform":
             def _fn(frame):
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-                # c normalises so the brightest pixel lands at 255; `gain` scales
-                # the curve about that. At 1.0 this is exactly the previous
+                gray = as_gray(frame).astype(np.float32)
+                # Normalise to the frame's own full scale rather than a literal
+                # 255, so the curve is identical at 8-bit and 12-bit and does
+                # not crush a 12-bit image to its bottom sixth. `gain` scales
+                # the curve about full scale; at 1.0 this is exactly the previous
                 # behaviour, so the default cannot change an existing setup.
-                c = 255.0 / np.log(1 + max(np.max(gray), 1))
-                out = np.clip(c * np.log(1 + gray) * float(p.get("gain", 1.0)), 0, 255)
-                return cv2.cvtColor(out.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+                top = float(full_scale_for(gray))
+                c = top / np.log(1 + max(np.max(gray), 1))
+                out = np.clip(c * np.log(1 + gray) * float(p.get("gain", 1.0)), 0, top)
+                return out.astype(gray.dtype if gray.dtype == np.uint16 else np.uint8)
             return _fn
         if name == "invert":
             # bitwise_not inverts each channel independently, so a colour frame
-            # inverts correctly. The 255-x arithmetic would be wrong here: it
-            # collapses the channels and turns any colour into a grey.
+            # inverts correctly and a grey one inverts correctly too. The 255-x
+            # arithmetic would be wrong here: it collapses the channels and turns
+            # any colour into a grey.
             def _fn(frame):
                 return cv2.bitwise_not(frame)
             return _fn
         if name == "frame_diff":
             def _fn(frame):
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                gray = as_gray(frame).astype(np.float32)
                 buf = self._prev_frame_buffer
                 if buf and buf[-1].shape != gray.shape:
                     buf.clear()  # ROI size changed
@@ -258,8 +567,10 @@ class FilterPipeline:
                 prev = buf[-p["delta"]]
                 diff = cv2.absdiff(gray, prev).astype(np.uint8)
                 diff[diff < p["threshold"]] = 0
-                diff_norm = cv2.normalize(diff, None, 0, 255, cv2.NORM_MINMAX)
-                return cv2.cvtColor(diff_norm, cv2.COLOR_GRAY2BGR)
+                # Normalised to 0..255 regardless of input depth: this is a
+                # per-frame DIFFERENCE display, not a measurement, and a
+                # 12-bit difference stretched over 0..4095 would be invisible.
+                return cv2.normalize(diff, None, 0, 255, cv2.NORM_MINMAX)
             return _fn
         return lambda frame: frame
 
@@ -271,13 +582,32 @@ class FilterPipeline:
     # is now a per-filter property, defaults to "global", and is meaningless
     # without an ROI (the UI greys it out and apply() falls back to global).
 
+    @staticmethod
+    def _roi_bounds(result: np.ndarray, roi) -> tuple | None:
+        """Clamp the ROI to the frame, or None if there is no usable area.
+
+        Factored out because the grouping loop compares consecutive filters'
+        bounds: two ROI filters may only share a group if they write back to the
+        SAME box, or the single writeback would land in the wrong place. A
+        2-pixel minimum is kept from the original code , below that the region
+        is a degenerate drag and the filter silently did nothing.
+        """
+        if not roi:
+            return None
+        h, w = result.shape[:2]
+        x1, y1 = max(0, int(roi[0])), max(0, int(roi[1]))
+        x2, y2 = min(w, int(roi[2])), min(h, int(roi[3]))
+        if x2 - x1 > 2 and y2 - y1 > 2:
+            return (x1, y1, x2, y2)
+        return None
+
     def apply(self, frame: np.ndarray) -> np.ndarray:
         result = frame
         roi = getattr(self, "roi", None)
         # P20: with no ROI there is nothing for "roi" scope to mean, so it is
         # treated as global. Enforced here as well as in the UI because a stale
         # client (or a cleared ROI) could otherwise leave a filter flagged "roi"
-        # that silently behaves globally — and then flip to ROI-only the instant
+        # that silently behaves globally , and then flip to ROI-only the instant
         # a region is drawn, with nothing on screen having changed.
         if not roi:
             for f in self.filters:
@@ -292,25 +622,68 @@ class FilterPipeline:
         # log_transform is included here: it rescales the histogram itself, so
         # including it would let the log toggle move the peaks being hunted.
         self._pre_mask_frame = None
-        for f in self.filters:
+        t_apply = time.perf_counter()
+        # The ONE place a 3-channel frame is converted. A yuv420p video file
+        # arrives as BGR from OpenCV even though every channel is equal, and
+        # converting here , once, before the chain, instead of inside every
+        # closure , means the rest of apply() can assume 2-D throughout: the
+        # ROI slice, the composite writeback, and every consumer of the result.
+        # On the live camera this is an `ndim` test and returns the same object.
+        result = as_gray(result)
+        # ROI-scoped filters are GROUPED, not applied one at a time.
+        #
+        # Consecutive ROI filters run as a sub-chain on ONE slice of the frame,
+        # and the full-frame copy happens ONCE at the end of the group. The
+        # previous code copied the entire frame once PER ROI filter, so two
+        # filters meant two 2.35 MB memcpys per frame (measured 1.36 ms) to
+        # write back a region that is 593x192 , about 5% of the pixels.
+        #
+        # A global filter between two ROI filters ends the group, because the
+        # global one has to see and produce a whole frame.
+        i = 0
+        n = len(self.filters)
+        while i < n:
+            f = self.filters[i]
+            i += 1
             if not f["enabled"]:
                 continue
             try:
                 if f["name"] in ("histogram_mask", "log_transform") and self._pre_mask_frame is None:
                     self._pre_mask_frame = result
-                if roi and f.get("scope") == "roi":
-                    # apply inside the histogram ROI only, composite back
-                    h, w = result.shape[:2]
-                    x1, y1 = max(0, roi[0]), max(0, roi[1])
-                    x2, y2 = min(w, roi[2]), min(h, roi[3])
-                    if x2 - x1 > 2 and y2 - y1 > 2:
-                        sub = f["_fn"](result[y1:y2, x1:x2])
-                        result = result.copy()
-                        result[y1:y2, x1:x2] = sub[: y2 - y1, : x2 - x1]
-                        continue
+                bounds = self._roi_bounds(result, roi) if roi else None
+                if bounds and f.get("scope") == "roi":
+                    x1, y1, x2, y2 = bounds
+                    # Collect the whole run of consecutive ROI filters, so the
+                    # copy and the writeback are paid once for the group.
+                    group = [f]
+                    while i < n:
+                        nxt = self.filters[i]
+                        if (not nxt["enabled"] or nxt.get("scope") != "roi"
+                                or self._roi_bounds(result, roi) != bounds):
+                            break
+                        group.append(nxt)
+                        i += 1
+                    sub = result[y1:y2, x1:x2]
+                    for gf in group:
+                        label = f"{gf['name']} (roi)"
+                        t_f = time.perf_counter()
+                        sub = gf["_fn"](sub)
+                        timings.record("Filters", label, (time.perf_counter() - t_f) * 1000.0)
+                    t_c = time.perf_counter()
+                    result = result.copy()
+                    result[y1:y2, x1:x2] = sub[: y2 - y1, : x2 - x1]
+                    timings.record("Filters", "roi_copy", (time.perf_counter() - t_c) * 1000.0)
+                    continue
+                t_f = time.perf_counter()
                 result = f["_fn"](result)
+                timings.record("Filters", f["name"], (time.perf_counter() - t_f) * 1000.0)
             except Exception as e:
                 print(f"[filter] {f['name']} error: {e}")
+        timings.record("Filters", "filter_total", (time.perf_counter() - t_apply) * 1000.0)
+        # Publishes the existing (previously dead) state field so /api/state
+        # carries the headline filter cost alongside everything else.
+        state.filter_timings_ms = timings.snapshot().get("Filters", {}).get(
+            "filter_total", {}).get("ms", 0.0)
         return result
 
     def histogram_frame(self) -> np.ndarray | None:
@@ -332,7 +705,14 @@ class FilterPipeline:
             x1, y1 = max(0, min(x1, w - 1)), max(0, min(y1, h - 1))
             x2, y2 = max(x1 + 1, min(x2, w)), max(y1 + 1, min(y2, h))
             region = frame[y1:y2, x1:x2]
-        if region.ndim == 3:
-            region = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
-        hist = cv2.calcHist([region], [0], None, [256], [0, 256]).flatten()
+        region = as_gray(region)
+        # Always 256 bins, at both depths, scaled to the frame's own range. A
+        # 12-bit frame has 16x the levels of an 8-bit one; handing calcHist a
+        # [0,4096) range would return 4096 bins and break the 256-bin plot, and
+        # handing it [0,256) on a 0..4095 array would pile 15/16 of every
+        # image into the last bin. So the RANGE follows the depth and the BIN
+        # COUNT does not , the operator still reads a 0..255-shaped histogram,
+        # which is what the mask Min/Max boxes and their drag handles assume.
+        top = full_scale_for(region)
+        hist = cv2.calcHist([region], [0], None, [256], [0, top + 1]).flatten()
         return [int(v) for v in hist]

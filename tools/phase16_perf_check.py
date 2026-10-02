@@ -129,7 +129,7 @@ def main():
     compared = 0
     for f in frames[:45]:
         gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-        geom = t._channel_corners(t._scene_frame(gray))
+        geom = t._channel_corners(gray)
         if not geom:
             continue
         corners, width, length = geom

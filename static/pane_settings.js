@@ -92,8 +92,10 @@
     camera: {
       title: "Camera",
       fields: (key) => [
-        { id: "exposure", label: "Exposure", min: 1, max: 1000, value: num(camValue("exposure"), 100) },
-        { id: "gain", label: "Gain", min: 0, max: 100, value: num(camValue("gain"), 0) },
+        { id: "exposure", label: "Exposure (ms)", min: 0.019, max: 10000, step: 0.001,
+          value: num(camValue("exposure"), 0.1) },
+        { id: "gain", label: "Gain (%)", min: 0, max: 100, step: 0.1,
+          value: num(camValue("gain"), 0) },
         { id: "width", label: "Width", min: 64, max: 1936, step: 2, value: num(camValue("width"), 1936) },
         { id: "height", label: "Height", min: 64, max: 1216, step: 2, value: num(camValue("height"), 1216) },
         { id: "bit_depth", label: "Bit depth", type: "select", options: [[8, "8-bit"], [12, "12-bit"]],

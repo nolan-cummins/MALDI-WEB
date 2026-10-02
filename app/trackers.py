@@ -6,6 +6,8 @@ import threading, time
 import cv2
 import numpy as np
 
+from . import timings
+
 
 def _bresenham_line(start, end):
     x0, y0 = start; x1, y1 = end; points = []
@@ -123,6 +125,12 @@ WALL_BLUR = 17
 WALL_ADAPT_AREA = 21
 WALL_ADAPT_C = -5
 WALL_THICKNESS = 300
+# P7B fix: how much wider than the operator's own gate a detected channel may
+# be before it is refused. The gates say where along the channel to look; a
+# detection many times their length is not a channel, it is the corridor.
+# Without a bound, one bad frame permanently redefines the ROI and every
+# later recalibrate measures against the inflated geometry.
+WALL_MAX_WIDTH_FACTOR = 4.0
 # A contour whose perimeter is under this is a speck of noise, not a wall.
 WALL_MIN_SEGMENT = 6.0
 # Half-width of the averaging window the notebook walks the centreline with.
@@ -280,16 +288,76 @@ def _wall_span_at(walls, point, flow):
     return float(np.hypot(first[0] - second[0], first[1] - second[1]))
 
 
-def _detect_walls(gray, start_mid, end_mid):
+def _detect_walls(gray, start_mid, end_mid, max_width=None):
     """The two channel walls, as (point, unit-direction) lines, plus the flow axis.
 
     Notebook-faithful: one band along the centreline, min-area-rect long sides,
     entry/exit from the bright run. Returns None when the channel cannot be
     found, so the caller can fall back to the drawn gates.
+
+    P7B removed the blur and the adaptive threshold from this function on the
+    theory that the filter chain already thresholds the frame. That theory is
+    false unless the operator has a threshold filter switched ON, and with none
+    enabled `cv2.findContours` sees a GREY image -- where every non-zero pixel
+    counts as foreground -- so the whole lit region inside the corridor merges
+    into one blob whose long sides span the corridor itself. Measured on
+    recordings/test.mkv: the operator had drawn a 24 px gate and detection
+    returned a 301 px channel, 451 contours instead of 29. Recalibrate made the
+    line twelve times bigger, which is exactly what it should never be able to
+    do.
+
+    So the binarisation is back, but only where it is needed and only over the
+    corridor. That is the part the old code got wrong: it thresholded all
+    2.35 Mpixel to analyse a strip ~87 kpixel wide.
     """
-    blurred = cv2.GaussianBlur(gray, (WALL_BLUR, WALL_BLUR), 0)
-    thresholded = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
-                                        cv2.THRESH_BINARY, WALL_ADAPT_AREA, WALL_ADAPT_C)
+    thresholded = _threshold_corridor(gray, start_mid, end_mid)
+    return _walls_from_thresholded(
+        thresholded, start_mid, end_mid, max_width)
+
+
+def _threshold_corridor(gray, start_mid, end_mid):
+    """Binarise ONLY the strip of frame the walls are looked for in.
+
+    Everything outside the corridor is left black, which is also what makes the
+    later mask redundant -- but the mask is kept because it narrows the strip
+    further, and because it is the notebook's own definition of where to look.
+    """
+    h, w = gray.shape[:2]
+    half = WALL_THICKNESS // 2
+    xs = [start_mid[0], end_mid[0]]
+    ys = [start_mid[1], end_mid[1]]
+    x0 = int(max(0, min(xs) - half))
+    x1 = int(min(w, max(xs) + half))
+    y0 = int(max(0, min(ys) - half))
+    y1 = int(min(h, max(ys) + half))
+    if x1 <= x0 or y1 <= y0:
+        return np.zeros((h, w), np.uint8)
+
+    strip = gray[y0:y1, x0:x1]
+    out = np.zeros((h, w), np.uint8)
+    if strip.dtype == np.uint16:
+        # adaptiveThreshold is uint8-only. The corridor is converted at its own
+        # full scale rather than shifted, so a 12-bit session thresholds on the
+        # same 0..4095 range everything else in the app uses.
+        strip = np.clip(strip.astype(np.float32) * (255.0 / 4095.0),
+                        0, 255).astype(np.uint8)
+    out[y0:y1, x0:x1] = cv2.adaptiveThreshold(
+        cv2.GaussianBlur(strip, (WALL_BLUR, WALL_BLUR), 0), 255,
+        cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY,
+        WALL_ADAPT_AREA, WALL_ADAPT_C)
+    return out
+
+
+def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
+    """Everything _detect_walls does once the corridor is binarised.
+
+    `max_width` rejects a detection that is implausibly wide for the geometry
+    the operator drew. Recalibrate re-adopts the detected corners as the gates,
+    so an unbounded detection is not merely a wrong overlay -- it permanently
+    redefines where the operator's ROI is, and the next recalibrate measures
+    against the inflated one. Bounding it means a bad frame can cost a
+    recalibrate, never the drawing.
+    """
     run = _channel_run(thresholded, start_mid, end_mid)
     if run is None:
         return None
@@ -334,9 +402,25 @@ def _detect_walls(gray, start_mid, end_mid):
         if float(np.dot(direction, axis)) < 0:
             direction = -direction
         flow += direction
-    if np.linalg.norm(flow) < 1e-9:
+    if float(np.linalg.norm(flow)) < 1e-9:
         return None
-    return first, second, flow / np.linalg.norm(flow)
+    flow = flow / np.linalg.norm(flow)
+
+    # P7B fix: refuse a channel implausibly wide for what the operator drew.
+    # The perpendicular distance between the two walls IS the channel width,
+    # and it is compared against the drawn gate length, which is the only scale
+    # the operator has given us. A real channel is narrower than the gate
+    # across it; a detection several times WIDER is the corridor, not the
+    # channel, and adopting it would grow the ROI on every recalibrate.
+    if max_width:
+        # `perp` is local to _walls_bracket_centreline; recomputed here from the
+        # same unit axis rather than widening that helper's contract.
+        perp = np.array([-axis[1], axis[0]])
+        gap = abs(float(np.dot(np.array(first[0], float) - np.array(start_mid, float),
+                               perp)))
+        if gap > max_width:
+            return None
+    return first, second, flow
 
 
 # A candidate wall must be long enough and aligned enough with the channel to be
@@ -351,7 +435,7 @@ def _walls_bracket_centreline(segments, axis, span, centre):
     The notebook picks the long side nearest the channel entry and the one
     nearest the exit. That depends on where the bright run happens to *start*,
     and the run's first bright pixel sits nearer whichever wall it clipped
-    first — so on some frames the "nearest" side is the upper wall and on others
+    first , so on some frames the "nearest" side is the upper wall and on others
     the lower one. When it flipped, the same side won both picks and the whole
     detection was thrown away (measured: frames 120 and 300 of test.mkv fell
     back to the drawn gates, i.e. the 57px gate length instead of the true
@@ -457,7 +541,7 @@ class LineGate:
         """Mean grey along the gate, or None when the gate samples nothing.
 
         None, not 0.0. A gate that lies outside the frame yields an empty pixel
-        list, and 0.0 is the darkest possible reading — indistinguishable from
+        list, and 0.0 is the darkest possible reading , indistinguishable from
         "the channel went black". That produced a spurious falling+rising edge
         pair on every out-of-frame frame: the intensity history showed an
         isolated 0.0 spike sitting in an otherwise steady ~106 signal, and the
@@ -510,6 +594,9 @@ class ChannelTracker:
     _wall_cache: dict | None = field(default=None, repr=False)
     _wall_cache_key: tuple | None = field(default=None, repr=False)
     _wall_detections: int = field(default=0, repr=False)
+    # P7B: the geometry a wall miss was already reported for, so a permanent
+    # miss logs one line rather than one per frame. Cleared by _invalidate_walls.
+    _wall_miss_reported: tuple | None = field(default=None, repr=False)
     # Where wall detection looks, as (start_mid, end_mid). This is the
     # hand-drawn ROI and it is deliberately SEPARATE from the gates: the gates
     # are rewritten to the detected channel's edges on every frame (see
@@ -558,7 +645,7 @@ class ChannelTracker:
 
         The operator's hand-drawn lines only say *where along the channel* to
         look. The channel decides how wide it is and at what angle, so the gates
-        that actually measure it are the quad's own end edges — what the user
+        that actually measure it are the quad's own end edges , what the user
         asked for: "set the start and end gates as those edges of the blue
         rectangle, rather than the lines I drew to cross them". Before this the
         gates stayed where they were drawn, so the red overlay lines and the
@@ -625,12 +712,32 @@ class ChannelTracker:
         ea, eb = np.array(end.point_a, float), np.array(end.point_b, float)
         return self._corners_from_gates(sa, sb, ea, eb, axis)
 
+    def _max_channel_width(self):
+        """Widest channel that is still credible for the gates as drawn.
+
+        P7B fix. The drawn gates cross the channel, so their own length is the
+        operator's estimate of how wide it is. A detection much wider than that
+        is not a better measurement of the channel -- it is a different object
+        entirely, and adopting it would inflate the ROI that the next
+        recalibrate measures against. Returns None when there are no gates to
+        measure, which leaves detection unbounded rather than wrongly refused.
+        """
+        gate = self.start_gate if (self.start_gate and self.end_gate) else None
+        if gate is None:
+            return None
+        a = np.array(gate.point_a, float)
+        b = np.array(gate.point_b, float)
+        length = float(np.hypot(b[0] - a[0], b[1] - a[1]))
+        if length < 4.0:
+            return None
+        return length * WALL_MAX_WIDTH_FACTOR
+
     def _channel_walls(self, gray, start_mid, end_mid):
         """Detect the channel walls once per gate geometry.
 
         Wall detection is contour work over the full frame, far too expensive to
         repeat at 100 fps, so it is keyed on the gate geometry and recomputed
-        only when a gate actually MOVES — not on every threshold, edge or save.
+        only when a gate actually MOVES , not on every threshold, edge or save.
         (load_dict used to rebuild the tracker and drop this cache on every
         PUT /api/trackers, which made the overlay jump each time.) An explicit
         Recalibrate clears it; see _invalidate_walls.
@@ -639,20 +746,65 @@ class ChannelTracker:
                round(float(end_mid[0]), 2), round(float(end_mid[1]), 2))
         if self._wall_cache_key == key:
             return self._wall_cache
-        result = None
         if gray is not None and getattr(gray, "size", 0):
-            detected = _detect_walls(gray, start_mid, end_mid)
+            # Wall detection is contour work over the full frame and is by far
+            # the most expensive thing an array tracker can do, so it gets its
+            # own row. It runs twice a session, at calibration -- a row that
+            # only appears occasionally is precisely the one worth seeing.
+            t_w = time.perf_counter()
+            detected = _detect_walls(gray, start_mid, end_mid,
+                                     self._max_channel_width())
+            timings.record("Tracking", "wall_detect", (time.perf_counter() - t_w) * 1000.0)
             self._wall_detections += 1
             if detected is not None:
                 first, second, flow = detected
                 result = {"flow": flow, "first": first, "second": second}
-        self._wall_cache_key, self._wall_cache = key, result
-        return result
+                self._wall_cache_key, self._wall_cache = key, result
+                return result
+            # P7B: a MISS is now cached too, and this is the change that removes
+            # the cost rather than shrinking it. Only a hit used to be cached, so
+            # on a frame with no channel -- every frame, on a non-microscope
+            # view -- the full-frame blur+threshold+contour repeated ~100x/second
+            # forever. The original worry was that caching a miss latches the
+            # tracker onto its drawn gates after one bad frame; with detection
+            # running once at calibration rather than per frame, a latched miss
+            # is corrected by pressing Recalibrate, which is the honest way to
+            # say "look again". Re-armed ONLY by _invalidate_walls.
+            self._wall_cache_key, self._wall_cache = key, None
+            self._report_wall_miss(key)
+            return None
+        return None
+
+    def _report_wall_miss(self, key) -> None:
+        """Say once, through the log the operator already has open.
+
+        P7B. A permanent miss used to be invisible from the UI and would have
+        logged every frame at ~100/second if it had been wired up naively. The
+        guard keys on the geometry, so a re-aimed tracker that also misses is
+        reported again -- once for that aim -- but a stationary one is not.
+        """
+        if self._wall_miss_reported == key:
+            return
+        self._wall_miss_reported = key
+        try:
+            from .logging_bus import log_event
+            log_event("TRACKERS",
+                      f"{self.name}: no channel walls found; using the drawn "
+                      f"gates until Recalibrate", level="WARN",
+                      tracker=self.name)
+        except Exception:
+            # Never let reporting a measurement break the measurement.
+            pass
 
     def _invalidate_walls(self):
-        """Force the next evaluate() to re-detect. Backs the Recalibrate button."""
+        """Force the next evaluate() to re-detect. Backs the Recalibrate button.
+
+        P7B: also clears the once-only miss report, so a re-aim that still misses
+        says so again. The operator pressed the button; silence would be a lie.
+        """
         self._wall_cache_key = None
         self._wall_cache = None
+        self._wall_miss_reported = None
 
     def snap_gates(self, gray) -> bool:
         """Re-measure the channel and re-adopt it as the gates.
@@ -662,15 +814,32 @@ class ChannelTracker:
         every frame (_adopt_channel_corners), so there is no separate snapping
         step left to get wrong. Returns False when the channel cannot be found,
         leaving the gates exactly as they were.
+
+        The cache is dropped first so every press re-detects on a fresh frame.
         """
         if self.type == "gate": return self.fit_gate(gray)
         if self.type != "array" or gray is None or not getattr(gray, "size", 0):
             return False
-        self._invalidate_walls()
-        geometry = self._channel_corners(gray)
-        if not geometry:
+        mids = self._channel_midpoints()
+        if mids is None:
             self._invalidate_walls()
             return False
+        start_mid, end_mid = (np.array(m, float) for m in mids)
+        self._invalidate_walls()
+        # _channel_corners FALLS BACK to the drawn gates when detection misses and
+        # still returns a geometry, so its result cannot be used to answer "did
+        # this work". _channel_walls cannot lie that way: it is None unless the
+        # walls were actually found on THIS frame.
+        #
+        # P7B: the failure path deliberately does NOT invalidate again. It used
+        # to, which meant every Recalibrate press on a frame with no channel
+        # re-armed detection for the next frame and the next -- the exact
+        # per-frame repetition this phase exists to remove. The caller
+        # (/api/trackers/{name}/recalibrate) already invalidates after this
+        # returns, so the operator can retry.
+        if self._channel_walls(gray, start_mid, end_mid) is None:
+            return False
+        self._channel_corners(gray)
         return True
 
     def fit_gate(self, gray) -> bool:
@@ -752,7 +921,7 @@ class ChannelTracker:
         """
         (p1, d1), (p2, d2) = walls["first"], walls["second"]
         flow = np.array(walls["flow"], float)
-        # Perpendicular to the flow axis — not to d1. The walls are the measured
+        # Perpendicular to the flow axis , not to d1. The walls are the measured
         # thing; the perpendicular has to be taken with respect to it.
         perp = (-flow[1], flow[0])
         corners, widths = [], []
@@ -831,18 +1000,21 @@ class ChannelTracker:
             return []
         rows = max(1, width - 1)          # full height of the rectified strip
         out = []
-        for pair in self._live_pairs:
+        pairs = self._live_pairs[:50]
+        valid_pairs = []
+        quads = []
+        for pair in pairs:
             start = float(np.clip(pair["fall"], 0, length - 1))
             stop = float(np.clip(pair["rise"], 0, length - 1))
             if stop - start < 1: continue
-            corners_rect = np.float32([[start, 0], [start, rows], [stop, rows], [stop, 0]])
-            points = cv2.perspectiveTransform(corners_rect.reshape(1, 4, 2), inverse)[0]
+            valid_pairs.append((pair, start, stop))
+            quads.append([[start, 0.0], [start, float(rows)], [stop, float(rows)], [stop, 0.0]])
+        if not quads:
+            return []
+        pts_arr = np.array(quads, dtype=np.float32).reshape(-1, 1, 2)
+        trans = cv2.perspectiveTransform(pts_arr, inverse).reshape(-1, 4, 2)
+        for (pair, start, stop), points in zip(valid_pairs, trans):
             out.append({"id": pair.get("id", 0),
-                        # The span as a fraction of the channel, in the SAME space
-                        # the droplet-span guard uses. Callers must not re-derive
-                        # this from the projected points: the perspective
-                        # transform foreshortens, so a drawn length and a
-                        # rectified length are not comparable.
                         "frac": round((stop - start) / max(1, length), 4),
                         "points": [[round(float(x), 1), round(float(y), 1)] for x, y in points]})
         return out
@@ -874,8 +1046,8 @@ class ChannelTracker:
 
         A tracker with NO actions at all still counts on the rising edge. The old
         rule required an action to accept the edge first, which meant a tracker
-        set up purely to *watch* the channel — draw it, see the crossings, watch
-        the number go up — reported a permanent zero while its plot filled with
+        set up purely to *watch* the channel , draw it, see the crossings, watch
+        the number go up , reported a permanent zero while its plot filled with
         markers. Counting is observation; only *firing a command* needs an action.
         """
         if not accepted:
@@ -903,6 +1075,12 @@ class ChannelTracker:
         accepted = gate.detect_edge(active) if gate else None
         if accepted:
             self._last_edge, self._last_edge_at = accepted, time.time()
+            # PHASE 1: a line tracker has ONE gate, so it must say so. Leaving
+            # `_last_edge_gate` as None made `_gate_is_lit` treat the pulse as
+            # "no gate named" and light EVERY gate of the tracker -- which, once
+            # the clock bug below was also fixed, would latch green forever
+            # instead of for one flash.
+            self._last_edge_gate = gate.name
             if self._counts_detection(accepted):
                 self._count += 1
         self._prev_active = active
@@ -931,10 +1109,12 @@ class ChannelTracker:
         self._emitted.append(key)
         return detected, item["id"]
 
-    def _evaluate_array(self, gray, frame_idx, timestamp, scene=None):
-        # Geometry comes from the scene (unfiltered) frame; the profile is read
-        # through the filtered one, because that is the view being measured.
-        geometry = self._channel_corners(scene if scene is not None else gray)
+    def _evaluate_array(self, gray, frame_idx, timestamp):
+        # P7B: geometry and profile both come from the one frame the operator is
+        # looking at. This used to take a second, unfiltered `scene` image, so
+        # the outline was measured on different pixels from the profile drawn
+        # beside it.
+        geometry = self._channel_corners(gray)
         if not geometry: return TrackerResult(self.name, timestamp, frame_idx, count=self._count)
         # P25: the detection signal is the MEAN GREY of the rectified strip --
         # the same trace the plot draws, against the same threshold the operator
@@ -1067,30 +1247,15 @@ class ChannelTracker:
         """
         gray = frame_bgr if frame_bgr.ndim == 2 else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         if self.type == "array":
-            return self._evaluate_array(gray, frame_idx, timestamp,
-                                        scene=self._scene_frame(gray))
+            # P7B: no separate `scene` frame. `_scene_frame` used to fetch the
+            # pre-filter image here, justified by a comment saying the outline
+            # moved when the operator toggled log transform or a histogram
+            # mask. That was fixed long ago and the comment outlived it, so
+            # every array tracker paid a global lookup plus a cvtColor to be
+            # handed an image it then measured against a different one than the
+            # operator is looking at.
+            return self._evaluate_array(gray, frame_idx, timestamp)
         return self._evaluate_gate(gray, frame_idx, timestamp)
-
-    @staticmethod
-    def _scene_frame(gray_frame):
-        """The unfiltered frame, as grey, for geometry.
-
-        Wall detection is measurement, not display: it must describe the channel
-        as the microscope sees it. Running it on the post-filter frame made the
-        channel outline move whenever the operator toggled log transform or a
-        histogram mask, because those change the very pixels being thresholded.
-
-        The raw frame is fetched by shape only; the stored copy is BGR, so it
-        still needs its own conversion — but that is once per array tracker, not
-        once per tracker per frame.
-        """
-        from .state import get_raw_frame
-        raw = get_raw_frame()
-        if raw is None or raw.shape[:2] != gray_frame.shape[:2]:
-            return gray_frame
-        if raw.ndim == 3:
-            return cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
-        return raw
 
     def _append_sample(self, intensity, edge):
         """Append one observation and advance the monotonic sample counter.
@@ -1155,7 +1320,7 @@ class ChannelTracker:
             data["droplet_edges"] = self._edges
             # How many times the channel has actually been re-detected. Exposed
             # so a check can assert the expensive part is NOT running per frame
-            # and NOT re-running on a settings save — both of which happened.
+            # and NOT re-running on a settings save , both of which happened.
             data["wall_detections"] = self._wall_detections
         return data
 
@@ -1235,15 +1400,21 @@ class TrackerEngine:
         # Convert the frame to grey ONCE per frame, here, rather than inside
         # each tracker's evaluate(). With two trackers that was two identical
         # full-frame cvtColor calls, and profiling put 0.268 s of 0.381 s in
-        # cvtColor — it was the single largest cost in the whole engine, larger
+        # cvtColor , it was the single largest cost in the whole engine, larger
         # than any measurement. Every tracker reads the same pixels, so the
         # conversion is pure duplicated work.
+        t_gray = time.perf_counter()
         gray = frame_bgr if getattr(frame_bgr, "ndim", 0) == 2 else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        timings.record("Tracking", "to_gray", (time.perf_counter() - t_gray) * 1000.0)
         with self._lock:
             for tracker in self.trackers.values():
                 if tracker.enabled:
+                    # Per-tracker rows, so a slow tracker is named rather than
+                    # hidden inside one engine-wide number.
+                    t_t = time.perf_counter()
                     try: results.append(tracker.evaluate(gray, timestamp=now, px_um=px_um))
                     except Exception as exc: print(f"[TRACKERS] {tracker.name} error: {exc}", flush=True)
+                    timings.record("Tracking", tracker.name, (time.perf_counter() - t_t) * 1000.0)
         return results
     def intensity_history(self, name, max_len=200):
         tracker = self.trackers.get(name)
@@ -1269,7 +1440,7 @@ class TrackerEngine:
                 # Carry the wall cache across a reload. Every settings save goes
                 # through PUT /api/trackers -> here, and rebuilding the tracker
                 # used to discard the cache, so the channel was re-detected from
-                # one arbitrary frame on every threshold/edge/save — the
+                # one arbitrary frame on every threshold/edge/save , the
                 # overlay jumped around each time. The cache is keyed on the gate
                 # geometry, so a save that does not move a gate is free; a save
                 # that DOES move one re-detects on its own.
@@ -1286,7 +1457,7 @@ class TrackerEngine:
                     # goes through PUT /api/trackers -> here, and rebuilding the
                     # tracker used to discard the cache, so the channel was
                     # re-detected from one arbitrary frame on every
-                    # threshold/edge/save — the overlay jumped around each time.
+                    # threshold/edge/save , the overlay jumped around each time.
                     # The cache is keyed on the gate geometry, so a save that
                     # does not move a gate is free; a save that DOES move one
                     # re-detects on its own.
@@ -1303,7 +1474,7 @@ class TrackerEngine:
                     gray=None) -> list[str]:
         """Drop the cached wall geometry so the next frame re-detects it.
 
-        The channel is static for a run, so nothing else should trigger this —
+        The channel is static for a run, so nothing else should trigger this:
         but the stage drifts sub-pixel over a long session, and a recalibrate is
         the honest way to refresh it. The gates are re-derived from the detected
         channel on every frame (_adopt_channel_corners), so this needs no

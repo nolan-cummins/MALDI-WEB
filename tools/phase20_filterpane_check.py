@@ -223,6 +223,32 @@ def main():
                 const c = h.querySelector('.fc-collapse');
                 return !!c && !!h.querySelector('.filter-gear')
                     && c.nextElementSibling.classList.contains('filter-gear'); }"""))
+        # Collapsing must fold away the WHOLE card body. .fc-params holds the
+        # inputs, but the threshold card's Otsu row and the histogram-mask
+        # card's plot are SIBLINGS of it, so hiding .fc-params alone left the
+        # histogram on screen and the card still looked open.
+        page.click('.filter-card[data-name="histogram_mask"] .fc-collapse')
+        page.wait_for_timeout(400)
+        hist_hidden = page.evaluate("""() => {
+            const card = document.querySelector('.filter-card[data-name="histogram_mask"]');
+            const plot = card.querySelector('.fc-plot');
+            const params = card.querySelector('.fc-params');
+            return {plot: !plot || plot.offsetHeight === 0,
+                    params: !params || params.offsetHeight === 0,
+                    card: card.offsetHeight}; }""")
+        check("collapsing the histogram card hides the plot too",
+              hist_hidden["plot"] is True, str(hist_hidden))
+        check("collapsing the histogram card hides its params",
+              hist_hidden["params"] is True, str(hist_hidden))
+        check("a collapsed histogram card is shorter than an expanded one",
+              hist_hidden["card"] < 120, str(hist_hidden))
+        page.click('.filter-card[data-name="histogram_mask"] .fc-collapse')
+        page.wait_for_timeout(400)
+        check("the histogram comes back on re-expanding",
+              page.evaluate("""() => {
+                const p = document.querySelector(
+                  '.filter-card[data-name="histogram_mask"] .fc-plot');
+                return !!p && p.offsetHeight > 0; }"""))
         check("aria-expanded tracks the state",
               page.get_attribute('.filter-card[data-name="clahe"] .fc-collapse',
                                  "aria-expanded") == "false")

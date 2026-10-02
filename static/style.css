@@ -32,7 +32,7 @@ h1 { font-size: 1.3rem; }
    and the array gate rows, forcing them to wrap mid-control. */
 /* P12: the left column is sized to the stream, not to the leftover space. When
    the stream's height cap binds, the camera gets narrower and the right-hand
-   tab column takes up the slack — instead of the camera being centred in a
+   tab column takes up the slack , instead of the camera being centred in a
    column that is now too wide for it.
 
    The track width is the stream's own width for the height it is allowed, NOT
@@ -43,7 +43,7 @@ h1 { font-size: 1.3rem; }
    height budget makes it independent of every piece of text in the column. */
 #control-layout {
   display: grid;
-  /* P13: three tracks now — camera, splitter, control column. --cam-col is the
+  /* P13: three tracks now , camera, splitter, control column. --cam-col is the
      draggable width; until it is set it falls back to the aspect-ratio-derived
      value below, so the default layout is unchanged. The splitter track is
      14px but its visible bar is centred in it, so the grab area straddles the
@@ -126,7 +126,7 @@ h1 { font-size: 1.3rem; }
 /* P24: recording rows are a GRID, not a flex line.
    A flex row cannot align two label+control pairs: only `input` had a flex
    rule, so each `select` sized to its own content and the second pair drifted
-   to wherever the first happened to end — the "Preset ... Tune" gap in the
+   to wherever the first happened to end , the "Preset ... Tune" gap in the
    screenshot. Grid columns make both pairs start at the same x on every row. */
 .rec-row {
   display: grid; grid-template-columns: 116px minmax(0, 1fr);
@@ -172,14 +172,14 @@ h1 { font-size: 1.3rem; }
    This region held three overlapping grid definitions from earlier
    iterations, including one targeting a .stage-speed class the markup never
    emits. Only this one is live. The right-hand pane is ~400px, and nine columns
-   do not fit in it — that was measured, not guessed (the grid overflowed, the
+   do not fit in it , that was measured, not guessed (the grid overflowed, the
    axis column clipped to "V", and consecutive rows overlapped), so each axis is
    two aligned rows instead.
 
    The original complaint was that nothing lined up between X, Y and Z. That is
    fixed structurally: every label sits in the same grid column on both rows, so
    the axis name and all six inputs share an x across all three axes. Labels go
-   ABOVE their input — with the label beside it, each cell became as wide as its
+   ABOVE their input , with the label beside it, each cell became as wide as its
    own label ("Actual" vs "Move By" vs "Setpoint") and the inputs drifted by up
    to 300px, which is what the first measurement caught. */
 .stage-global {
@@ -192,7 +192,7 @@ h1 { font-size: 1.3rem; }
 .stage-axis { border-top: 1px solid #2a2a2a; padding: 7px 0; }
 .stage-axis:first-of-type { border-top: none; }
 /* P24: ONE row per axis, eight tracks: axis | Actual | Setpoint | jog | Steps |
-   Speed | Accel | actions. Move To and Move By are gone — Setpoint replaced Move
+   Speed | Accel | actions. Move To and Move By are gone , Setpoint replaced Move
    To, and Steps replaced Move By as the increment the -/+ buttons use. The
    previous version used a 2-row grid with sby/spd/acc pinned to row 2 columns
    2-4 and the jog spanning both rows, which only lined up because those
@@ -200,7 +200,7 @@ h1 { font-size: 1.3rem; }
 /* P24: seven tracks on row 1, actions on row 2 spanning the width.
    The previous eight-column single row had fixed minimums totalling 492px
    against a 494px pane, so BOTH `auto` tracks were crushed to 1px and the
-   Steps input rendered straight over the `+` button — clicking it did nothing.
+   Steps input rendered straight over the `+` button , clicking it did nothing.
    That is not fixable by tweaking a minimum: three numbers + a jog pair +
    three action buttons genuinely do not fit side by side here. Row 2 is
    right-aligned and full-width, so the buttons get real space. */
@@ -216,7 +216,7 @@ h1 { font-size: 1.3rem; }
     minmax(58px, .8fr);     /* Accel    */
 }
 /* P24: the pane's width comes from the DRAGGABLE camera column, not the window,
-   so a viewport media query is the wrong instrument — at a 1280px window the
+   so a viewport media query is the wrong instrument , at a 1280px window the
    column is ~360px while at 1800px it is ~490px, and the track minimums above
    total ~456px. A container query is what actually tracks it.
    Below 440px the seven tracks cannot coexist, so Speed and Accel drop to row 2
@@ -225,7 +225,7 @@ h1 { font-size: 1.3rem; }
 #stage-controls { container-type: inline-size; container-name: stagepane; }
 @container stagepane (max-width: 470px) {
   /* Row 1: axis | Actual | Setpoint | jog. Row 2: Steps | Speed | Accel.
-     Row 3: the action buttons. Three tracks, not five — seven items in row 1
+     Row 3: the action buttons. Three tracks, not five , seven items in row 1
      means grid auto-places the extras into implicit 1fr columns that collapse
      to 9px, which is exactly the "invisible Accel" symptom. Every item is now
      placed explicitly so nothing lands in an implicit track. */
@@ -274,7 +274,7 @@ h1 { font-size: 1.3rem; }
 .stage-actions {
   /* P24: row 3, NOT row 2. Speed and Accel are explicitly placed in row 2 by
      the container query, so an actions bar in row 2 was laid out on top of
-     them — the inputs measured 29px and were still invisible, because the
+     them , the inputs measured 29px and were still invisible, because the
      button bar was painting over them. It also previously declared
      flex-direction twice. */
   grid-row: 3; grid-column: 1 / -1; align-self: end;
@@ -487,6 +487,79 @@ details.collapsible > summary .collapsible-title { font-size: 0.95rem; color: #d
 .fc-on .fc-state { color: #6d6; }
 .dnd-item.dnd-on { border-left: 4px solid #2a5; }
 .dnd-item.dnd-off { border-left: 4px solid #555; opacity: 0.55; }
+
+/* Per-filter cost, right-aligned in the same row as the filter name. The row is
+   already display:flex, so margin-left:auto pushes the number to the far edge
+   without a second row. tabular-nums stops it jittering as digits change at
+   30 Hz , proportional digits make the whole list twitch on every tick. */
+.dnd-name { flex: 0 1 auto; }
+.dnd-ms {
+  margin-left: auto; padding-left: 8px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem; color: #8ab4d8; opacity: 0.9;
+}
+.dnd-item.dnd-off .dnd-ms { color: #6b6b7b; }
+
+/* A filter that cannot run at the active bit depth (Bilateral, Fast Nl Means
+   and Adaptive Thresh at 12-bit: OpenCV rejects 16-bit for all three). Dimmed
+   and non-interactive, with the reason stated in the card , never hidden, and
+   never merely unchecked, because both of those read as "off" rather than
+   "unavailable at this depth". */
+.filter-card.fc-unavailable { opacity: 0.5; }
+.filter-card.fc-unavailable .fc-enable { cursor: not-allowed; }
+.filter-card.fc-unavailable .fc-state { color: #e8a33d; }
+.fc-na-reason {
+  margin: 4px 0 6px; padding: 5px 7px; font-size: 0.72rem; line-height: 1.35;
+  color: #e8a33d; background: #2a2418; border: 1px solid #4a4028; border-radius: 3px;
+}
+
+/* Timings panel (Recording mini-pane). Read-only, monospaced, tabular so the
+   column does not shift as values update. */
+.tim-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 8px; margin-bottom: 3px;
+}
+.tim-fps {
+  font-family: ui-monospace, Consolas, monospace;
+  font-variant-numeric: tabular-nums; font-size: 0.85rem; color: #ddd;
+}
+.tim-table { width: 100%; border-collapse: collapse; font-size: 0.75rem; }
+.tim-table th {
+  text-align: left; font-weight: 500; color: #8a8a9a;
+  border-bottom: 1px solid #454555; padding: 2px 4px;
+}
+.tim-table th.num, .tim-table td.num { text-align: right; }
+.tim-table td { padding: 2px 4px; color: #ccc; }
+.tim-table td.num {
+  font-family: ui-monospace, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  /* tabular-nums only equalises glyph WIDTHS; a value crossing a digit-count
+     boundary (2.35 -> 159.09) still reflows the auto-layout table on every
+     30 Hz update, which is the "Processed save" column jitter. Reserving a
+     fixed ch budget keeps the column at one width regardless of magnitude. */
+  min-width: 8ch;
+}
+.tim-grouphdr td {
+  color: #7fb0d8 !important; font-weight: 600; letter-spacing: 0.04em;
+  padding-top: 7px !important; border-bottom: 1px solid #3a3a4a;
+}
+/* A roll-up covers the stages listed under it, so it is shown in a different
+   weight. Without this the region total and its own children read as peers. */
+.tim-row.rollup td { color: #fff; border-top: 1px solid #3a3a4a; }
+/* Not applicable to the current source: visible, dimmed, and carrying a
+   tooltip. Never hidden and never zeroed , see renderTimings(). */
+.tim-row.na td { color: #5c5c6b; opacity: 0.6; }
+/* Present but not running. The number is replaced by the word "off" so a
+   disabled stage cannot be read as still costing its last measured value. */
+.tim-row.off td { color: #6b6b7b; }
+.tim-row.off td.num { font-style: italic; }
+/* Sum and headroom close the table and are visually distinct from the stages
+   above them, so a derived figure is never read as a measurement. */
+.tim-row.tim-total td { border-top: 1px solid #3a3a4a; color: #fff; }
+.tim-row.tim-total td.num { font-weight: 600; }
+.tim-row.tim-total.warn td.num { color: #ffd27a; }
+#tim-stale { margin: 5px 0 0; font-size: 0.72rem; }
 .pump-row label, .pump-head { white-space: nowrap; }
 
 /* Filter cards + drag-drop */
@@ -503,7 +576,7 @@ details.collapsible > summary .collapsible-title { font-size: 0.95rem; color: #d
 .dnd-item.dragging { opacity: 0.4; }
 /* P13: explicit height. A canvas with only `width: 100%` keeps its intrinsic
    attribute aspect ratio, so the displayed height is a function of the
-   attribute height — which fitCanvas then rewrites. That feedback loop grows
+   attribute height , which fitCanvas then rewrites. That feedback loop grows
    the plot on every redraw. The size must come from CSS alone. */
 #hist-canvas { background: #111; border: 1px solid #333; border-radius: 4px; margin: 6px 0; width: 100%; height: 120px; }
 /* P24: the plot's slot inside the Histogram Mask card. It spans the card's full
@@ -590,7 +663,13 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 }
 .fc-collapse:hover { color: #fff; border-color: #4af; }
 .fc-collapse:focus-visible { outline: 1px solid #4af; outline-offset: 1px; }
-.filter-card.fc-collapsed .fc-params { display: none; }
+/* Collapsing folds away the WHOLE body of the card, not just the parameter
+   inputs. The threshold card's Otsu row and the histogram-mask card's plot are
+   siblings of .fc-params, so hiding .fc-params alone left them on screen and the
+   card still looked open. */
+.filter-card.fc-collapsed .fc-params,
+.filter-card.fc-collapsed .fc-plot,
+.filter-card.fc-collapsed .fc-otsu { display: none; }
 /* The scope switch is a full-width row so it reads as a property of the filter,
    not as another parameter value. */
 .fc-scope { display: flex; align-items: center; gap: 5px; margin-top: 5px;
@@ -644,7 +723,7 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 @media (max-width: 900px) {
   #control-layout { grid-template-columns: 1fr; }
   /* P24: with a single column the splitter is still a grid item, so it lands on
-     its own full-width row between the stacked panes — measured at 884x120px,
+     its own full-width row between the stacked panes , measured at 884x120px,
      a tall vertical line with nothing either side of it. It separates two
      SIDE-BY-SIDE panes; stacked, it separates nothing, so hide it. setCamCol()
      is also guarded in JS to ignore it while hidden. */
@@ -731,8 +810,8 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
    the title-bar element with the line count, so every error wiped the count and
    long messages were squeezed into a 22px-tall bar. */
 #mini-console-msg-row { padding: 0 6px 5px; }
-/* The row hides when there is no message. `:empty` never matches — the span is
-   always in the markup — so the state is keyed off the message being blank. */
+/* The row hides when there is no message. `:empty` never matches , the span is
+   always in the markup , so the state is keyed off the message being blank. */
 #mini-console-msg-row .msg:empty { display: none; }
 #mini-console-msg-row .msg { font-size: 0.72rem; }
 .mini-console-btn { width: 22px; height: 22px; padding: 0; }

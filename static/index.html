@@ -6,7 +6,7 @@
 <title>MALDI-WEB</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
-<!-- Phase 9: script editor. CodeMirror 5, vendored — JSON comes from the
+<!-- Phase 9: script editor. CodeMirror 5, vendored , JSON comes from the
      javascript mode (it registers application/json), lint supplies the
      red-underline gutter. Loaded before app.js so the editor can fall back to
      the plain textarea if any of it fails to load. -->
@@ -98,7 +98,6 @@
           </div>
           <canvas id="draw-canvas"></canvas>
           <div id="stream-overlay">
-            <span id="ov-fps">FPS: 0</span>
             <span id="ov-rec" class="ov-rec-dot" style="display:none"></span>
             <span id="ov-elapsed" style="display:none"></span>
           </div>
@@ -122,7 +121,7 @@
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-camera"/></svg>
               </button>
               <span class="cam-bar-sep" role="separator"></span>
-              <span id="transport-position" class="subtle nowrap" title="Frame / total · elapsed">—</span>
+              <span id="transport-position" class="subtle nowrap" title="Frame / total · elapsed">n/a</span>
               <span id="transport-status" class="subtle nowrap"></span>
               <select id="video-speed" aria-label="Playback speed" title="Playback speed">
                 <option value="0.25">0.25x</option>
@@ -165,31 +164,35 @@
               <button id="btn-restart-camera" class="btn btn-sm nowrap" title="Re-detect camera source">Refresh Camera</button>
             </div>
             <div class="cam-row" data-setting="exposure">
-              <label>Exposure</label>
-              <input type="range" min="1" max="1000" value="20" class="cam-slider">
-              <input type="number" class="cam-num" value="20">
-              <button class="btn btn-sm cam-apply">Apply</button>
+              <label>Exposure (ms)</label>
+              <!-- min/max are set from /api/camera/info (exposure_min/exposure_max)
+                   on load; the server caps the max at 33 ms (one 30 fps frame
+                   period). These static values are only the first-paint fallback.
+                   These four settings apply live as you drag -- no Apply button.
+                   Bit depth is the exception and keeps its own Apply below. -->
+              <input type="range" min="0.019" max="33" step="0.001" value="0.1" class="cam-slider">
+              <input type="number" min="0.019" max="33" step="0.001" value="0.1" class="cam-num">
             </div>
             <div class="cam-row" data-setting="gain">
-              <label>Gain</label>
-              <input type="range" min="0" max="100" value="0" class="cam-slider">
-              <input type="number" class="cam-num" value="0">
-              <button class="btn btn-sm cam-apply">Apply</button>
+              <label>Gain (%)</label>
+              <input type="range" min="0" max="100" step="0.1" value="0" class="cam-slider">
+              <input type="number" min="0" max="100" step="0.1" value="0" class="cam-num">
             </div>
             <div class="cam-row" data-setting="width">
               <label>Width</label>
               <input type="range" min="64" max="1936" step="2" value="1936" class="cam-slider">
               <input type="number" class="cam-num" value="1936">
-              <button class="btn btn-sm cam-apply">Apply</button>
             </div>
             <div class="cam-row" data-setting="height">
               <label>Height</label>
               <input type="range" min="64" max="1216" step="2" value="1216" class="cam-slider">
               <input type="number" class="cam-num" value="1216">
-              <button class="btn btn-sm cam-apply">Apply</button>
             </div>
             <div class="cam-row">
               <label>Bit Depth</label>
+              <!-- The one setting that cannot apply live: the pixel format has to
+                   be negotiated at Open(), so changing it restarts the camera.
+                   Hence this row keeps an Apply button while the four above do not. -->
               <select id="cam-bitdepth"><option value="8">8-bit</option><option value="12">12-bit</option></select>
               <button id="btn-bd-apply" class="btn btn-sm">Apply</button>
             </div>
@@ -222,7 +225,7 @@
                  (see mountHistogramInCard), so it sits directly under the Min/Max
                  inputs that own it. It used to be its own collapsible section
                  below the cards, with a +/- header, its own Min/Max spin boxes and
-                 an "Apply Range Mask" checkbox — three controls for one filter,
+                 an "Apply Range Mask" checkbox , three controls for one filter,
                  free to disagree with each other and with the card.
 
                  Nothing lives here: the card is rebuilt wholesale by
@@ -256,32 +259,31 @@
                 Ax <input id="trk-ax" type="number" /> Ay <input id="trk-ay" type="number" />
                 Bx <input id="trk-bx" type="number" /> By <input id="trk-by" type="number" />
                 <button id="btn-trk-fit-gate" class="btn btn-sm"
-                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only — a hand-placed gate (at the needle tip, say) is never moved unless you ask. The channel is detected once and held; only this button re-detects it.">Fit to walls</button>
+                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only , a hand-placed gate (at the needle tip, say) is never moved unless you ask. The channel is detected once and held; only this button re-detects it.">Fit to walls</button>
               </div>
               <div id="trk-array-fields" class="array-fields" hidden>
                 <div class="array-gate-row">
                   <span class="array-gate-tag">Start</span>
                   <span class="subtle">channel entrance (position 0)</span>
-                  <span class="coords" id="trk-start-a">—</span>
+                  <span class="coords" id="trk-start-a">n/a</span>
                   <button id="btn-trk-edit-start" class="btn btn-sm">Redraw</button>
                 </div>
                 <div class="array-gate-row">
                   <span class="array-gate-tag">End</span>
                   <span class="subtle">channel exit (position 1)</span>
-                  <span class="coords" id="trk-end-a">—</span>
+                  <span class="coords" id="trk-end-a">n/a</span>
                   <button id="btn-trk-edit-end" class="btn btn-sm">Redraw</button>
                 </div>
                 <div class="array-gate-row">
-                  <span class="subtle" style="flex:1" title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted — threshold, edge and save changes deliberately leave the geometry alone.">Held geometry</span>
+                  <span class="subtle" style="flex:1" title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Held geometry</span>
                   <button id="btn-trk-recalibrate" class="btn btn-sm"
-                    title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted — threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
+                    title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
                 </div>
               </div>
               <div class="gate-grid">
                 Threshold <input id="trk-thresh" type="number" value="128" />
                 <label><input type="checkbox" id="trk-inv" /> Inverted</label>
               </div>
-              <p class="hint subtle" id="trk-thresh-hint"></p>
               <h3>Edge Action</h3>
               <div class="gate-grid">
                 On <select id="trk-edge"><option>rising</option><option>falling</option><option>both</option></select>
@@ -358,6 +360,42 @@
               <button id="btn-stop-record" class="btn" disabled>Stop</button>
               <a id="btn-screenshot" class="btn" href="/api/screenshot" target="_blank">Screenshot</a>
             </div>
+          </fieldset>
+
+          <!-- Timings: a SECOND groupbox inside the Recording mini-pane, below
+               the Recording one , not nested inside it, and not a sibling of
+               the pane. Read-only: there are no controls here, so nothing in
+               this panel can perturb the numbers it displays.
+
+               Populated by renderTimings() in app.js at 30 Hz. Every value is
+               written with textContent into a pre-built row; the DOM is built
+               once and only the numbers change, because rebuilding a table at
+               30 Hz would make it unreadable and would fight the scroll
+               position. A row whose stage did not run says so in words, never
+               0.00 ms and never a decorative dash: "not applicable",
+               "off" and "idle" are three different facts. -->
+          <fieldset class="groupbox">
+            <legend>Timings</legend>
+            <div class="tim-head">
+              <!-- The source label lives here, NOT inside the <legend>. Every
+                   mini-pane fieldset is wrapped in a <details> by the
+                   collapsible pass in app.js, which moves the legend's CONTENT
+                   into the <summary> and drops the <legend> element , so a span
+                   declared inside the legend is destroyed with it. It was
+                   silently missing from the rendered page until a browser check
+                   looked for it; the API response and the server-side markup
+                   both still had it, which is exactly the gap source reading
+                   cannot close. -->
+              <span id="tim-source" class="subtle"></span>
+              <span id="tim-fps" class="tim-fps">n/a ms/frame</span>
+            </div>
+            <table class="tim-table">
+              <thead>
+                <tr><th>Stage</th><th class="num">ms</th><th class="num">max</th></tr>
+              </thead>
+              <tbody id="tim-groups"></tbody>
+            </table>
+            <p class="hint subtle" id="tim-stale"></p>
           </fieldset>
           </div><!-- /recording pane -->
 

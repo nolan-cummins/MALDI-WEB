@@ -13,7 +13,7 @@
     recordStatus: $("record-status"),
     btnRecord: $("btn-record"), btnStopRecord: $("btn-stop-record"),
     pumpControls: $("pump-controls"), stageControls: $("stage-controls"),
-    ovFps: $("ov-fps"), ovRec: $("ov-rec"), ovElapsed: $("ov-elapsed"),
+    ovRec: $("ov-rec"), ovElapsed: $("ov-elapsed"),
     camDevice: $("cam-device"), camStatus: $("cam-status"),
     recLocation: $("rec-location"), recFps: $("rec-fps"),
     scriptsList: $("scripts-list"), scriptName: $("script-name"),
@@ -32,7 +32,7 @@
 
   /* A canvas is a bitmap. The markup shipped fixed attributes (hist-canvas
      width="380") and CSS then stretched the element to fill the pane, so a
-     380px-wide image was being blown up to whatever the pane happened to be —
+     380px-wide image was being blown up to whatever the pane happened to be:
      visibly soft on a wide window, and the y-axis labels turned to mush. The
      backing store has to track the DISPLAYED size times the device pixel
      ratio, or there are not enough pixels to fill it.
@@ -71,7 +71,7 @@
   let filterOrder = [], filterAvail = [];
   // P13: last split cv2.THRESH_OTSU chose, from GET /api/filters.
   let otsuValue = null;
-  let trackersCache = [], selectedTracker = null;
+  let trackersCache = [], selectedTracker = null, openingTracker = false;
   // P20: the ROI the scope switches are measured against, and each filter card's
   // own collapse state. Both are view state, not server state.
   let currentRoi = null;
@@ -99,7 +99,7 @@
     return r.json();
   }
   // A settings dialog owns one fragment of config.json (one filter, one stage
-  // axis), so a save MERGES rather than replaces — otherwise saving one
+  // axis), so a save MERGES rather than replaces , otherwise saving one
   // filter's defaults would silently delete every other filter's.
   // The cache is refreshed on demand rather than only at boot: a save that
   // happens before the boot fetch resolves would otherwise merge into {} and
@@ -283,7 +283,7 @@
       $("stream-container").style.setProperty("--stream-aspect", `${frameDims.w} / ${frameDims.h}`);
       // The same ratio as a plain NUMBER, so CSS can multiply it by the
       // available height to size the column. The left grid track is fit-content,
-      // which means it tracks the widest child — and the FPS bar is a
+      // which means it tracks the widest child , and the FPS bar is a
       // normal-flow sibling whose text width changes as the digits change
       // ("85.8" -> "100.0"), which visibly resized the camera. Sizing the track
       // from the aspect ratio and the height budget makes the width independent
@@ -292,25 +292,33 @@
       // so a var set on #stream-container is invisible to its own parent grid.
       document.documentElement.style.setProperty("--stream-ar", frameDims.w / frameDims.h);
     }
-    // Show the rate the source is actually delivering, not the rate the file
-    // claims. When the backend cannot keep up the two differ, and the operator
-    // needs the real number to know the video is behind.
+    // The rate the source is ACTUALLY delivering, against the ceiling the
+    // camera can deliver at the current exposure, width and height. When the
+    // backend cannot keep up the two diverge, and that gap is the whole point,
+    // so it is shown as one "a / b" figure rather than a number that has to be
+    // compared against something on another part of the screen.
+    //
+    // The left number is the real capture rate (frames the loop actually pulled
+    // per second), NOT 1000/total_ms. The timings panel used to derive a "rate"
+    // that way, which is meaningless: total_ms includes the blocking wait for
+    // the next frame, so its reciprocal is not a rate at all. It reported 191
+    // fps on a camera doing 165.6.
     const measured = st.fps_measured || 0;
-    const nominal = st.fps_nominal || st.fps || 0;
-    const lagging = measured > 0 && nominal > 0 && measured < nominal * 0.95;
-    const shown = measured > 0 ? measured : (st.fps || 0);
+    const maxFps = st.fps_nominal || st.fps || 0;
+    const shown = measured > 0 ? measured : maxFps;
+    const lagging = measured > 0 && maxFps > 0 && measured < maxFps * 0.95;
     sourceFps = shown;
-    els.fpsVal.textContent = shown;
+    els.fpsVal.textContent = shown > 0
+      ? `${shown.toFixed(1)} / ${maxFps.toFixed(1)} fps` : "n/a";
     els.fpsVal.title = measured > 0
-      ? `measured ${measured.toFixed(1)} fps · source nominal ${nominal.toFixed(1)} fps`
+      ? `${measured.toFixed(1)} fps measured, against a ${maxFps.toFixed(1)} fps ceiling`
       : "measured fps unavailable";
     els.fpsVal.style.color = lagging ? "#ffd27a" : "";
     els.droppedVal.textContent = st.frames_dropped;
-    els.ovFps.textContent = `FPS: ${shown}${lagging ? ` / ${nominal}` : ""}`;
     els.recBadge.style.display = st.recording ? "inline" : "none";
     els.ovRec.style.display = st.recording ? "inline-block" : "none";
     // P21: Stop stays available while recording, and Record is blocked again as
-    // soon as a stop begins — the previous session is still being written.
+    // soon as a stop begins , the previous session is still being written.
     els.btnRecord.disabled = st.recording || st.record_draining;
     els.btnStopRecord.disabled = !st.recording;
     if (st.recording) {
@@ -319,11 +327,17 @@
       const s = (Date.now() - recStartedAt) / 1000;
       els.ovElapsed.style.display = "inline";
       els.ovElapsed.textContent = `Elapsed: ${s.toFixed(2)}s`;
-      // The backlog is the honest number: it is what the encoder has yet to
-      // write, and the old UI showed an "encoded" count that hid the queue.
-      els.recordStatus.textContent = st.record_backlog
-        ? `Encoding — ${st.record_backlog} frames queued`
-        : "Encoding — caught up";
+      // PHASE 1: the backlog is the honest number -- it is what the encoder has
+      // yet to write -- but it is also now the EARLY WARNING that matters. A
+      // non-zero `rec_raw_full` means frames are being REFUSED outright, which
+      // is real loss, so it is shown while it happens rather than only being
+      // discovered in the manifest after the fact.
+      const refused = (st.rec_raw_full || 0) + (st.rec_filt_full || 0);
+      els.recordStatus.textContent = refused
+        ? `Recording — ${refused} frames REFUSED at the recorder feed`
+        : st.record_backlog
+          ? `Encoding , ${st.record_backlog} frames queued`
+          : "Encoding , caught up";
     } else {
       els.btnRecord.classList.remove("btn-rec-active");
       recStartedAt = null;
@@ -411,7 +425,7 @@
     for (let i = 0; i < pressures.length; i++) {
       const sp = (setpoints && setpoints[i] != null) ? setpoints[i] : 0;
       const cur = els.pumpControls.querySelector(`.pump-current[data-idx="${i}"]`);
-      if (cur) cur.textContent = pressures[i] == null ? "—" : `${Number(pressures[i]).toFixed(2)} mBar`;
+      if (cur) cur.textContent = pressures[i] == null ? "n/a" : `${Number(pressures[i]).toFixed(2)} mBar`;
       const num = els.pumpControls.querySelector(`.pump-num[data-idx="${i}"]`);
       const sl = els.pumpControls.querySelector(`.pump-slider[data-idx="${i}"]`);
       // don't stomp a control the user is editing or has changed without feedback yet
@@ -420,33 +434,103 @@
     }
   }
 
-  // Camera Controls: slider ↔ number sync + Apply
+  // Camera Controls: slider <-> number sync, applied LIVE as you drag.
+//
+// Exposure, gain, width and height all apply to the running camera, so they no
+// longer need an Apply button: waiting for a click meant the displayed value and
+// the sensor disagreed until the operator noticed and pressed it. Requests are
+// debounced because a drag emits an `input` event per pixel of travel and each
+// one is a round trip that reconfigures the camera. Bit depth is the exception
+// and keeps its own Apply (see index.html): the pixel format is negotiated at
+// Open(), so it needs a restart rather than a live write.
+const CAM_LIVE_APPLY_MS = 45;
+const camTimers = {};
+// One shared reconciliation timer for every setting. See applyLive().
+let camInfoTimer = null;
+function scheduleCameraInfoRefresh() {
+  clearTimeout(camInfoTimer);
+  camInfoTimer = setTimeout(() => { camInfoTimer = null; loadCameraInfo(); }, 60);
+}
   document.querySelectorAll(".cam-row").forEach(row => {
     const slider = row.querySelector(".cam-slider"), num = row.querySelector(".cam-num");
     if (!slider || !num) return;  // non-slider rows (bit depth, restart)
-    slider.addEventListener("input", () => { num.value = slider.value; });
-    num.addEventListener("change", () => { slider.value = num.value; });
-    row.querySelector(".cam-apply").addEventListener("click", async () => {
-      const setting = row.dataset.setting;
+    const setting = row.dataset.setting;
+    if (!setting) return;
+
+    async function applyLive(value, {quiet = false} = {}) {
       try {
-        await api("POST", "/api/camera/settings", { [setting]: +num.value });
-        setMsg(els.camStatus, `${setting} = ${num.value} applied`, "ok");
-        setTimeout(() => setMsg(els.camStatus, ""), 2500);
+        await api("POST", "/api/camera/settings", { [setting]: +value });
+        if (!quiet) {
+          setMsg(els.camStatus, `${setting} = ${value} applied`, "ok");
+          setTimeout(() => setMsg(els.camStatus, ""), 1500);
+        }
+        // Re-read from the server rather than trusting the request: the camera
+        // clamps to its own limits, so the applied value can differ from what
+        // was asked. Echoing the request back is how the controls end up
+        // claiming a setting the sensor never took.
+        //
+        // NOT awaited. This is a reconciliation, not a precondition: awaiting it
+        // made every slider change two serial round trips, which is where the
+        // "~500ms" lag actually came from -- the debounce was only 120ms. The
+        // POST already returned, so the control has settled; this only corrects
+        // the displayed numbers if the camera clamped, and a later change
+        // supersedes it. Coalesced so a fast drag cannot stack requests.
+        scheduleCameraInfoRefresh();
       } catch (e) {
         setMsg(els.camStatus, e.message, "err");
         toast(`Camera ${setting}: ${e.message}`, "err");
       }
+    }
+
+    function schedule(value) {
+      // Trailing edge: only the last value of a drag is sent, and the pending
+      // timer is replaced rather than stacked, so a fast drag cannot queue
+      // hundreds of writes behind the operator's hand.
+      clearTimeout(camTimers[setting]);
+      camTimers[setting] = setTimeout(() => applyLive(value, {quiet: true}), CAM_LIVE_APPLY_MS);
+    }
+
+    slider.addEventListener("input", () => {
+      num.value = slider.value;
+      schedule(slider.value);
+    });
+    num.addEventListener("input", () => { slider.value = num.value; });
+    // `change` (blur/Enter) flushes immediately so a typed value is not left
+    // waiting on the debounce, and still reconciles from the server.
+    num.addEventListener("change", () => {
+      slider.value = num.value;
+      clearTimeout(camTimers[setting]);
+      applyLive(num.value);
     });
   });
 
-  async function loadCameraInfo() {
+  async function loadCameraInfo({ skip = null } = {}) {
     try {
       const d = await api("GET", "/api/camera/info");
-      els.camDevice.textContent = `— ${d.device}`;
-      const vals = { exposure: d.exposure, gain: d.gain };
+      els.camDevice.textContent = `${d.device || "no camera"}`;
+      const vals = { exposure: d.exposure, gain: d.gain, width: d.width, height: d.height };
+      // Bounds come from the device, not from constants in the markup: the
+      // exposure range is whatever this camera's ExposureTime node reports
+      // (19us..10s here). Hardcoding a range in the HTML meant the control
+      // could offer settings the sensor would refuse.
+      const bounds = {
+        exposure: [d.exposure_min, d.exposure_max],
+        gain: [0, 100],           // gain is a percentage, always 0-100
+      };
       document.querySelectorAll(".cam-row").forEach(row => {
         const s = row.dataset.setting;
-        if (vals[s] != null) {
+        if (bounds[s]) {
+          const [lo, hi] = bounds[s];
+          row.querySelectorAll(".cam-slider, .cam-num").forEach(el => {
+            if (lo != null) el.min = lo;
+            if (hi != null) el.max = hi;
+          });
+        }
+        // `skip` is the control the caller just wrote. Writing the server's value
+        // back into it is right when it CLAMPED the request, but wrong while the
+        // operator is still dragging: the poll would fight the thumb and the
+        // slider would snap back under their hand.
+        if (vals[s] != null && s !== skip) {
           row.querySelector(".cam-slider").value = vals[s];
           row.querySelector(".cam-num").value = vals[s];
         }
@@ -461,14 +545,14 @@
     if (stageBuilt) {
       // P24: update the live values in place. This branch used to look for a
       // [data-stage-pos] wrapper that the P24 rebuild removed, so after the
-      // first render NOTHING in the stage pane ever updated again — the values
+      // first render NOTHING in the stage pane ever updated again , the values
       // were frozen at whatever they were when the pane was built.
       for (const ax of ["x", "y", "z"]) {
         const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${ax}"]`);
         if (!wrap) continue;
         const actualElement = wrap.querySelector(`.stage-actual[data-stage-actual="${ax}"]`);
         if (actualElement) {
-          actualElement.textContent = stage[ax] == null ? "—" : Number(stage[ax]).toFixed(2);
+          actualElement.textContent = stage[ax] == null ? "n/a" : Number(stage[ax]).toFixed(2);
         }
         // The setpoint is the operator's input, so only write to it when they
         // are not editing it. Overwriting a field mid-keystroke is worse than
@@ -505,7 +589,7 @@
           <span class="stage-label ax-name">${ax.toUpperCase()}</span>
           <div class="stage-cell act"><span class="stage-tag">Actual</span>
             <span class="stage-actual" data-stage-actual="${ax}" role="status"
-              aria-label="${ax.toUpperCase()} actual position">${act || "—"}</span></div>
+              aria-label="${ax.toUpperCase()} actual position">${act || "n/a"}</span></div>
           <label class="stage-cell sp"><span class="stage-tag">Setpoint</span>
             <input type="number" class="stage-value desired st-setpoint" data-stage-desired="${ax}"
               value="${Number(stage.desired?.[ax] ?? 0).toFixed(2)}" step="any"
@@ -535,7 +619,7 @@
     els.stageControls.innerHTML = html;
     stageBuilt = true;
     // P24: the jog buttons read the Steps box AT CLICK TIME. They used to carry a
-    // data-d baked in when the row was rendered, so editing Steps did nothing —
+    // data-d baked in when the row was rendered, so editing Steps did nothing ,
     // the buttons still moved by the value the server last reported, which is
     // exactly the "there is no step size I can set" symptom.
     els.stageControls.querySelectorAll("[data-jog]").forEach(b =>
@@ -551,7 +635,7 @@
       }));
     els.stageControls.querySelectorAll("[data-zero]").forEach(b =>
       b.addEventListener("click", () => wsSend({ command: "stage_zero", axis: b.dataset.ax })));
-    // P24: Apply to all — push this axis's speed/accel to x, y and z. The
+    // P24: Apply to all , push this axis's speed/accel to x, y and z. The
     // stage is symmetric in the way that matters here (same mechanics, same
     // travel per unit), so a shared setting is the common case and setting the
     // three axes one at a time is the tedious one.
@@ -600,7 +684,7 @@
 
     // P24: ONE Apply does both jobs. There used to be a "Set" button (mine, not
     // yours) that only committed speed/accel and a separate Move To that only
-    // moved — so "type a target, press Apply, nothing happens" was the honest
+    // moved , so "type a target, press Apply, nothing happens" was the honest
     // result of pressing the wrong one of two same-sounding buttons. Setpoint
     // and Move To were the same value under two names anyway.
     els.stageControls.querySelectorAll(".st-apply").forEach(b =>
@@ -645,7 +729,7 @@
         if (step.value === "" || document.activeElement !== step) step.value = cfg.stepsize ?? 100;
         if (cfg.stepsize) stageStep = Number(cfg.stepsize);
         // P24: Setpoint is a normal editable input now, so do NOT clobber it on
-        // every state tick — the operator may be mid-edit, and overwriting a
+        // every state tick , the operator may be mid-edit, and overwriting a
         // half-typed 12. with 0 is the classic form-reset bug. Only fill it
         // while it is not focused AND it is empty.
         const sp = wrap.querySelector(".st-setpoint");
@@ -659,7 +743,7 @@
   // ── P21: recording ──────────────────────────────────────────
   // A recording is a folder with two videos. Stop is asynchronous on the server
   // (it drains the spool), so the Record button stays disabled until the drain
-  // finishes — starting a second session mid-write is how files used to mix.
+  // finishes , starting a second session mid-write is how files used to mix.
   const REC_FIELDS = {
     rec_enc: "encoder", rec_preset: "preset", rec_tune: "tune",
     rec_rc: "rate_control", rec_cq: "cq", rec_gop: "gop", rec_bf: "bframes",
@@ -699,7 +783,7 @@
       }
       if (!info.nvenc_available) {
         const n = $("rec-nvenc-note");
-        if (n) { n.textContent = "NVENC not available on this machine — it will not be used."; n.hidden = false; }
+        if (n) { n.textContent = "NVENC not available on this machine , it will not be used."; n.hidden = false; }
       }
     } catch (e) { /* the panel just keeps its markup defaults */ }
   }
@@ -732,14 +816,42 @@
     // finishing the frames already captured, and that takes real time.
     els.btnStopRecord.disabled = true;
     els.recordStatus.textContent = "Encoding captured frames…";
+    // (the poll below replaces this within 500 ms with the real remaining count)
     try {
       const r = await api("POST", "/api/record/stop", {});
-      const lost = Object.values(r.outputs || {}).reduce((a, s) => a + (s.dropped || 0), 0);
-      els.recordStatus.textContent = lost
-        ? `saved ${r.frames} frames — ${lost} DROPPED`
-        : `saved ${r.frames} frames, lossless`;
-      toast(lost ? `Saved ${r.frames} frames, ${lost} dropped`
-                 : `Saved ${r.frames} frames — no loss`, lost ? "err" : "ok");
+      // A failed recording must not read as "lossless". The server reports
+      // ok:false plus the encoder's own error when an output wrote nothing,
+      // which is exactly the case that used to produce zero-byte .mkv files
+      // while this line cheerfully claimed success.
+      if (r.ok === false || (r.failures && Object.keys(r.failures).length)) {
+        els.recordStatus.textContent = `FAILED — ${r.error || "no video written"}`;
+        toast(`Recording failed: ${r.error || "no video written"}`, "err");
+        return;
+      }
+      const lost = Object.values(r.outputs || {}).reduce((a, s) => a + (s.dropped || 0), 0)
+      // PHASE 1: `lost` counted ONLY the savers' own disk-cap drops, which never
+      // fire in practice. The frames actually lost are the ones the recorder
+      // FEED refused when it hit its byte bound, reported as `feeds_refused`.
+      // A session that refused 14257 of 19243 frames printed "no frames dropped"
+      // because this number was never consulted.
+      const refused = r.feeds_refused || 0;
+      const totalLost = lost + refused;
+      // "no loss" here means no frames DROPPED. Whether the pixels survived is a
+      // different question, answered per output by s.lossless: an nvenc
+      // processed.mkv drops no frames and is still lossy. Saying only "lossless"
+      // made a cq-19 HEVC file look like a science copy.
+      const lossy = Object.entries(r.outputs || {})
+        .filter(([, s]) => s.lossless === false).map(([n]) => n);
+      els.recordStatus.textContent = totalLost
+        ? `saved ${r.frames} frames , ${totalLost} DROPPED`
+             + (refused ? ` (${refused} refused at the recorder feed)` : "")
+        : `saved ${r.frames} frames, no frames dropped`
+           + (lossy.length ? ` (${lossy.join(", ")} lossy)` : ", bit-exact");
+      if (r.session) els.recordStatus.textContent += ` → ${r.session.split("\\").pop()}`;
+      toast(totalLost ? `Saved ${r.frames} frames, ${totalLost} dropped`
+                 : `Saved ${r.frames} frames , no frames dropped`
+                   + (lossy.length ? ` (${lossy.join(", ")} lossy)` : ""),
+           totalLost ? "err" : "ok");
     } catch (e) {
       els.recordStatus.textContent = `Stop failed: ${e.message}`;
       toast(`Stop: ${e.message}`, "err");
@@ -756,15 +868,24 @@
       els.btnRecord.textContent = draining ? "Encoding…" : "Record";
     }
     if (draining && els.recordStatus) {
+      // PHASE 1: this number is frames OUTSTANDING -- still in the recorder
+      // feeds or still in a spool waiting for ffmpeg -- not "captured frames",
+      // which is the opposite quantity and is what this label used to claim.
+      // It rises for a while after Stop for a real reason: the producers have
+      // stopped but the recording thread is still moving frames out of the
+      // feeds into the spools. Both numbers are shown so the direction is
+      // unambiguous.
+      const remaining = s.record_backlog || 0;
+      const captured = s.record_captured || 0;
       els.recordStatus.textContent =
-        `Encoding ${s.record_backlog || 0} captured frames…`;
+        `Encoding — ${remaining} frames remaining of ${captured} captured…`;
     }
   }
 
   // ── P9: script editor (CodeMirror over the existing textarea) ──
   // The <textarea> stays in the DOM as the fallback. If the vendored CodeMirror
   // assets fail to load, every get/set below still works and the Scripts tab
-  // stays usable — the editor is an enhancement, never a dependency.
+  // stays usable , the editor is an enhancement, never a dependency.
   let scriptCM = null;
   function initScriptEditor() {
     if (typeof CodeMirror === "undefined") return;
@@ -808,7 +929,7 @@
 
   // ── P9: lint (JSON syntax + unknown command names) ────────
   // Client-side only, for feedback while typing. The server stays the
-  // authority — PUT /api/scripts/{name} re-validates every command — so a
+  // authority , PUT /api/scripts/{name} re-validates every command , so a
   // linter miss can never let a bad script run.
   function levenshtein(a, b) {
     let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -879,7 +1000,7 @@
   }
 
   // Append a command example to the script. Inserting at a raw cursor position
-  // inside a JSON array is not safe — a cursor sitting just inside an element's
+  // inside a JSON array is not safe , a cursor sitting just inside an element's
   // closing brace would splice a second object in and break the document. The
   // array's own closing bracket is the one position that is always correct, so
   // that is where a palette click lands, and the cursor follows the new
@@ -963,7 +1084,7 @@
     els.scriptsList.querySelectorAll(".selected").forEach(x => x.classList.remove("selected"));
     els.scriptName.value = "";
     setScriptText("[]");
-    setMsg(els.scriptMsg, "New script — set a name and Save");
+    setMsg(els.scriptMsg, "New script , set a name and Save");
   });
 
   // Save parses what the EDITOR holds, not the textarea: with CodeMirror the
@@ -1017,6 +1138,15 @@
   });
 // ── filters (Qt parity: schema cards + drag-drop order) ──
   let filterDefs = [];
+  /* Full-scale value for the ACTIVE bit depth: 255 at 8-bit, 4095 at 12-bit.
+     Thresholds, profile values and plot axes are all in native units, so every
+     place that maps a grey level onto a pixel needs this rather than a hardcoded
+     255 , otherwise a 12-bit trace (0..4095) would be drawn squashed into the
+     bottom 6% of the plot and the threshold line would sit above the data. */
+  let fullScale = 255;
+
+  function setFullScale(depth) { fullScale = depth === 12 ? 4095 : 255; }
+
   async function loadFilters() {
     try {
       const d = await api("GET", "/api/filters");
@@ -1026,16 +1156,20 @@
       const prev = new Map(filterDefs.map(f => [f.name, f.collapsed]));
       filterDefs = d.filters.map(f => ({ ...f, collapsed: prev.get(f.name) || false }));
       filterOrder = d.order;
+      // Scale every plot and spin box to the depth the server is using. Done
+      // here because /api/filters is refetched after a depth change, so this is
+      // the one place that always sees the new value.
+      if (d.bit_depth) setFullScale(d.bit_depth);
       otsuValue = d.otsu_value ?? null;
       renderFilters();
     } catch (e) { console.warn(e); }
   }
 
-  /* P20: per-filter Global/ROI switch. It is greyed out — and forced to Global —
+  /* P20: per-filter Global/ROI switch. It is greyed out , and forced to Global ,
      when no ROI exists, because "apply to the ROI" with no ROI has no meaning
      and previously meant "the whole frame", silently. */
-  /* P20: single place the ROI is recorded. Three paths can change it — drawing
-     one, clearing it, and the server restoring a persisted one on startup — and
+  /* P20: single place the ROI is recorded. Three paths can change it , drawing
+     one, clearing it, and the server restoring a persisted one on startup , and
      each has to do the same three things: repaint the stream overlay, tell the
      scope switches whether they are live, and show the bounds. Setting
      `histRoi` alone (as the draw path used to) left every scope switch greyed
@@ -1049,7 +1183,7 @@
     // P20: clearing the ROI must also clear "roi" scope on the server. Left
     // alone, a filter kept claiming to be ROI-scoped while applying to the whole
     // frame, and then silently became ROI-scoped again the moment a new ROI was
-    // drawn — a behaviour change the operator never asked for and never saw.
+    // drawn , a behaviour change the operator never asked for and never saw.
     //
     // The local scope is updated FIRST and the cards are rendered once, after
     // the promises settle. Rendering before them (as this did) left every card
@@ -1075,7 +1209,7 @@
     const on = (f.scope || "global") === "roi";
     return `<label class="fparam fc-scope" title="${hasRoi
       ? "ROI: apply only inside the region set at the top of this panel"
-      : "Set an ROI first — until then this filter applies to the whole frame"}">
+      : "Set an ROI first , until then this filter applies to the whole frame"}">
       <input type="checkbox" class="fc-scope-box" data-f="${f.name}" ${on ? "checked" : ""}
         ${hasRoi ? "" : "disabled"}/> ROI only</label>`;
   }
@@ -1118,7 +1252,7 @@
   function paramInput(f, p) {
     const v = f.params[p.key];
     // A param may carry its own human label and tooltip; fall back to the raw
-    // key. "delta"/"threshold" are the schema's names, not the operator's — the
+    // key. "delta"/"threshold" are the schema's names, not the operator's , the
     // card says "Lag" and "Noise", and H3 exists to stop them being stripped
     // back to the bare keys.
     const lbl = p.label || p.key;
@@ -1163,11 +1297,11 @@
     // unambiguous which parameters the settings dialog is about; a single gear
     // for the whole pane made it look like one dialog covered every filter.
     // P20 adds two more per-card controls: a +/− collapse (its own dropdown,
-    // sitting beside the gear — NOT a replacement for the section dropdowns)
+    // sitting beside the gear , NOT a replacement for the section dropdowns)
     // and a Global/ROI scope switch.
-    els.filterCards.innerHTML = filterDefs.map(f => `<div class="filter-card ${f.enabled ? "fc-on" : "fc-off"} ${f.collapsed ? "fc-collapsed" : ""}" data-name="${f.name}">
-      <div class="fc-head"><label class="fc-head-main"><input type="checkbox" class="fc-enable" data-f="${f.name}" ${f.enabled ? "checked" : ""}/>
-        <strong>${f.label}</strong><span class="fc-state">${f.enabled ? "ON" : "OFF"}</span></label>
+    els.filterCards.innerHTML = filterDefs.map(f => `<div class="filter-card ${f.enabled ? "fc-on" : "fc-off"} ${f.collapsed ? "fc-collapsed" : ""} ${f.available === false ? "fc-unavailable" : ""}" data-name="${f.name}">
+      <div class="fc-head"><label class="fc-head-main"><input type="checkbox" class="fc-enable" data-f="${f.name}" ${f.enabled ? "checked" : ""} ${f.available === false ? "disabled" : ""}/>
+        <strong>${f.label}</strong><span class="fc-state">${f.available === false ? "n/a 12-bit" : (f.enabled ? "ON" : "OFF")}</span></label>
         <div class="fc-head-tools">
           <button type="button" class="fc-collapse" data-f="${f.name}"
             aria-expanded="${!f.collapsed}" aria-label="${f.collapsed ? "Expand" : "Collapse"} ${f.label}">${f.collapsed ? "+" : "−"}</button>
@@ -1175,6 +1309,7 @@
             title="${f.label} settings" aria-label="${f.label} settings">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-gear"/></svg></button>
         </div></div>
+      ${f.unavailable_reason ? `<p class="fc-na-reason">${f.unavailable_reason}</p>` : ""}
       <div class="fc-params" ${f.collapsed ? "hidden" : ""}>
         ${f.params_schema.map(p => paramInput(f, p)).join("")}
         ${scopeSwitch(f)}
@@ -1188,10 +1323,15 @@
     // change, which would destroy a canvas element and its bitmap on each redraw.
     // Re-parenting keeps the same node (and its event listeners) alive.
     mountHistogramInCard();
-    // Drag-drop order list
+    // Drag-drop order list. The right-hand span is the live per-filter cost,
+    // right-aligned in the same row (see updateFilterTimings). It is written by
+    // textContent only and never re-rendered: renderFilters() replaces this
+    // list's innerHTML wholesale, so rebuilding it at 30 Hz would destroy any
+    // drag in progress and make the row flicker. buildFilterOrderTimingSpans
+    // creates the spans; updateFilterTimings only fills them in.
     els.filterOrderUl.innerHTML = filterDefs.map(f =>
       `<li class="dnd-item ${f.enabled ? "dnd-on" : "dnd-off"}" draggable="true" data-f="${f.name}">
-        ${f.label}
+        <span class="dnd-name">${f.label}</span><span class="dnd-ms" data-ms-for="${f.name}">n/a</span>
       </li>`).join("");
     bindDnD();
     // Per-filter gear. Stop propagation so it never lands on the card's own
@@ -1206,13 +1346,13 @@
       cb.addEventListener("change", () => applyFilter(cb.dataset.f)));
     // P20: slider and number must not fight. `input` fires continuously while
     // dragging, so the pair is synced live but the filter is only re-applied on
-    // `change` (mouse-up) — one POST per drag instead of one per pixel.
+    // `change` (mouse-up) , one POST per drag instead of one per pixel.
     els.filterCards.querySelectorAll(".fc-thresh-slider, .fc-thresh-num").forEach(inp => {
       const card = inp.closest(".filter-card");
       // P24: apply WHILE dragging, not on release. The slider was only calling
       // applyFilter on `change`, which for a range input fires on mouse-up, so
       // the number tracked the drag but the view stayed frozen until you let
-      // go — the operator tunes a threshold by watching the picture change, so
+      // go , the operator tunes a threshold by watching the picture change, so
       // the picture has to move with the handle.
       //
       // Debounced, because a drag emits `input` per pixel: at 255 steps a
@@ -1235,7 +1375,7 @@
     els.filterCards.querySelectorAll("[data-p]:not(.fc-thresh-slider):not(.fc-thresh-num)")
       .forEach(inp => inp.addEventListener("change", () => applyFilter(inp.dataset.f)));
     // P20: the scope switch sends the same payload as any other param change, so
-    // it needs no endpoint of its own — the server just reads one more key.
+    // it needs no endpoint of its own , the server just reads one more key.
     els.filterCards.querySelectorAll(".fc-scope-box").forEach(cb =>
       cb.addEventListener("change", () => applyFilter(cb.dataset.f)));
     // P20: per-card collapse. State is local, not server-side: it is a view
@@ -1267,7 +1407,7 @@
         (inp.tagName === "SELECT" ? inp.value : +inp.value);
     });
     // P20: with no ROI the switch is disabled and MUST report "global", not the
-    // stored value — otherwise clearing the ROI would leave a filter claiming to
+    // stored value , otherwise clearing the ROI would leave a filter claiming to
     // be ROI-scoped while actually applying globally.
     const scope = currentRoi && card.querySelector(".fc-scope-box").checked ? "roi" : "global";
     try {
@@ -1315,7 +1455,7 @@
     if (!f || !f.name) return;
     const def = filterDefs.find(x => x.name === f.name);
     // P20: the server echoes scope back; keep it in step so a reload or a second
-    // browser sees the same state. `collapsed` is deliberately NOT touched —
+    // browser sees the same state. `collapsed` is deliberately NOT touched ,
     // it is local view state, not something the server owns.
     if (def) {
       def.enabled = f.enabled;
@@ -1338,7 +1478,7 @@
   }
 
   // P24: the histogram plot and the Histogram Mask card edit the same filter, so
-  // there is nothing left to mirror — the card is rendered straight from
+  // there is nothing left to mirror , the card is rendered straight from
   // `filterDefs` and the plot reads the card's live values (see histRange()).
   // A second set of Min/Max inputs used to sit under the plot, which meant two
   // controls for one filter and a silent way for them to disagree.
@@ -1373,11 +1513,20 @@
       els.trackersList.innerHTML = trackersCache.map(t =>
         `<li class="pane-item" data-name="${t.name}">
            <span style="color:${t.active ? "#0f0" : "#f33"}">●</span> ${t.name}${t.enabled ? "" : " (off)"}
-         </li>`).join("") || "<li class='pane-item'>none — click + Add</li>";
+         </li>`).join("") || "<li class='pane-item'>none , click + Add</li>";
       els.trackersList.onclick = (event) => {
         const item = event.target.closest(".pane-item[data-name]");
         if (item) openTracker(item.dataset.name);
       };
+      // The editor panels are hidden until a tracker is selected, and the
+      // array's Recalibrate button lives inside one of them. Without this the
+      // button is unreachable and silently does nothing. Restore the previous
+      // selection, or fall back to the first tracker.
+      if (!selectedTracker && trackersCache.length) {
+        openTracker(trackersCache[0].name);
+      } else if (selectedTracker) {
+        openTracker(selectedTracker);
+      }
       const sd = await api("GET", "/api/scripts");
       $("trk-script").innerHTML = sd.scripts.map(s => `<option>${s.name}</option>`).join("");
       redrawCanvas();
@@ -1406,11 +1555,13 @@
       const px = (v) => (Math.round(v * 10) / 10);
       const fmt = g => g && g.point_a && g.point_b
         ? `(${px(g.point_a[0])}, ${px(g.point_a[1])}) → (${px(g.point_b[0])}, ${px(g.point_b[1])})`
-        : "—";
+        : "not set";
       $("trk-start-a").textContent = fmt(t.start_gate);
       $("trk-end-a").textContent = fmt(t.end_gate);
       const g = t.start_gate || {};
-      $("trk-thresh").value = g.threshold != null ? g.threshold : 128;
+      // Fallback is half of the ACTIVE scale, not a literal 128, so a tracker
+      // with no stored threshold opens at mid-grey at either depth.
+      $("trk-thresh").value = g.threshold != null ? g.threshold : Math.round(fullScale / 2);
       $("trk-inv").checked = !!g.inverted;
     } else {
       const g = (t.gates && t.gates[0]) || {};
@@ -1418,7 +1569,7 @@
       $("trk-ay").value = (g.point_a || [0, 0])[1];
       $("trk-bx").value = (g.point_b || [0, 0])[0];
       $("trk-by").value = (g.point_b || [0, 0])[1];
-      $("trk-thresh").value = g.threshold != null ? g.threshold : 128;
+      $("trk-thresh").value = g.threshold != null ? g.threshold : Math.round(fullScale / 2);
       $("trk-inv").checked = !!g.inverted;
     }
     const a = (t.actions && t.actions[0]) || { edge: "rising", command: "", enabled: true };
@@ -1464,7 +1615,7 @@
     pendingArray = { name: nextTrackerName("Array"), start: null };
     if (!setInteractionState(ISTATE.GATE_DRAW)) return;
     canvas.style.cursor = "crosshair";
-    toast("Array: draw the START gate — a line across the channel entrance");
+    toast("Array: draw the START gate , a line across the channel entrance");
   }
 
   function newGate(a, b) {
@@ -1474,7 +1625,7 @@
 
   // The hand-drawn gates only say WHERE along the channel to look; the server
   // re-measures the channel and rewrites the gates to its edges. That stable
-  // anchor is the ROI, so every redraw has to send it — otherwise the server
+  // anchor is the ROI, so every redraw has to send it , otherwise the server
   // would keep re-deriving the ROI from gates it had already rewritten, and
   // the channel would drift a little further on each redraw.
   function gateMid(g) {
@@ -1606,15 +1757,15 @@ $("btn-tracker-save").addEventListener("click", async () => {
         toast(isArray ? "Channel re-detected; gates re-cropped to the walls"
                       : "Gate fitted to the channel walls", "ok");
       } else {
-        toast(isArray ? "Channel re-detected — no channel found to snap the gates to"
-                      : "No channel found — the gate was left exactly as drawn", "err");
+        toast(isArray ? "Channel re-detected , no channel found to snap the gates to"
+                      : "No channel found , the gate was left exactly as drawn", "err");
       }
     } catch (e) { toast(`Fit: ${e.message}`, "err"); }
   }
   $("btn-trk-recalibrate").addEventListener("click", fitToWalls);
   $("btn-trk-fit-gate").addEventListener("click", fitToWalls);
 
-  // P13: the "Auto" (Otsu) button is gone from the tracker — Otsu is a filter
+  // P13: the "Auto" (Otsu) button is gone from the tracker , Otsu is a filter
   // now (Filters ▸ Threshold), not a per-tracker action.
 
   $("btn-tracker-delete").addEventListener("click", async () => {
@@ -1642,6 +1793,19 @@ $("btn-tracker-save").addEventListener("click", async () => {
   });
 
   function openTracker(name) {
+    // Activating the mini-pane re-enters loadTrackers(), which restores the
+    // selection by calling back into here. The tab is already active by then, so
+    // this only recurses once, but the guard keeps it to exactly one pass.
+    if (openingTracker) return;
+    openingTracker = true;
+    try {
+      openTrackerInner(name);
+    } finally {
+      openingTracker = false;
+    }
+  }
+
+  function openTrackerInner(name) {
     const trackerTab = document.querySelector('.mini-tab[data-pane="trackers"]');
     if (trackerTab && !trackerTab.classList.contains("active")) trackerTab.click();
     selectedTracker = name;
@@ -1672,8 +1836,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       // mean grey, and a line gate plots grey. The array used to plot a 0..1
       // liquid fraction here, which no 0..255 threshold could be drawn against.
       ctx.strokeStyle = "#333"; ctx.fillStyle = "#777"; ctx.font = "10px monospace";
-      const axisTicks = [0, 128, 255];
-      const axisMax = 255;
+      // Axis ticks at 0 / half / full of the ACTIVE scale, so the labels read
+      // 0 / 128 / 255 at 8-bit and 0 / 2048 / 4095 at 12-bit.
+      const axisMax = fullScale;
+      const axisTicks = [0, Math.round(fullScale / 2), fullScale];
       const axisLabel = (v) => String(v);
       // P13: the labels sit in a 26px gutter on the left so they cannot collide
       // with the trace or the "start" marker, which both begin at x=0.
@@ -1692,7 +1858,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const xAt = (i) => GUT + (i / Math.max(h.length - 1, 1)) * plotW;
       ctx.strokeStyle = "#4af"; ctx.lineWidth = 1.5; ctx.beginPath();
       h.forEach((v, i) => {
-        const y = H - (Math.min(255, Math.max(0, v)) / 255) * H;
+        // fullScale, not a literal 255: at 12-bit the intensity history is
+        // 0..4095 and a hardcoded 255 would draw the whole trace flat on the
+        // floor of the plot.
+        const y = H - (Math.min(fullScale, Math.max(0, v)) / fullScale) * H;
         i === 0 ? ctx.moveTo(xAt(i), y) : ctx.lineTo(xAt(i), y);
       });
       ctx.stroke(); ctx.lineWidth = 1;
@@ -1706,7 +1875,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const selectedEdge = fired.size ? [...fired] : [];
       // draggable threshold line (live value of the form input)
       const th = +$("trk-thresh").value || 128;
-      const ty = InteractionState.yForThreshold(th, H, 255);
+      const ty = InteractionState.yForThreshold(th, H, fullScale);
       ctx.strokeStyle = "#c33"; ctx.setLineDash([4, 4]);
       ctx.beginPath(); ctx.moveTo(GUT, ty); ctx.lineTo(W, ty);
       ctx.stroke(); ctx.setLineDash([]);
@@ -1742,24 +1911,25 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // 1 = end gate), y = mean intensity. A passing droplet shows as a bump that
   // travels left-to-right, which is the "wave" the array type is for.
   function renderArraySpatial(ctx, W, H, t, selected, GUT) {
-    // Mean GREY per column, 0..255 — the signal the threshold actually cuts.
+    // Mean GREY per column on the ACTIVE scale (0..255 at 8-bit, 0..4095 at
+    // 12-bit) , the signal the threshold actually cuts.
     const profile = t.raw_profile || t.profile || [];
     // The threshold line is read from the input on EVERY frame, so dragging it
     // moves the line under the cursor. It used to be a hardcoded H/2 that no
     // edit could touch: the number moved, the plot did not.
-    const thVal = Math.max(0, Math.min(255, +$("trk-thresh").value || 0));
-    const th = H - (thVal / 255) * H;
+    const thVal = Math.max(0, Math.min(fullScale, +$("trk-thresh").value || 0));
+    const th = H - (thVal / fullScale) * H;
     if (!profile.length) {
       // The threshold line is drawn BEFORE this early return on purpose. A
       // threshold above the channel's grey range makes the channel vanish, and
-      // the old code returned first — so the handle vanished with it and the
+      // the old code returned first , so the handle vanished with it and the
       // drag looked dead exactly when it mattered most.
       ctx.strokeStyle = "#c33"; ctx.setLineDash([4, 4]);
       ctx.beginPath(); ctx.moveTo(GUT, th); ctx.lineTo(W, th); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = "#c33"; ctx.font = "9px monospace";
       ctx.fillText(`th ${Math.round(thVal)}`, GUT + 4, Math.max(9, th - 3));
-      $("trk-measurements").textContent = "No profile — check the gates span the channel";
+      $("trk-measurements").textContent = "No profile , check the gates span the channel";
       // The counter still applies: droplets counted before the channel was lost
       // are still droplets counted. Blanking it hid the run total exactly when
       // something had gone wrong and the operator most wants to see it.
@@ -1776,10 +1946,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     ctx.beginPath(); ctx.moveTo(W, H); ctx.lineTo(W, 0); ctx.stroke();
     ctx.fillStyle = "#2a6"; ctx.fillText("start", GUT + 3, 10); ctx.fillText("end", W - 22, 10);
 
-    // the trace, on the 0..255 grey scale
+    // the trace, on the active grey scale (0..255 at 8-bit, 0..4095 at 12-bit)
     ctx.strokeStyle = "#4af"; ctx.lineWidth = 1.5; ctx.beginPath();
     profile.forEach((v, i) => {
-      const y = H - (Math.min(255, Math.max(0, v)) / 255) * H;
+      const y = H - (Math.min(fullScale, Math.max(0, v)) / fullScale) * H;
       i ? ctx.lineTo(xAt(i), y) : ctx.moveTo(xAt(i), y);
     });
     ctx.stroke(); ctx.lineWidth = 1;
@@ -1819,26 +1989,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // P13: the units are on the y-axis and the threshold is labelled on the
     // line itself, so repeating both here was pure noise.
     $("trk-measurements").textContent = `${profile.length} columns`;
-    // P13: the only genuinely diagnostic state is a channel that cannot be split
-    // at all. Everything else (threshold above or below the channel) is either
-    // working as configured or obvious on the plot, and the earlier prose here
-    // just restated it in words.
-    const curTh = +$("trk-thresh").value;
-    const hint = $("trk-thresh-hint");
-    if (hint) {
-      // reduce, not Math.min(...profile): a long channel would blow the stack.
-      let lo = Infinity, hi = -Infinity;
-      for (const v of profile) { if (v < lo) lo = v; if (v > hi) hi = v; }
-      const range = `Channel grey ${Math.round(lo)}–${Math.round(hi)}, threshold ${Math.round(curTh)}.`;
-      const bad = lo === hi ? "The channel is a flat grey — there is nothing to split."
-        : null;
-      hint.textContent = bad || "";
-      hint.title = range;
-      // P13: an empty <p> still owns its margin, so a blank hint left a gap in
-      // the layout. :empty is the only honest test — a whitespace-only string is
-      // not :empty, and that is the case a `hidden` toggle would miss.
-      hint.style.display = bad ? "" : "none";
-    }
+    // P7B: the #trk-thresh-hint line is gone, and nothing replaces it. It was
+    // filled only when the channel was a flat grey and set to "" otherwise, so
+    // it appeared and vanished with the 30 Hz profile tick and the panel visibly
+    // flinched. The panel keeps only the fields the operator acts on.
     $("trk-edge-counters").textContent = arrayCounters(t);
   }
 
@@ -1894,7 +2048,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       // plot's y<->value mapping is defined in CSS pixels.
       const { H } = cssSize(els.trkHistory);
       const y = (e.clientY - r.top) * H / r.height;
-      $("trk-thresh").value = InteractionState.thresholdFromY(y, H, 255);
+      // fullScale, so dragging on a 12-bit plot yields a 0..4095 value rather
+      // than a 0..255 one , the drag is the primary way a threshold is set, and
+      // a hardcoded 255 here would silently clamp every 12-bit threshold down.
+      $("trk-thresh").value = InteractionState.thresholdFromY(y, H, fullScale);
       renderTrackerPlot();
     };
     els.trkHistory.addEventListener("pointerdown", e => {
@@ -2212,7 +2369,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     }
     // The start gate stays on screen while the end gate is being drawn. It used
     // to vanish, leaving the operator with no reference for where the run began
-    // — the one thing they most need in order to place the exit correctly.
+    // , the one thing they most need in order to place the exit correctly.
     if (drawMode === ISTATE.GATE_DRAW && pendingArray && pendingArray.start) {
       const [sax, say] = drawPoint(pendingArray.start.point_a[0], pendingArray.start.point_a[1]);
       const [sbx, sby] = drawPoint(pendingArray.start.point_b[0], pendingArray.start.point_b[1]);
@@ -2245,7 +2402,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (gatePts.length === 2) {
         if (!InteractionState.isValidGateLine(gatePts[0], gatePts[1], MIN_GATE_LENGTH_PX)) {
           gatePts = [];
-          toast("Gate too short — click two separated points", "err");
+          toast("Gate too short , click two separated points", "err");
           return;
         }
         const [ax, ay] = canvasToFrame(...gatePts[0]);
@@ -2313,7 +2470,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
         try { await api("POST", "/api/histogram/roi", { roi: bounds }); setRoi(bounds); }
         catch (err) { toast(`ROI: ${err.message}`, "err"); }
       } else {
-        toast("ROI too small — drag a larger rectangle", "err");
+        toast("ROI too small , drag a larger rectangle", "err");
       }
       exitDrawMode();
     }
@@ -2466,6 +2623,248 @@ $("btn-tracker-save").addEventListener("click", async () => {
     } catch (e) {} finally { histPollInFlight = false; }
   }, 33);
 
+  // ── Timings panel ───────────────────────────────────────────
+  /* Read-only latency breakdown of the capture thread, polled at 30 Hz.
+     Deliberately has no controls: a diagnostic that can change what it measures
+     is not a diagnostic. The DOM is built once per source shape and only the
+     numbers are rewritten; rebuilding a table 30 times a second is unreadable
+     and would reset the scroll position on every tick.
+
+     "Did not run" is rendered as a word, never as 0.00 and never as a
+     decorative glyph. An em dash read as styling, so a row saying nothing
+     looked designed rather than saying nothing. renderTimings() names the
+     situation precisely (n/a, off, idle); this is the last-resort fallback. */
+  const DASH = "n/a";
+  const timBuilt = new Set(); // group names already laid out
+  const timRows = new Map();  // "group key" -> {msEl, maxEl, tr}
+  let timSig = "";            // shape of the table; drives the rebuild
+  // Data keys, which are also the group names the server records under. They
+  // are not all shown verbatim: "Publish" is the frame being handed to the
+  // display, the recorder and the trackers, which is what "Output" says to
+  // someone who did not write the bus.
+  const TIM_GROUPS = ["Capture", "Filters", "Tracking", "Publish", "Recording"];
+  const TIM_GROUP_LABEL = { Publish: "Output" };
+
+  function fmtMs(v) {
+    if (v === null || v === undefined) return DASH;
+    // Fixed two decimals at every magnitude. This used to drop to one decimal
+    // above 10 ms, so a value crossing that boundary changed width and the
+    // column visibly jittered as the numbers moved. A column of readings that
+    // line up can be scanned; one that reflows cannot.
+    return v.toFixed(2);
+  }
+
+  // The two closing rows. Kept as rows rather than a sentence above the table
+  // so the figures sit in the same column as everything they are derived from.
+  function buildSummaryRow(tb, key, label) {
+    const tr = document.createElement("tr");
+    tr.className = "tim-row tim-total";
+    const name = document.createElement("td");
+    name.textContent = label;
+    const ms = document.createElement("td");
+    ms.className = "num";
+    ms.textContent = DASH;
+    const mx = document.createElement("td");
+    mx.className = "num";
+    tr.append(name, ms, mx);
+    tr.dataset.timKey = key;
+    tb.appendChild(tr);
+    timRows.set("\0" + key, { tr, msEl: ms, maxEl: mx });
+  }
+
+  function buildTimRow(group, key, label) {
+    const tb = $("tim-groups");
+    const tr = document.createElement("tr");
+    tr.className = "tim-row";
+    const name = document.createElement("td");
+    name.textContent = label;
+    const ms = document.createElement("td");
+    ms.className = "num";
+    ms.textContent = DASH;
+    const mx = document.createElement("td");
+    mx.className = "num";
+    mx.textContent = DASH;
+    tr.append(name, ms, mx);
+    // Stable hook for tests and for the browser console. The key is the
+    // internal name, so a check can find the row for "histogram_mask" even
+    // though it is labelled "Histogram Mask" on screen, which also proves the
+    // label mapping is applied rather than leaking the identifier.
+    tr.dataset.timKey = group + ":" + key;
+    tb.appendChild(tr);
+    timRows.set(group + " " + key, { tr, msEl: ms, maxEl: mx });
+  }
+
+  function renderTimings(d) {
+    const tb = $("tim-groups");
+    if (!tb) return;
+    // Frame time only. The rate lives on the frame bar as "measured / ceiling",
+    // because that is the only place both numbers are visible together, and a
+    // "fps" derived here from 1/total_ms was meaningless: total_ms includes the
+    // blocking wait for the next frame, so its reciprocal is not a rate. It
+    // read 191 fps on a camera doing 165.6.
+    const fps = $("tim-fps");
+    if (fps) {
+      fps.textContent = d.total_ms > 0
+        ? `${d.total_ms.toFixed(2)} ms/frame`
+        : "n/a ms/frame";
+    }
+    const src = $("tim-source");
+    if (src) src.textContent = d.source === "video" ? "file source" : "live camera";
+
+    // The table is REBUILT whenever the set of rows changes, and only its text
+    // is updated when it does not.
+    //
+    // Appending rows as they first appeared was the ordering bug: a filter
+    // enabled for the first time was appended to the end of the tbody, so it
+    // rendered below Publish, under a group header that had nothing to do with
+    // it. The rows are nested (a Filters roll-up contains the per-filter rows),
+    // so the order is only correct if it is produced in a single pass over
+    // TIM_GROUPS. Rebuilding is a few dozen elements and happens only when the
+    // shape changes, not 30 times a second.
+    const sig = (d.rows || []).map(r => r.group + ":" + r.key).join("|");
+    if (sig !== timSig) {
+      timSig = sig;
+      tb.textContent = "";
+      timRows.clear();
+      for (const g of TIM_GROUPS) {
+        const rows = (d.rows || []).filter(r => r.group === g);
+        if (!rows.length) continue;
+        const head = document.createElement("tr");
+        head.className = "tim-grouphdr";
+        const th = document.createElement("td");
+        th.colSpan = 3; th.textContent = TIM_GROUP_LABEL[g] || g;
+        head.appendChild(th);
+        tb.appendChild(head);
+        for (const r of rows) buildTimRow(g, r.key, r.label);
+      }
+      buildSummaryRow(tb, "sum", "Sum");
+      buildSummaryRow(tb, "headroom", "Headroom");
+    }
+
+    for (const r of (d.rows || [])) {
+      const el = timRows.get(r.group + "\0" + r.key);
+      if (!el) continue;
+      // Four distinct states, because "not applicable" and "costless" are
+      // different facts and so are "not running" and "never started":
+      //   n/a   this stage cannot run on the current source at all
+      //   off   it applies, it ran, and it has stopped (a disabled filter)
+      //   idle  it applies and is enabled but has not run yet
+      //   <ms>  it is running
+      // Freezing the last number after a filter is disabled was the specific
+      // failure: it read as "this still costs 0.222 ms".
+      if (!r.applies) {
+        el.msEl.textContent = "n/a";
+        el.maxEl.textContent = "";
+      } else if (r.live === false) {
+        const idle = (r.ms === null || r.ms === undefined);
+        el.msEl.textContent = idle ? "idle" : "off";
+        el.maxEl.textContent = "";
+      } else {
+        el.msEl.textContent = fmtMs(r.ms);
+        el.maxEl.textContent = fmtMs(r.max);
+      }
+      el.tr.classList.toggle("off", r.applies && r.live === false);
+      el.tr.classList.toggle("na", !r.applies);
+      // The server's note is PREPENDED to the state, never replaced by it. This
+      // assignment used to be a plain overwrite of tr.title, which meant a row
+      // carrying a note (the two source rows) lost it the moment it went to
+      // "not running" - precisely the state where an operator is most likely to
+      // be asking what the row means.
+      const state = !r.applies ? "Not applicable to the current source"
+        : r.live === false ? "Not running" : "";
+      el.tr.title = r.note ? (state ? `${r.note} (${state})` : r.note) : state;
+    }
+
+    // Sum and headroom, as rows rather than as a sentence. A prose summary of
+    // the same three numbers was removed as too wordy, and a number whose
+    // decimal places shift with its magnitude is hard to read at a glance;
+    // fmtMs is fixed-width for the same reason.
+    //
+    // These two are a PAIR and are titled as one: sum + headroom is the frame
+    // interval. They used to disagree with that arithmetic by whatever the
+    // source row cost, because Sum included the file decode that Headroom
+    // excluded. An operator checking the numbers by hand got a different answer
+    // from the panel and had no way to tell which was wrong.
+    const EXCLUDES_SOURCE =
+      "Source capture and decode are excluded: they belong to the camera or " +
+      "file, not to the processing pipeline. Hover the Capture rows for why.";
+    const sumEl = timRows.get("\0sum");
+    if (sumEl) {
+      // `!= null`, NOT `> 0`. The capture thread's own work beyond the source
+      // is now genuinely near zero, so `> 0` rendered a real 0.00 measurement
+      // as "n/a" -- which says the pipeline is not applicable rather than that
+      // it costs nothing. Those are different facts and the panel's whole
+      // em-dash rule is about not conflating them.
+      sumEl.msEl.textContent = d.sum_ms != null ? fmtMs(d.sum_ms) : DASH;
+      sumEl.maxEl.textContent = "";
+      sumEl.tr.title = "All processing time this frame, excluding source " +
+        "capture and decode. Added to Headroom this is the frame interval. " +
+        EXCLUDES_SOURCE;
+    }
+    const hrEl = timRows.get("\0headroom");
+    if (hrEl) {
+      const ok = d.headroom_ms >= 0;
+      hrEl.msEl.textContent = d.allowance_ms > 0
+        ? (d.headroom_ms > 0 ? "+" : "") + fmtMs(d.headroom_ms) : DASH;
+      hrEl.maxEl.textContent = "";
+      hrEl.tr.classList.toggle("warn", !ok);
+      hrEl.tr.title = d.allowance_ms > 0
+        ? `Frame interval ${d.allowance_ms.toFixed(2)} ms minus Sum ` +
+          `${d.sum_ms.toFixed(2)} ms, so this is what is left before frames ` +
+          `start being dropped. ` + EXCLUDES_SOURCE
+        : "Source rate unknown";
+    }
+
+    const stale = $("tim-stale");
+    if (stale) stale.textContent = d.stale_s < 0 ? "Waiting for the first frame\u2026"
+      : d.stale_s > 2 ? `No new frames for ${d.stale_s.toFixed(1)} s` : "";
+  }
+
+  // Per-filter cost, right-aligned in each Filter Order row. textContent only ,
+  // see the comment at renderFilters() where these spans are created.
+  function updateFilterTimings(d) {
+    const rows = d.rows || [];
+    for (const r of rows) {
+      if (r.group !== "Filters") continue;
+      // The server keys ROI-scoped filters as "name (roi)"; the list row knows
+      // only the bare name, so match on the prefix. Global and ROI rows for the
+      // same filter are distinct rows in the panel, but the list has one row,
+      // so it shows whichever is currently costing more , the number the
+      // operator can act on.
+      const base = r.key.replace(/\s*\(roi\)$/, "");
+      const el = document.querySelector(`.dnd-ms[data-ms-for="${base}"]`);
+      if (!el) continue;
+      const enabled = filterDefs.find(f => f.name === base)?.enabled;
+      el.textContent = !enabled ? DASH : fmtMs(r.ms);
+    }
+  }
+
+  let timPollInFlight = false;
+  setInterval(async () => {
+    // Poll when EITHER the Timings panel OR the Filter Order list is on screen.
+    //
+    // This was gated on the Recording pane alone, which meant the per-filter
+    // costs in the Filter Order list only updated while the operator was looking
+    // at the Recording tab , i.e. exactly never, because the list is on the
+    // Filters tab. The numbers were frozen at an em-dash on the one screen they
+    // were built for. A browser check is what caught it; the API and the source
+    // both looked correct, since the endpoint and the strip logic were fine and
+    // only the GATE was wrong.
+    const rec = document.querySelector('.mini-pane[data-pane="recording"]');
+    const fil = document.querySelector('.mini-pane[data-pane="filters"]');
+    const recVisible = rec && rec.classList.contains("active");
+    const filVisible = fil && fil.classList.contains("active");
+    if (!recVisible && !filVisible) return;
+    if (timPollInFlight) return;   // never queue behind a slow poll
+    timPollInFlight = true;
+    try {
+      const d = await api("GET", "/api/timings");
+      if (recVisible) renderTimings(d);
+      if (filVisible) updateFilterTimings(d);
+    } catch (e) { /* server not up yet; the next tick retries */ }
+    finally { timPollInFlight = false; }
+  }, 33);
+
   // ── console ────────────────────────────────────────────────
   // /ws/console replays the last 250 entries on connect and then streams live,
   // so it is the single source of truth here. Fetching /api/logs as well would
@@ -2481,7 +2880,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   /* P15: the mini console is a SECOND VIEW of the same log stream, not a second
      stream. `addLogLine` writes to every registered feed, so there is still one
-     websocket and one `consoleState.entries` — a second connection would replay
+     websocket and one `consoleState.entries` , a second connection would replay
      the same 250 lines twice and double every filter/category decision. */
   const consoleFeeds = () => [...document.querySelectorAll(".console-feed")];
 
@@ -2605,7 +3004,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   /* P15: the runner is parameterised by input/status element so the floating
-     console reuses it verbatim. A second copy would drift — the two would end
+     console reuses it verbatim. A second copy would drift , the two would end
      up with different history and error handling, and the shared up/down recall
      would only work in one of them. */
   async function runConsoleCommand(inputEl, statusEl) {
@@ -2736,7 +3135,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     x = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - w - 8));
     // Clamp against the panel's OWN height, not a fixed 64px. The old constant
     // was enough to keep a collapsed title bar on screen, but it let an expanded
-    // panel hang off the bottom — measured at top 936 with a 300px height on a
+    // panel hang off the bottom , measured at top 936 with a 300px height on a
     // 1000px window, which put the resize grip at y=1227, off-screen and
     // therefore ungrabbable.
     y = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - h - 8));
@@ -3026,7 +3425,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function miniRender() {
     const panel = $("mini-console"), show = $("mini-console-show");
     // Position FIRST. miniPlace measures the show button to drop the panel
-    // beneath it, and miniRender hides that button — so placing afterwards
+    // beneath it, and miniRender hides that button , so placing afterwards
     // measured a hidden element (a 0x0 rect) and shoved the panel to 8,8.
     if (miniState.open) miniPlace();
     // While p is between 0 and 1 the WARP STACK is what is on screen, not the
@@ -3172,7 +3571,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     });
 
     // P19: resize from any of the four corners. Which corner was grabbed decides
-    // which corner stays PUT — grabbing the bottom-left moves the left and
+    // which corner stays PUT , grabbing the bottom-left moves the left and
     // bottom edges and leaves the top-right anchored, so the panel grows away
     // from the grabbed corner instead of always away from the bottom-right.
     // The single-grip version ignored the grab point entirely, so a
@@ -3258,7 +3657,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // ── P5: video transport ────────────────────────────────────
   // The transport mirrors real source state. It never infers "paused" from a
-  // missing frame — video_paused comes from the state payload, so a live camera
+  // missing frame , video_paused comes from the state payload, so a live camera
   // is never mistaken for a paused clip and vice versa.
   function setTransportIcon(id) {
     const btn = $("btn-video-toggle"), use = btn.querySelector("use");
@@ -3273,8 +3672,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const isVideo = lastSource.type === "video";
     // P24: the status line no longer repeats the bar. It used to read
     // "Paused · test.mkv" / "test.mkv · frame N", and every part of that is
-    // already on the bar — the pause button says Pause/Resume, and
-    // #transport-position carries the frame counter — which is what made the bar
+    // already on the bar , the pause button says Pause/Resume, and
+    // #transport-position carries the frame counter , which is what made the bar
     // wrap to two rows. It now carries only what the bar does NOT show: which
     // SOURCE is loaded, and whether the stream has no signal at all. That is the
     // information you need precisely when the bar looks normal and nothing is
@@ -3294,7 +3693,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const secs = (v) => `${Math.floor(v / 60)}:${String(Math.floor(v % 60)).padStart(2, "0")}`;
       pos.textContent = `${frame} / ${total} · ${secs(elapsed)}`;
     } else {
-      pos.textContent = "—";
+      pos.textContent = "n/a";
     }
     // The rate is a property of the clip, so reflect the server's value rather
     // than assuming 1x: a reload mid-clip at 2x must not show 1x.
@@ -3363,7 +3762,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     catch (e) { toast(`Camera: ${e.message}`, "err"); }
   });
 
-  /* P19: the camera bar. The overlay controls ARE the controls now — they were
+  /* P19: the camera bar. The overlay controls ARE the controls now , they were
      moved out of the Camera pane, ids and all, so there is one implementation
      rather than a bar delegating to a pane copy that could rot. What is left
      here is the bar's own behaviour: hover reveal and fullscreen. */
@@ -3412,7 +3811,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   $("btn-restart-all").addEventListener("click", async () => {
     try {
       const r = await api("POST", "/api/system/apply-config", {});
-      toast(`Devices restarted — camera: ${r.source}, pumps: ${r.pumps}, stage: ${r.stage}`, "ok");
+      toast(`Devices restarted , camera: ${r.source}, pumps: ${r.pumps}, stage: ${r.stage}`, "ok");
       refreshPumpRanges();
     } catch (e) { toast(`Restart: ${e.message}`, "err"); }
   });
@@ -3470,7 +3869,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // Ctrl-pan while a gate draw is armed. Deliberately does NOT go through
   // setInteractionState: the state machine only allows a draw to move to IDLE,
   // so requesting PAN from GATE_DRAW is refused and the override silently did
-  // nothing. Panning is a transient pointer gesture, not a mode — the armed
+  // nothing. Panning is a transient pointer gesture, not a mode , the armed
   // draw must survive it, which is the whole point of the override.
   function startPanOverride(e) {
     if (zoom <= 1) return;
@@ -3540,12 +3939,12 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const r = els.histCanvas.getBoundingClientRect();
     // Fraction across the element, straight to a 0..255 bin. Expressing it as a
     // fraction (rather than via the backing store) makes it dpr-independent for
-    // free — the old form cancelled out but read as if it did not.
+    // free , the old form cancelled out but read as if it did not.
     return Math.max(0, Math.min(255, Math.round((clientX - r.left) / r.width * 255)));
   }
   // P24: the Histogram Mask card is now the ONLY place hist_min/hist_max live.
   // The duplicate spin boxes and the "Apply Range Mask" checkbox that used to sit
-  // under the plot are gone — that checkbox was the same as the card's own enable
+  // under the plot are gone , that checkbox was the same as the card's own enable
   // box, and two controls writing one filter is how they end up disagreeing.
   // Values are resolved fresh each time because the card is re-rendered whenever
   // server state changes, so a cached number would go stale.
@@ -3618,16 +4017,51 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // /api/devices/refresh, which is exactly what btn-restart-all already does,
   // so the two buttons were the same action under two labels. The endpoint
   // stays (restart-all calls the same re-detection path server-side).
+  async function refreshCameraControlsAfterRestart() {
+    /* The restart returns as soon as the new thread is created; the camera is
+       still opening, so an immediate read would report the state of a camera
+       that is not up yet and the controls would flash stale values. Poll until
+       the device is streaming, then take the server's numbers (ms, percent) as
+       the truth. This is the path that used to leave the sliders showing the
+       pre-restart values while the camera ran at the post-restart ones. */
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 250));
+      try {
+        const d = await api("GET", "/api/camera/info");
+        await loadCameraInfo();
+        if (d.device === "streaming") return;
+      } catch (e) { /* not up yet; keep waiting */ }
+    }
+  }
+
+  /* Bit depth is a RESTART-scoped setting, not a live one: the camera has to be
+     reopened with the right pixel format, which is why this goes to
+     /api/camera/settings rather than the per-param live path. The server
+     rescale thresholds to the new scale and restarts the camera, so the reply
+     says which happened and the message reflects it , "applied" alone would be
+     a lie, because the live set_settings could never have taken effect. */
   $("btn-bd-apply").addEventListener("click", async () => {
     try {
-      await api("POST", "/api/camera/settings", { bit_depth: +$("cam-bitdepth").value });
-      toast(`Bit depth ${$("cam-bitdepth").value} applied`, "ok");
+      const depth = +$("cam-bitdepth").value;
+      const r = await api("POST", "/api/camera/settings", { bit_depth: depth });
+      if (r.restarted) {
+        toast(`Bit depth ${depth}-bit , camera reopened` +
+              (r.rescaled ? ", thresholds rescaled to the new range" : ""), "ok");
+        // The camera is briefly absent while it reopens, and the filter cards
+        // and plots now describe a different scale, so both are refetched.
+        loadFilters();
+        loadTrackers();
+        await refreshCameraControlsAfterRestart();
+      } else {
+        toast(`Bit depth ${depth}-bit applied`, "ok");
+      }
     } catch (e) { toast(`Bit depth: ${e.message}`, "err"); }
   });
   $("btn-restart-camera").addEventListener("click", async () => {
     try {
       const r = await api("POST", "/api/system/restart-camera");
       toast(`Camera source: ${r.source}`, "ok");
+      await refreshCameraControlsAfterRestart();
     } catch (e) { toast(`Restart: ${e.message}`, "err"); }
   });
 
@@ -3651,7 +4085,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // P12: a settings dialog sends only the fragment it owns (one filter, one
   // axis), so POST /api/config has to MERGE into the saved config rather than
-  // replace it — otherwise saving one filter would wipe the others' entries.
+  // replace it , otherwise saving one filter would wipe the others' entries.
   function deepMerge(target, patch) {
     for (const [k, v] of Object.entries(patch || {})) {
       if (v === undefined) continue;
@@ -3721,6 +4155,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
   loadCameraInfo();
   loadStageSettings();
   loadRecordings();
+  // The tracker editor stays hidden until a tracker is selected, and the array's
+  // Recalibrate button lives inside it. Loading the list at startup is what makes
+  // that button reachable at all.
+  loadTrackers();
   loadEncoderInfo();
   connect();
   connectTrackers();
