@@ -3,6 +3,10 @@
 `app/trackers.py`. Two tracker types, both drawn on the stream and evaluated
 every frame.
 
+Trackers belong to the server session: they are kept in memory and start empty
+after a restart (`trackers.json` is no longer read or written). A
+characterization run restores its own tracker from its `config.json`.
+
 ## Line gate
 
 A single line across the channel. When the mean grey along it crosses the

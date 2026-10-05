@@ -6,6 +6,38 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 
+def json_safe(obj):
+    """`obj` with every non-finite float replaced by None, for the browser.
+
+    Python's json writes NaN and Infinity as bare tokens, which are not JSON:
+    the browser's JSON.parse throws on the whole message. A pump or stage that
+    reads NaN until it is ready therefore froze every state update, including
+    the frame size the canvas needs to map clicks to frame pixels, so ROIs and
+    gates drawn in that window landed at the preview JPEG's scale (about half).
+    numpy scalars and arrays are converted too, since they are not JSON either.
+    """
+    if isinstance(obj, float):
+        return obj if obj == obj and obj not in (float("inf"), float("-inf")) else None
+    if isinstance(obj, dict):
+        return {k: json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if isinstance(obj, np.generic):
+        return json_safe(obj.item())
+    if isinstance(obj, np.ndarray):
+        return json_safe(obj.tolist())
+    return obj
+
+
+def dumps_strict(obj, **kw) -> str:
+    """json.dumps that always yields valid JSON (see json_safe). The common case
+    (nothing to fix) costs one ordinary dumps; the walk only runs on a miss."""
+    try:
+        return json.dumps(obj, allow_nan=False, **kw)
+    except (ValueError, TypeError):
+        return json.dumps(json_safe(obj), allow_nan=False, **kw)
+
+
 @dataclass
 class DeviceStatus:
     camera: str = "disconnected"
@@ -152,7 +184,7 @@ class AppState:
             "frame_w": self.frame_w,
             "frame_h": self.frame_h,
         }
-        return json.dumps(d)
+        return dumps_strict(d)
 
 
 class EventBus:

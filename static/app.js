@@ -194,7 +194,16 @@
     ws.onclose = () => { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 2000); };
     ws.onmessage = (ev) => {
       if (ev.data instanceof Blob) return;
-      try { updateUI(JSON.parse(ev.data)); } catch (e) {}
+      let st;
+      try { st = JSON.parse(ev.data); }
+      catch (e) {
+        // Said once, not swallowed: an unparseable state message used to be
+        // dropped silently, which left the frame size unknown and every ROI
+        // and gate mapped at the preview JPEG's scale.
+        if (!connect.warned) { connect.warned = true; console.warn("state message is not valid JSON", e); }
+        return;
+      }
+      try { updateUI(st); } catch (e) {}
     };
   }
 
@@ -2150,6 +2159,20 @@ $("btn-tracker-save").addEventListener("click", async () => {
     return { w: frameDims.w || img.naturalWidth || 1,
              h: frameDims.h || img.naturalHeight || 1 };
   }
+  // The JPEG is downscaled (to fit 960x600), so its natural size is NOT the
+  // frame's. streamDims() falls back to it only so the canvas has something to
+  // divide by; a click must never be converted with it, or the ROI or gate is
+  // stored at ~half its true position and every filter lands up-left of where
+  // it was drawn.
+  function frameKnown() { return frameDims.w > 0 && frameDims.h > 0; }
+  async function ensureFrameDims() {
+    if (frameKnown()) return true;
+    try {
+      const st = await api("GET", "/api/state");
+      if (st.frame_w && st.frame_h) { frameDims.w = st.frame_w; frameDims.h = st.frame_h; }
+    } catch (e) { /* no answer: the caller refuses the click */ }
+    return frameKnown();
+  }
 
   // P12: publish how much vertical space is NOT the stream, so the CSS cap on
   // #stream-container can be `calc(100vh - <that>)`. Measured rather than
@@ -2335,7 +2358,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const drawPoint = (x, y) => imageToViewport(x * dx, y * dy);
     // existing gates: red untriggered, green when triggered
     ctx.lineWidth = 2; ctx.font = "12px monospace";
-    trackersCache.forEach(t => {
+    // Stored geometry is in frame pixels; without the frame's size it would be
+    // drawn at the preview's scale, i.e. somewhere it is not.
+    (frameKnown() ? trackersCache : []).forEach(t => {
         const gates = t.type === "array"
           ? [["start", t.start_gate], ["end", t.end_gate]]
           : [["", (t.gates || [])[0]]];
@@ -2405,7 +2430,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
         }
       });
     // histogram ROI (yellow dashed)
-    if (histRoi) {
+    if (histRoi && frameKnown()) {
       const a = drawPoint(histRoi[0], histRoi[1]);
       const b = drawPoint(histRoi[2], histRoi[3]);
       ctx.strokeStyle = "#ff0"; ctx.setLineDash([6, 4]);
@@ -2453,6 +2478,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
         if (!InteractionState.isValidGateLine(gatePts[0], gatePts[1], MIN_GATE_LENGTH_PX)) {
           gatePts = [];
           toast("Gate too short , click two separated points", "err");
+          return;
+        }
+        if (!(await ensureFrameDims())) {
+          gatePts = [];
+          toast("No frame size from the server yet, draw the gate again in a moment", "err");
           return;
         }
         const [ax, ay] = canvasToFrame(...gatePts[0]);
@@ -2514,6 +2544,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     panDrag = null;
     if (drawMode === ISTATE.PAN) setInteractionState(null);
     if (drawMode === ISTATE.ROI_DRAW && roiDrag) {
+      if (!(await ensureFrameDims())) {
+        toast("No frame size from the server yet, draw the ROI again in a moment", "err");
+        exitDrawMode();
+        return;
+      }
       const bounds = InteractionState.rectBounds(canvasToFrame(...roiDrag.start),
                                                   canvasToFrame(...roiDrag.cur));
       if (InteractionState.isValidRect(bounds, MIN_ROI_FRAME_PX, MIN_ROI_FRAME_PX)) {
@@ -3885,6 +3920,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   function hitGate(x, y) {
+    if (!frameKnown()) return null;
     const [imageX, imageY] = viewportToImage(x, y);
     const d = streamDims();
     const { W, H } = viewSize();
@@ -4346,7 +4382,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     lhsUpdateButtons();
   }
 
-  function lhsApplyConfig(cfg) {
+  async function lhsApplyConfig(cfg) {
+    // The server re-created the run's tracker (trackers do not survive a
+    // restart); list it before selecting it.
+    if (cfg.tracker_restored) await loadTrackers();
     lhsSetRows(cfg.rows || []);
     lhs.polygon = cfg.polygon;
     lhs.points = (cfg.points || []).map(p => [p.P_w, p.P_o]);
@@ -4398,7 +4437,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // A reload mid-run: fetch the plan the server is executing.
     if (s.running && s.root && !lhs.points.length && !lhsAttaching) {
       lhsAttaching = true;
-      try { lhsApplyConfig(await api("POST", "/api/oneoffs/lhs/load", { path: s.root })); }
+      try { await lhsApplyConfig(await api("POST", "/api/oneoffs/lhs/load", { path: s.root })); }
       catch (e) {} finally { lhsAttaching = false; }
     }
     if (s.root && s.root === $("lhs-dir").value.trim() && s.total === lhs.points.length) {
@@ -4466,7 +4505,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       }
       if (!path) return;
       try {
-        lhsApplyConfig(await api("POST", "/api/oneoffs/lhs/load", { path }));
+        await lhsApplyConfig(await api("POST", "/api/oneoffs/lhs/load", { path }));
         toast(`Loaded: ${lhs.done.size}/${lhs.points.length} already recorded`, "ok");
       } catch (e) { toast(`Load config: ${e.message}`, "err"); }
     });

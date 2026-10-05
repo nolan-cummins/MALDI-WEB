@@ -16,7 +16,7 @@ import numpy as np
 from .state import (state, state_lock, bus, register_frame_queue, unregister_frame_queue,
                     broadcast_frame, get_raw16_frame, get_raw_frame,
                     register_frame_consumer, unregister_frame_consumer,
-                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset)
+                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset, dumps_strict)
 
 from .filters import (FilterPipeline, get_pipeline, NEEDS_8BIT, as_gray,
                       start_filter_thread, stop_filter_thread)
@@ -209,7 +209,9 @@ async def startup():
     _watchdog.register_device("pumps", expected_hz=5.0, on_state_change=_on_device_state)
     _watchdog.register_device("stage", expected_hz=5.0, on_state_change=_on_device_state)
     _watchdog.start_monitoring()
-    _load_trackers()
+    # Trackers are per server session: they are not loaded from (or saved to)
+    # trackers.json any more. A characterization run brings its own back from
+    # its config.json (see lhs_load).
     _roi_restore()          # P20: the ROI survives a restart
 
 def _on_device_state(name, new_state, message):
@@ -217,23 +219,6 @@ def _on_device_state(name, new_state, message):
         state.last_error = f"{name}: {new_state.value}: {message}"
     if _session_logger:
         _session_logger.log_event("watchdog", {"device": name, "state": new_state.value, "message": message})
-
-def _load_trackers():
-    path = ROOT / "trackers.json"
-    if path.is_file():
-        try:
-            with open(path) as f:
-                _tracker_engine.load_dict(json.load(f))
-            print(f"[trackers] Loaded {len(_tracker_engine.trackers)} tracker(s)")
-        except Exception as e:
-            print(f"[trackers] Load error: {e}")
-
-def _save_trackers():
-    path = ROOT / "trackers.json"
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(_tracker_engine.as_dict(), f, indent=2)
-    tmp.replace(path)
 
 @app.on_event("shutdown")
 async def shutdown():
@@ -1352,10 +1337,6 @@ async def put_trackers(data: dict):
     except Exception as e:
         raise HTTPException(400, f"Invalid tracker data: {e}")
     _tracker_engine.load_dict(trackers)
-    try:
-        await asyncio.to_thread(_save_trackers)
-    except Exception as e:
-        print(f"[trackers] save error: {e}", flush=True)
     return {"ok": True}
 
 @app.post("/api/trackers/{name}/reset")
@@ -1424,7 +1405,9 @@ async def trackers_ws(websocket: WebSocket):
             frames = _tracker_engine.telemetry(cursors)
             for frame in frames:
                 cursors[frame["name"]] = frame["total"]
-            await websocket.send_json({"seq": sequence, "trackers": frames})
+            # Strict JSON: a NaN in a measurement would make the browser drop
+            # the whole tick (JSON.parse rejects it), freezing the contours.
+            await websocket.send_text(dumps_strict({"seq": sequence, "trackers": frames}))
             await asyncio.sleep(1 / 30)
     except (WebSocketDisconnect, RuntimeError):
         pass
@@ -2254,6 +2237,21 @@ async def lhs_load(data: dict):
         root, cfg = lhs.load_config(str(data.get("path") or "").strip())
     except lhs.LhsError as exc:
         raise HTTPException(400, str(exc))
+    # Trackers only live for a server session, so after a restart the run's
+    # tracker is gone. config.json holds its full settings: put it back, so a
+    # resume measures with the same tracker it started with.
+    t = cfg.get("tracker") or {}
+    if t.get("name") and isinstance(t.get("settings"), dict):
+        with _tracker_engine._lock:
+            if _tracker_engine.get_tracker(t["name"]) is None:
+                try:
+                    restored = ChannelTracker.from_dict({**t["settings"], "name": t["name"]})
+                    _tracker_engine.add_tracker(restored)
+                    cfg["tracker_restored"] = True
+                    log_event("ONEOFFS", f"Restored tracker {t['name']!r} from {root / lhs.CONFIG_NAME}")
+                except Exception as exc:
+                    log_event("ONEOFFS", f"Could not restore tracker {t['name']!r}: {exc}",
+                              level="WARN")
     return cfg
 
 
@@ -2562,8 +2560,8 @@ async def websocket_endpoint(ws: WebSocket):
             await asyncio.sleep(0.1)
             try:
                 with state_lock:
-                    payload = state.to_json()
-                await ws.send_json(json.loads(payload))
+                    payload = state.to_json()      # strict JSON, see json_safe
+                await ws.send_text(payload)
             except Exception:
                 return
 

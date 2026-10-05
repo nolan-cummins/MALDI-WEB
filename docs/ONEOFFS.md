@@ -58,7 +58,9 @@ folder that already holds a run resumes it, but only if the corridor and the
 points match. A different plan is refused rather than mixed into the same
 folder. On load, a point marked done whose folder or `results.json` is missing
 is re-queued. Reloading the page mid-run re-attaches to the run, because the
-run lives on the server.
+run lives on the server. Trackers only last for one server session, so
+after a restart the run's tracker is gone; loading the config re-creates it
+from the settings saved in `config.json` and selects it.
 
 The folder and file pickers are native dialogs opened **on the server**,
 because the server writes the files. If no dialog is available (for example a

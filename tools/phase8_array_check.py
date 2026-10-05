@@ -89,7 +89,8 @@ def main():
           (REPO / "static" / "index.html").read_text())
     check("array spatial plot exists", "function renderArraySpatial" in src)
 
-    backup = (REPO / "trackers.json").read_text()
+    # Trackers are per server session now (no trackers.json): back up the live set.
+    backup = json.dumps(trackers())
     original = trackers()
     try:
         with sync_playwright() as pw:
@@ -223,7 +224,6 @@ def main():
             check("no page errors", not errs, str(errs))
             br.close()
     finally:
-        (REPO / "trackers.json").write_text(backup)
         req("PUT", "/api/trackers", {"trackers": json.loads(backup)})
         print(f"restored trackers ({len(json.loads(backup))})")
     print(f"\n{_checks - len(_failed)}/{_checks} passed")
