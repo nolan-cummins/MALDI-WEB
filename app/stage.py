@@ -1,5 +1,16 @@
-"""Stage controller: real Arduino (pyserial) or sim fallback."""
+"""Stage controller: real Arduino (pyserial) or sim fallback.
+
+The Arduino firmware (maldi.ino) broadcasts `P:X:Y:Z:...` telemetry constantly
+(~4 Hz idle, ~30 Hz while moving). If the host never drains the RX side, the
+firmware's Serial buffer fills and printPositionUpdates() blocks inside loop(),
+which stops steppers[i]->run() AND stops incoming commands being read: the
+stage locks up and never moves again. So a reader thread is not optional -- it
+is what keeps the firmware's loop() alive.
+"""
 from __future__ import annotations
+
+import threading
+import time
 
 # pyserial is optional
 try:
@@ -20,9 +31,16 @@ class ArduinoController:
         self.x = 0.0
         self.y = 0.0
         self.z = 0.0
+        # The firmware's internal setpoints, kept in sync from P: telemetry.
+        self.target_x = 0.0
+        self.target_y = 0.0
+        self.target_z = 0.0
         self.settings: dict = {"x": {"speed": 1000, "accel": 500, "stepsize": 100},
                                "y": {"speed": 1000, "accel": 500, "stepsize": 100},
                                "z": {"speed": 1000, "accel": 500, "stepsize": 100}}
+        self._rx_thread: threading.Thread | None = None
+        self._running = False
+        self._pos_lock = threading.Lock()
 
     def _list_ports(self):
         if not _HAVE_SERIAL:
@@ -41,8 +59,8 @@ class ArduinoController:
         for port in ports:
             desc = (port.description or "").lower()
             vid = port.vid
-            pid = port.pid
-            if any(kw in desc for kw in ("arduino", "ch340", "cp210", "ftdi")) or vid == 0x2341:
+            if any(kw in desc for kw in ("arduino", "ch340", "cp210", "ftdi",
+                                         "usb serial device")) or vid == 0x2341:
                 self.port_name = port.device
                 break
         if not self.port_name:
@@ -57,45 +75,135 @@ class ArduinoController:
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
                 timeout=0.5,
+                write_timeout=0.5,
             )
+            # The desktop app asserted DTR explicitly; without it USB CDC
+            # adapters can appear open while never passing data.
+            self.ser.dtr = True
+            self.ser.rts = False
+            self.ser.reset_input_buffer()
             self.is_connected = True
             print(f"[Arduino] Connected on {self.port_name}")
-            import time
+            self._running = True
+            self._rx_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self._rx_thread.start()
             time.sleep(2)
             self._send("S\n")
             time.sleep(0.1)
-            self._send("L\n")
+            # Make sure the firmware's fallback speed/accel are sane: a C:/A:
+            # command without explicit values uses defaultSpeed/defaultAccel,
+            # and starting at 0 means motors refuse to step at all.
+            self._send("D:SPEED:1000\n")
+            self._send("D:ACCEL:500\n")
             return True
         except Exception as e:
             print(f"[Arduino] connect error: {e}")
             self.is_connected = False
             return False
 
+    def _read_loop(self):
+        """Drain the Arduino's telemetry stream.
+
+        Besides giving the UI real positions, this is what keeps the firmware
+        responsive: the P: broadcasts fill the USB buffer, and a full buffer
+        blocks the firmware's loop() -- motors stop, commands go unread.
+        """
+        while self._running and self.ser is not None:
+            try:
+                line = self.ser.readline()
+                if not line:
+                    continue
+                text = line.decode("utf-8", errors="ignore").strip()
+                if text.startswith("P:"):
+                    self._parse_position(text)
+            except Exception as e:
+                if self._running:
+                    print(f"[Arduino] read error: {e}")
+                break
+
+    def _parse_position(self, text: str):
+        # P:X:Y:Z:Xs:Ys:Zs:Xspd:Yspd:Zspd:Xacc:Yacc:Zacc:Timestamp
+        parts = text.split(":")
+        if len(parts) != 14:
+            return
+        try:
+            x, y, z = int(parts[1]), int(parts[2]), int(parts[3])
+            # parts[4..6] are the firmware's internal setpoints. They are the
+            # authoritative "desired" state: the desktop app synced its UI from
+            # them for exactly this reason. Without them a firmware stop (which
+            # snaps setpoints to current position) left the UI's Setpoint field
+            # showing a target the controller had already abandoned.
+            xs, ys, zs = int(parts[4]), int(parts[5]), int(parts[6])
+        except ValueError:
+            return
+        with self._pos_lock:
+            self.x, self.y, self.z = float(x), float(y), float(z)
+            self.target_x, self.target_y, self.target_z = float(xs), float(ys), float(zs)
+
+    def get_setpoints(self) -> tuple[float, float, float]:
+        """The firmware's internal setpoints (its authoritative desired state)."""
+        with self._pos_lock:
+            return self.target_x, self.target_y, self.target_z
+
     def _send(self, cmd: str):
         if self.ser and self.is_connected:
             try:
                 self.ser.write(cmd.encode("utf-8"))
+                # Small writes sit in the OS buffer on Windows; without an
+                # explicit flush the firmware may not see the command for a
+                # long time.
+                self.ser.flush()
             except Exception as e:
                 print(f"[Arduino] send error: {e}")
 
+    # The firmware labels its third axis 'A' (Protoneer shield A-axis), not 'Z'.
+    _FW_AXIS = {"x": "X", "y": "Y", "z": "A"}
+
     def move_abs(self, axis: str, value: float):
-        setattr(self, axis, float(value))
-        self._send(f"C:{int(self.x)}:{int(self.y)}:{int(self.z)}\n")
+        """Move ONE axis to an absolute setpoint.
+
+        Uses the firmware's per-axis 'A:axis:sp:spd:acc' command rather than
+        'C:x:y:z'. C: rewrites all three setpoints at once, and since our
+        x/y/z mirror the live actual position from telemetry, sending C: while
+        another axis was still in motion would command that axis to stop where
+        it currently was. A: touches only the commanded axis and carries the
+        axis's own speed/accel explicitly, so no firmware-default surprises.
+        """
+        value = float(value)
+        s = self.settings.get(axis, {})
+        speed = int(s.get("speed", 1000))
+        accel = int(s.get("accel", 500))
+        with self._pos_lock:
+            self.target_x = value if axis == "x" else self.target_x
+            self.target_y = value if axis == "y" else self.target_y
+            self.target_z = value if axis == "z" else self.target_z
+        self._send(f"A:{self._FW_AXIS[axis]}:{int(value)}:{speed}:{accel}\n")
 
     def move_rel(self, axis: str, delta: float):
-        cur = getattr(self, axis, 0.0)
-        self.move_abs(axis, cur + delta)
+        """Relative move is relative to the firmware's setpoint, not the actual.
+
+        While an axis is gliding, actual trails setpoint; using actual as the
+        base would pile up drift with every jog click.
+        """
+        with self._pos_lock:
+            target = {"x": self.target_x, "y": self.target_y, "z": self.target_z}[axis] + float(delta)
+        self.move_abs(axis, target)
 
     def get_position(self) -> tuple[float, float, float]:
-        return self.x, self.y, self.z
+        with self._pos_lock:
+            return self.x, self.y, self.z
 
     def zero(self, axis=None):
+        # Per-axis: command that axis to setpoint 0 (a move, not a re-origin).
+        # Bare zero (Zero All) is the firmware's "Z", which re-origins all axes.
+        # The firmware's Z handler zeroes ALL axes regardless of any axis token,
+        # so the per-axis form must not use it.
         if axis in ("x", "y", "z"):
-            setattr(self, axis, 0.0)
-            self._send(f"Z:{axis.upper()}\n")
+            self.move_abs(axis, 0.0)
         else:
-            self.x = self.y = self.z = 0.0
-            self._send("Z\n")
+            with self._pos_lock:
+                self.target_x = self.target_y = self.target_z = 0.0
+                self._send("Z\n")
 
     def jog_start(self, axis: str, direction: str):
         """Start continuous jog using per-axis speed/accel settings."""
@@ -106,7 +214,12 @@ class ArduinoController:
         self._send(f"A:{axis.upper()}:{val}:{speed}:{accel}\n")
 
     def set_settings(self, axis: str, speed: float = None, accel: float = None, stepsize: float = None):
-        """Update per-axis motion settings (speed/accel in µm/s counts, stepsize µm)."""
+        """Update per-axis motion settings and push speed/accel to the firmware.
+
+        The C: move command falls back to the firmware's defaultSpeed /
+        defaultAccel when no explicit values are given, so any settings change
+        must also update those defaults or the next move runs at stale speed.
+        """
         s = self.settings.setdefault(axis, {"speed": 1000, "accel": 500, "stepsize": 100})
         if speed is not None:
             s["speed"] = max(1, int(speed))
@@ -114,11 +227,21 @@ class ArduinoController:
             s["accel"] = max(1, int(accel))
         if stepsize is not None:
             s["stepsize"] = max(1, float(stepsize))
+        self._send(f"D:SPEED:{int(s['speed'])}\n")
+        self._send(f"D:ACCEL:{int(s['accel'])}\n")
 
     def jog_stop(self, axis: str):
-        self._send(f"D:SPEED:0\n")
+        """Halt motion.
+
+        The firmware's stop is 'S' (copy current position into setpoints). The
+        previous 'D:SPEED:0' did NOT stop anything -- it only changed the
+        default speed, so every later C: move ran at speed 0 and the stage
+        looked permanently dead until reboot.
+        """
+        self._send("S\n")
 
     def close(self):
+        self._running = False
         if self.ser and self.is_connected:
             try:
                 self.ser.close()

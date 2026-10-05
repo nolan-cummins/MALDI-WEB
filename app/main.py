@@ -720,6 +720,11 @@ async def get_stage():
     x, y, z = _stage.get_position()
     with state_lock:
         state.stage_x, state.stage_y, state.stage_z = x, y, z
+        # desired comes from the firmware's own setpoints (P: telemetry carries
+        # them), not a host-side echo: a firmware stop snaps its setpoints to
+        # the current position, and the UI must show that, not a stale target.
+        sx, sy, sz = _stage.get_setpoints()
+        state.stage_desired_x, state.stage_desired_y, state.stage_desired_z = sx, sy, sz
         desired = {axis: getattr(state, f"stage_desired_{axis}") for axis in ("x", "y", "z")}
         settings = state.stage_settings
     return {"x": x, "y": y, "z": z, "desired": desired, "settings": settings}
@@ -2756,6 +2761,8 @@ async def _update_device_state():
             with state_lock:
                 x, y, z = _stage.get_position()
                 state.stage_x, state.stage_y, state.stage_z = x, y, z
+                sx, sy, sz = _stage.get_setpoints()
+                state.stage_desired_x, state.stage_desired_y, state.stage_desired_z = sx, sy, sz
         _watchdog.heartbeat("pumps")
         _watchdog.heartbeat("stage")
         with state_lock:
