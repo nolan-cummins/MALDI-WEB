@@ -28,6 +28,8 @@ from typing import Awaitable, Callable
 
 import numpy as np
 
+from ..atomic import atomic_write, atomic_write_text
+
 PROGRAM = "lhs_spontaneous"
 SCHEMA = 1
 CONFIG_NAME = "config.json"
@@ -387,9 +389,7 @@ def _now_iso() -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, text)
 
 
 def new_config(root: Path, gen: dict, *, water_channel: int, oil_channel: int,
@@ -419,8 +419,8 @@ def save_config(root: Path, cfg: dict) -> None:
     few thousand rows that is milliseconds, and it keeps them consistent."""
     cfg["updated"] = _now_iso()
     _atomic_write(root / CONFIG_NAME, json.dumps(cfg, indent=2))
-    tmp = root / (POINTS_CSV + ".tmp")
-    with open(tmp, "w", newline="", encoding="utf-8") as f:
+
+    def write_csv(f):
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
         for p in cfg["points"]:
@@ -429,7 +429,8 @@ def save_config(root: Path, cfg: dict) -> None:
                 "i": p["i"], "P_w": p["P_w"], "P_o": p["P_o"], "done": int(bool(p["done"])),
                 "folder": p.get("folder") or "", "completed_at": p.get("completed_at") or "",
                 **{k: ("" if res.get(k) is None else res.get(k)) for k in CSV_FIELDS[6:]}})
-    tmp.replace(root / POINTS_CSV)
+
+    atomic_write(root / POINTS_CSV, write_csv, newline="")
 
 
 def load_config(path) -> tuple[Path, dict]:

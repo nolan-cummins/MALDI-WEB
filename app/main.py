@@ -22,6 +22,7 @@ from .filters import (FilterPipeline, get_pipeline, NEEDS_8BIT, as_gray,
                       start_filter_thread, stop_filter_thread)
 from .pumps import create_pump_controller
 from .stage import create_stage_controller
+from .atomic import atomic_write
 from .scripts import ScriptEngine, list_scripts, load_script, save_script, delete_script, ScriptError
 from .trackers import TrackerEngine, ChannelTracker
 from .datalogger import DataLogger
@@ -121,10 +122,7 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return base
 
 def _save_config(cfg: dict):
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    tmp.replace(CONFIG_PATH)
+    atomic_write(CONFIG_PATH, lambda f: json.dump(cfg, f, indent=2))
 
 def _apply_startup_defaults(cfg: dict) -> None:
     """Push the saved startup defaults for the non-camera panes into the live app.

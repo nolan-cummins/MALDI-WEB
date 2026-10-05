@@ -3,6 +3,7 @@ from __future__ import annotations
 import json, asyncio, time
 from pathlib import Path
 from typing import Any
+from .atomic import atomic_write
 from .commands import CommandError, execute_hardware_command, validate_command, validate_script
 from .logging_bus import log_event
 
@@ -150,10 +151,7 @@ def save_script(scripts_dir: Path, name: str, commands: list[dict]) -> None:
         raise ValueError(str(exc)) from exc
     scripts_dir.mkdir(parents=True, exist_ok=True)
     path = scripts_dir / f"{name}.json"
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(commands, f, indent=2)
-    tmp.replace(path)
+    atomic_write(path, lambda f: json.dump(commands, f, indent=2))
 
 
 def delete_script(scripts_dir: Path, name: str) -> None:
