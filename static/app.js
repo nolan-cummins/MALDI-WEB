@@ -1529,6 +1529,7 @@ function scheduleCameraInfoRefresh() {
       }
       const sd = await api("GET", "/api/scripts");
       $("trk-script").innerHTML = sd.scripts.map(s => `<option>${s.name}</option>`).join("");
+      lhsRefreshTrackers();
       redrawCanvas();
     } catch (e) { console.warn(e); }
   }
@@ -1719,6 +1720,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
         if (!g) continue;
         g.inverted = $("trk-inv").checked;
       }
+      // An array holds `inverted` at the TOP level and the server copies it
+      // over both gates (ChannelTracker.__post_init__). Writing only the gates
+      // meant the stale top-level false overwrote them on every PUT, so the
+      // checkbox appeared to do nothing.
+      if (t.type === "array") t.inverted = $("trk-inv").checked;
       if (!InteractionState.applyThreshold(t, $("trk-thresh").value)) return;
       t.enabled = $("trk-enabled").checked;
       try { await api("PUT", "/api/trackers", { trackers: trackersCache }); }
@@ -1962,7 +1968,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // This was one unconditional fillRect that only swapped the colour, so the
     // normal case highlighted the half that does NOT trigger. The shaded half
     // has to follow `inverted` in geometry, not only in hue.
-    const inverted = !!selected?.start_gate?.inverted;
+    const inverted = !!(selected?.inverted ?? selected?.start_gate?.inverted);
     ctx.fillStyle = inverted ? "rgba(80,140,255,.16)" : "rgba(255,190,80,.16)";
     ctx.fillRect(GUT, inverted ? th : 0, plotW, inverted ? H - th : th);
     ctx.strokeStyle = "#c33"; ctx.setLineDash([4, 4]);
@@ -1978,11 +1984,20 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // drawn" are the same object. Green because this is a detection; red is
     // already the gate lines on the canvas. Drawn on the trace at the threshold
     // line, which is exactly where the server found the crossing.
+    //
+    // Colour follows the Edge Action: the crossing the action fires on is
+    // green and the opposite one red ("both" makes every dot green). `rise` is
+    // the droplet's trailing edge -- the gate going active again, i.e. a
+    // "rising" edge -- and `fall` its leading edge, in either polarity.
+    const edgeSel = $("trk-edge").value;
     for (const e of (t.droplet_edges || [])) {
       if (!e || e.frac == null) continue;   // a frame with no profile reports none
       const x = xAt(e.frac * Math.max(0, profile.length - 1));
-      const y = H - (Math.min(255, Math.max(0, +e.y || 0)) / 255) * H;
-      ctx.fillStyle = "#0f0";
+      const y = H - (Math.min(fullScale, Math.max(0, +e.y || 0)) / fullScale) * H;
+      const hit = edgeSel === "both"
+        || (e.kind === "rise" && edgeSel === "rising")
+        || (e.kind === "fall" && edgeSel === "falling");
+      ctx.fillStyle = hit ? "#20e020" : "#e03030";
       ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
     }
 
@@ -2082,6 +2097,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("trk-window-value").textContent = `${plotWindowSeconds.toFixed(1)} s`;
     renderTrackerPlot();
   });
+  // The array plot colours its crossing dots by the selected edge, so a change
+  // must repaint at once rather than wait for the next telemetry tick (which
+  // never comes on a paused stream).
+  $("trk-edge")?.addEventListener("change", () => renderTrackerPlot());
 
   // ── stream draw layer: tracker gates + histogram ROI ─────
   // drawMode is the single interaction state (null = idle). Transitions are
@@ -4136,6 +4155,324 @@ $("btn-tracker-save").addEventListener("click", async () => {
     btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); });
     summary.appendChild(btn);
   });
+  // ── One-Offs: LHS Spontaneous Characterization ─────────────
+  // The corridor is entered as 4 rows of (P_w, P_o low, P_o high) -- 8
+  // vertices -- and the server fills it with N Latin Hypercube points
+  // (app/oneoffs/lhs_spontaneous.py). The run itself lives on the server, so
+  // this panel only edits the plan and polls GET /api/oneoffs/lhs/status; a
+  // page reload mid-run re-attaches to it instead of losing it.
+  const lhs = { polygon: null, points: [], seed: null, nn: null, n: 0,
+                done: new Set(), current: null, running: false, phase: "idle" };
+  const lhsInputs = () => [...document.querySelectorAll("#lhs-box .lhs-v")];
+
+  function lhsRows() {
+    const rows = [0, 1, 2, 3].map(() => ({}));
+    let ok = true;
+    for (const el of lhsInputs()) {
+      const v = el.value.trim() === "" ? NaN : Number(el.value);
+      el.classList.toggle("invalid", el.value.trim() !== "" && !Number.isFinite(v));
+      if (!Number.isFinite(v)) ok = false;
+      rows[+el.dataset.row][el.dataset.key] = v;
+    }
+    return ok ? rows : null;
+  }
+
+  function lhsSetRows(rows) {
+    for (const el of lhsInputs()) {
+      const r = rows[+el.dataset.row];
+      el.value = r && r[el.dataset.key] != null ? r[el.dataset.key] : "";
+    }
+  }
+
+  function lhsUpdateButtons() {
+    const rowsOk = !!lhsRows();
+    $("btn-lhs-generate").disabled = lhs.running || !rowsOk;
+    $("btn-lhs-record").disabled = lhs.running || !lhs.points.length
+      || !$("lhs-dir").value.trim() || !$("lhs-tracker").value;
+    $("btn-lhs-stop").disabled = !lhs.running;
+    // Nothing that defines the run may change while it is being recorded.
+    for (const el of [...lhsInputs(), $("lhs-n"), $("lhs-seed"), $("lhs-water"), $("lhs-oil"),
+                      $("lhs-tracker"), $("lhs-dir"), $("btn-lhs-dir"), $("lhs-duration"),
+                      $("lhs-settle"), $("lhs-fps"), $("btn-lhs-load")]) {
+      if (el) el.disabled = lhs.running;
+    }
+  }
+
+  function lhsInfo() {
+    if (!lhs.points.length) { $("lhs-gen-info").textContent = ""; return; }
+    const nn = lhs.nn != null ? ` · mean NN ${Number(lhs.nn).toFixed(2)} mBar` : "";
+    $("lhs-gen-info").textContent =
+      `${lhs.points.length} points${nn} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
+  }
+
+  // Round numbers for axis ticks: 1, 2 or 5 x 10^k.
+  function niceStep(span, target) {
+    const raw = span / Math.max(1, target);
+    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const f = raw / mag;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
+  }
+
+  function lhsDraw() {
+    const cv = $("lhs-plot");
+    if (!cv) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = cv.clientWidth || 380, cssH = cv.clientHeight || 300;
+    if (cv.width !== Math.round(cssW * dpr) || cv.height !== Math.round(cssH * dpr)) {
+      cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssH * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const L = 46, R = 10, T = 10, B = 34;
+    const pw = cssW - L - R, ph = cssH - T - B;
+    // The vertices being typed are drawn live, before Generate, so a typo is
+    // visible as a broken outline rather than as a 400 from the server.
+    const rows = lhsRows();
+    const poly = lhs.polygon || (rows ? [...rows].sort((a, b) => a.P_w - b.P_w)
+      .map(r => [r.P_w, r.P_o_low]).concat([...rows].sort((a, b) => b.P_w - a.P_w)
+      .map(r => [r.P_w, r.P_o_high])) : null);
+    const all = [...(poly || []), ...lhs.points];
+    ctx.font = "10px monospace";
+    if (!all.length) {
+      ctx.fillStyle = "#777";
+      ctx.fillText("Enter the 8 vertices to see the corridor", L, T + ph / 2);
+      return;
+    }
+    let x0 = Math.min(...all.map(p => p[0])), x1 = Math.max(...all.map(p => p[0]));
+    let y0 = Math.min(...all.map(p => p[1])), y1 = Math.max(...all.map(p => p[1]));
+    const padX = (x1 - x0 || 10) * 0.06, padY = (y1 - y0 || 10) * 0.06;
+    x0 -= padX; x1 += padX; y0 -= padY; y1 += padY;
+    const X = v => L + ((v - x0) / (x1 - x0)) * pw;
+    const Y = v => T + ph - ((v - y0) / (y1 - y0)) * ph;
+    // grid + ticks
+    ctx.strokeStyle = "#262626"; ctx.fillStyle = "#999"; ctx.lineWidth = 1;
+    const sx = niceStep(x1 - x0, 5), sy = niceStep(y1 - y0, 5);
+    ctx.textAlign = "center";
+    for (let v = Math.ceil(x0 / sx) * sx; v <= x1; v += sx) {
+      ctx.beginPath(); ctx.moveTo(X(v), T); ctx.lineTo(X(v), T + ph); ctx.stroke();
+      ctx.fillText(+v.toFixed(6), X(v), T + ph + 12);
+    }
+    ctx.textAlign = "right";
+    for (let v = Math.ceil(y0 / sy) * sy; v <= y1; v += sy) {
+      ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(L + pw, Y(v)); ctx.stroke();
+      ctx.fillText(+v.toFixed(6), L - 4, Y(v) + 3);
+    }
+    ctx.strokeStyle = "#555"; ctx.strokeRect(L, T, pw, ph);
+    ctx.fillStyle = "#bbb"; ctx.textAlign = "center";
+    ctx.fillText("P_water (mBar)", L + pw / 2, cssH - 6);
+    ctx.save(); ctx.translate(11, T + ph / 2); ctx.rotate(-Math.PI / 2);
+    ctx.fillText("P_oil (mBar)", 0, 0); ctx.restore();
+    ctx.textAlign = "left";
+    // corridor outline
+    if (poly) {
+      ctx.strokeStyle = "rgba(61,139,255,.7)"; ctx.fillStyle = "rgba(61,139,255,.08)";
+      ctx.beginPath();
+      poly.forEach((p, k) => (k ? ctx.lineTo(X(p[0]), Y(p[1])) : ctx.moveTo(X(p[0]), Y(p[1]))));
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    // LHS points: red pending, green recorded
+    const r = lhs.points.length > 2000 ? 1.4 : lhs.points.length > 400 ? 2 : 3;
+    lhs.points.forEach((p, i) => {
+      ctx.fillStyle = lhs.done.has(i) ? "#20e020" : "#e03030";
+      ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), r, 0, Math.PI * 2); ctx.fill();
+    });
+    // vertices on top, in blue
+    if (poly) {
+      ctx.fillStyle = "#3d8bff";
+      for (const p of poly) { ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 4, 0, Math.PI * 2); ctx.fill(); }
+    }
+    // the point being recorded
+    if (lhs.current != null && lhs.points[lhs.current]) {
+      const p = lhs.points[lhs.current];
+      ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+  }
+
+  function lhsClearPoints() {
+    lhs.polygon = null; lhs.points = []; lhs.seed = null; lhs.nn = null;
+    lhs.done = new Set(); lhs.current = null;
+  }
+
+  // The tracker select lists ARRAY trackers only: the run statistics (size,
+  // speed, frequency) come from the array's droplet pairs.
+  function lhsRefreshTrackers() {
+    const sel = $("lhs-tracker");
+    if (!sel) return;
+    const keep = sel.value;
+    const arrays = trackersCache.filter(t => t.type === "array");
+    sel.innerHTML = arrays.length
+      ? arrays.map(t => `<option value="${t.name}">${t.name}</option>`).join("")
+      : `<option value="">No array trackers</option>`;
+    if (arrays.some(t => t.name === keep)) sel.value = keep;
+    lhsUpdateButtons();
+  }
+
+  function lhsApplyConfig(cfg) {
+    lhsSetRows(cfg.rows || []);
+    lhs.polygon = cfg.polygon;
+    lhs.points = (cfg.points || []).map(p => [p.P_w, p.P_o]);
+    lhs.done = new Set((cfg.points || []).filter(p => p.done).map(p => p.i));
+    lhs.seed = cfg.lhs?.seed ?? null; lhs.nn = cfg.lhs?.nn_mean_mbar ?? null;
+    $("lhs-n").value = lhs.points.length;
+    $("lhs-seed").value = lhs.seed ?? "";
+    $("lhs-dir").value = cfg.root || "";
+    if (cfg.pumps) {
+      $("lhs-water").value = cfg.pumps.water_channel;
+      $("lhs-oil").value = cfg.pumps.oil_channel;
+    }
+    if (cfg.record) {
+      $("lhs-duration").value = cfg.record.duration_s;
+      $("lhs-settle").value = cfg.record.settle_s;
+      $("lhs-fps").value = cfg.record.fps;
+    }
+    const tname = cfg.tracker?.name;
+    if (tname && [...$("lhs-tracker").options].some(o => o.value === tname)) $("lhs-tracker").value = tname;
+    else if (tname) toast(`Tracker "${tname}" from the config does not exist; pick one`, "err");
+    lhsInfo(); lhsDraw(); lhsUpdateButtons();
+  }
+
+  function lhsShowStatus(s) {
+    const el = $("lhs-status");
+    const where = s.current ? ` · P_w ${s.current.P_w}, P_o ${s.current.P_o}` : "";
+    const left = s.remaining_s != null ? ` · ${Number(s.remaining_s).toFixed(1)} s` : "";
+    if (s.running) {
+      setMsg(el, `Point ${Math.min(s.done_count + 1, s.total)}/${s.total} · ${s.phase}${left}${where}`, "ok");
+    } else if (s.phase === "error") {
+      setMsg(el, `Stopped on error: ${s.error}`, "err");
+    } else if (s.phase === "done") {
+      setMsg(el, `Done: ${s.done_count}/${s.total} recorded`, "ok");
+    } else if (s.phase === "stopped") {
+      setMsg(el, `Stopped: ${s.done_count}/${s.total} recorded. Record resumes.`, "");
+    }
+  }
+
+  let lhsAttaching = false;
+  async function lhsPoll() {
+    const paneActive = document.querySelector('.mini-pane[data-pane="oneoffs"]')?.classList.contains("active");
+    if (!lhs.running && !paneActive) return;
+    let s;
+    try { s = await api("GET", "/api/oneoffs/lhs/status"); } catch (e) { return; }
+    const wasRunning = lhs.running;
+    lhs.running = s.running; lhs.phase = s.phase;
+    // A reload mid-run: fetch the plan the server is executing.
+    if (s.running && s.root && !lhs.points.length && !lhsAttaching) {
+      lhsAttaching = true;
+      try { lhsApplyConfig(await api("POST", "/api/oneoffs/lhs/load", { path: s.root })); }
+      catch (e) {} finally { lhsAttaching = false; }
+    }
+    if (s.root && s.root === $("lhs-dir").value.trim() && s.total === lhs.points.length) {
+      lhs.done = new Set(s.done);
+      lhs.current = s.running ? s.index : null;
+    }
+    if (s.running || wasRunning) lhsShowStatus(s);
+    if (wasRunning && !s.running) toast(`LHS run ${s.phase}`, s.phase === "error" ? "err" : "ok");
+    lhsInfo(); lhsDraw(); lhsUpdateButtons();
+  }
+
+  async function lhsInit() {
+    if (!$("lhs-box")) return;
+    let n = 2;
+    try { n = (await api("GET", "/api/pumps")).num_channels || 2; } catch (e) {}
+    const opts = Array.from({ length: Math.max(2, n) }, (_, i) => `<option value="${i}">Push ${i + 1}</option>`).join("");
+    $("lhs-water").innerHTML = opts; $("lhs-oil").innerHTML = opts;
+    $("lhs-water").value = "0"; $("lhs-oil").value = "1";
+
+    for (const el of lhsInputs()) {
+      el.addEventListener("input", () => {
+        // Points belong to the corridor they were drawn from: editing a vertex
+        // discards them, so a stale sample can never be recorded.
+        if (lhs.points.length) { lhsClearPoints(); lhsInfo(); }
+        lhsDraw(); lhsUpdateButtons();
+      });
+    }
+    for (const id of ["lhs-dir", "lhs-tracker"]) $(id).addEventListener("input", lhsUpdateButtons);
+    $("lhs-tracker").addEventListener("change", lhsUpdateButtons);
+
+    $("btn-lhs-generate").addEventListener("click", async () => {
+      const rows = lhsRows();
+      if (!rows) return;
+      try {
+        const seed = $("lhs-seed").value.trim();
+        const g = await api("POST", "/api/oneoffs/lhs/generate",
+          { rows, n: +$("lhs-n").value || 1000, seed: seed === "" ? null : +seed });
+        lhsClearPoints();
+        lhs.polygon = g.polygon; lhs.points = g.points; lhs.seed = g.seed; lhs.nn = g.nn_mean_mbar;
+        $("lhs-seed").value = g.seed;
+        lhsInfo(); lhsDraw(); lhsUpdateButtons();
+      } catch (e) { toast(`Generate: ${e.message}`, "err"); }
+    });
+
+    $("btn-lhs-dir").addEventListener("click", async () => {
+      try {
+        const r = await api("POST", "/api/oneoffs/pick-dir");
+        if (r.path) $("lhs-dir").value = r.path;
+        lhsUpdateButtons();
+      } catch (e) { toast(`${e.message}`, "err"); $("lhs-dir").focus(); }
+    });
+
+    $("btn-lhs-load").addEventListener("click", async () => {
+      let path = "";
+      try { path = (await api("POST", "/api/oneoffs/pick-file")).path; }
+      catch (e) {
+        // No native dialog on this server: fall back to the folder field.
+        path = $("lhs-dir").value.trim();
+        if (!path) return toast(`${e.message}`, "err");
+      }
+      if (!path) return;
+      try {
+        lhsApplyConfig(await api("POST", "/api/oneoffs/lhs/load", { path }));
+        toast(`Loaded: ${lhs.done.size}/${lhs.points.length} already recorded`, "ok");
+      } catch (e) { toast(`Load config: ${e.message}`, "err"); }
+    });
+
+    $("btn-lhs-record").addEventListener("click", async () => {
+      const body = {
+        root: $("lhs-dir").value.trim(),
+        rows: lhsRows(), points: lhs.points, seed: lhs.seed, nn_mean_mbar: lhs.nn,
+        tracker: $("lhs-tracker").value,
+        water_channel: +$("lhs-water").value, oil_channel: +$("lhs-oil").value,
+        duration_s: +$("lhs-duration").value, settle_s: +$("lhs-settle").value,
+        fps: +$("lhs-fps").value || 30,
+        // The same request the Recording pane's Record button sends, so the
+        // processed encoder is whatever the operator configured there.
+        record_request: {
+          bit_depth: +($("cam-bitdepth").value || 8),
+          save_raw: $("rec-save-raw") ? $("rec-save-raw").checked : true,
+          draw_roi: $("rec-draw-roi") ? $("rec-draw-roi").checked : true,
+          encoder_settings: encoderSettings() },
+      };
+      try {
+        const r = await api("POST", "/api/oneoffs/lhs/start", body);
+        lhsApplyConfig(r.config);
+        lhs.running = true;
+        lhsShowStatus(r.status); lhsUpdateButtons();
+      } catch (e) { setMsg($("lhs-status"), e.message, "err"); toast(`LHS: ${e.message}`, "err"); }
+    });
+
+    $("btn-lhs-stop").addEventListener("click", async () => {
+      $("btn-lhs-stop").disabled = true;
+      setMsg($("lhs-status"), "Stopping, finishing the current recording…", "");
+      try { lhsShowStatus(await api("POST", "/api/oneoffs/lhs/stop")); }
+      catch (e) { toast(`Stop: ${e.message}`, "err"); }
+      lhs.running = false; lhsUpdateButtons();
+    });
+
+    document.querySelector('.mini-tab[data-pane="oneoffs"]')
+      ?.addEventListener("click", () => requestAnimationFrame(() => { lhsDraw(); lhsPoll(); }));
+    window.addEventListener("resize", lhsDraw);
+    lhsRefreshTrackers();
+    lhsUpdateButtons(); lhsDraw();
+    // Re-attach to a run that was started before this page loaded.
+    try {
+      const s = await api("GET", "/api/oneoffs/lhs/status");
+      if (s.running) { lhs.running = true; await lhsPoll(); }
+    } catch (e) {}
+    setInterval(lhsPoll, 1000);
+  }
+
   window.PaneSettings.init({
     api,
     reload: (what) => {
@@ -4160,6 +4497,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // that button reachable at all.
   loadTrackers();
   loadEncoderInfo();
+  lhsInit();
   connect();
   connectTrackers();
   setupConsole();

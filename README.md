@@ -41,6 +41,8 @@ nothing, the server is the reason, not your code.
 - **Recording** — a lossless `raw.mkv` science copy plus a `processed.mkv`
   operator view, with per-frame telemetry in `data.csv`. See
   [docs/RECORDING.md](docs/RECORDING.md).
+- **One-Offs** — hard-coded programs with their own UI, such as the LHS
+  spontaneous-droplet characterization. See [docs/ONEOFFS.md](docs/ONEOFFS.md).
 
 ## API
 
@@ -58,6 +60,7 @@ doable via REST.
 | [docs/FILTERS.md](docs/FILTERS.md) | Filter registry, scope, adding a filter |
 | [docs/TRACKERS.md](docs/TRACKERS.md) | Gates, arrays, wall fitting, droplets |
 | [docs/CONSOLE.md](docs/CONSOLE.md) | Command language, mini console, warp |
+| [docs/ONEOFFS.md](docs/ONEOFFS.md) | One-off programs: LHS Spontaneous Characterization |
 | [docs/TESTING.md](docs/TESTING.md) | Running the check suites |
 | [docs/VENDORING.md](docs/VENDORING.md) | Vendored third-party code |
 

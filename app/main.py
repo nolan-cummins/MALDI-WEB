@@ -1448,6 +1448,39 @@ async def record_start(data: dict = None):
     other.
     """
     data = data or {}
+    if get_latest_frame() is None:
+        raise HTTPException(503, "No camera frame available")
+    if state.recording or state.record_draining:
+        raise HTTPException(409, "Already recording" if state.recording
+                            else "Previous recording is still encoding")
+    RECORDINGS_DIR.mkdir(exist_ok=True)
+    # Trust boundary: only a filename, forced under recordings/. A supplied name
+    # is the folder's stem and never a path.
+    raw_name = str(data.get("save_location") or "").strip()
+    stem = Path(raw_name).stem if raw_name else "recording"
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "recording"
+    return await _start_recording(data, _unique_session_dir(RECORDINGS_DIR, stem))
+
+
+def _unique_session_dir(parent: Path, stem: str) -> Path:
+    """`parent/stem_<timestamp>`, suffixed if that second is already taken."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    session = parent / f"{stem}_{stamp}"
+    suffix = 1
+    while session.exists():          # same name twice in the same second
+        session = parent / f"{stem}_{stamp}-{suffix}"
+        suffix += 1
+    return session
+
+
+async def _start_recording(data: dict, session: Path) -> dict:
+    """Start recording into `session`, a folder that must not exist yet.
+
+    The body of POST /api/record/start, minus choosing the folder. The route
+    forces sessions under recordings/; in-process callers that own their own
+    layout (the One-Offs runners) pass an explicit folder instead.
+    """
+    data = data or {}
     frame = get_latest_frame()
     if frame is None:
         raise HTTPException(503, "No camera frame available")
@@ -1455,18 +1488,6 @@ async def record_start(data: dict = None):
         raise HTTPException(409, "Already recording" if state.recording
                             else "Previous recording is still encoding")
     h, w = frame.shape[:2]
-    RECORDINGS_DIR.mkdir(exist_ok=True)
-    # Trust boundary: only a filename, forced under recordings/. A supplied name
-    # is the folder's stem and never a path.
-    raw_name = str(data.get("save_location") or "").strip()
-    stem = Path(raw_name).stem if raw_name else "recording"
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "recording"
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    session = RECORDINGS_DIR / f"{stem}_{stamp}"
-    suffix = 1
-    while session.exists():          # same name twice in the same second
-        session = RECORDINGS_DIR / f"{stem}_{stamp}-{suffix}"
-        suffix += 1
     session.mkdir(parents=True)
 
     # P21: recording INTO the clip being streamed freezes the view, because the
@@ -2055,6 +2076,211 @@ async def record_test_encode(data: dict = None):
         return {"ok": ok, "encoder": settings["encoder"], "returncode": p.returncode,
                 "bytes": out.stat().st_size if out.exists() else 0,
                 "error": "" if ok else err[-800:], "command": " ".join(cmd)}
+
+
+# ── One-Offs ────────────────────────────────────────────────────
+# Hard-coded programs too involved for a JSON script. Each one's logic lives in
+# app/oneoffs/; this section only wires it to the pumps, trackers and recorder.
+from .oneoffs import lhs_spontaneous as lhs
+
+_lhs_runner = lhs.LhsRunner()
+
+
+def _pick_path(kind: str) -> str:
+    """Open a native folder/file dialog ON THE SERVER and return the choice.
+
+    The files are written by the server, so the path has to be one the server
+    can open; a browser picker only ever hands back a sandboxed handle. The lab
+    PC runs both, so the dialog appears in front of the operator. Runs in a
+    worker thread with its own throwaway Tk root, which is the only safe way to
+    use tkinter from a non-main thread.
+    """
+    import tkinter
+    from tkinter import filedialog
+    root = tkinter.Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        if kind == "dir":
+            return filedialog.askdirectory(parent=root, title="Select output folder",
+                                           mustexist=False) or ""
+        return filedialog.askopenfilename(
+            parent=root, title="Load LHS config",
+            filetypes=[("LHS config", "config.json"), ("JSON", "*.json"),
+                       ("All files", "*.*")]) or ""
+    finally:
+        root.destroy()
+
+
+async def _pick(kind: str) -> dict:
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        raise HTTPException(501, "No native dialog on this server; type the path instead")
+    try:
+        path = await asyncio.to_thread(_pick_path, kind)
+    except Exception as exc:   # e.g. no display on a headless box
+        raise HTTPException(501, f"Native dialog unavailable ({exc}); type the path instead")
+    return {"path": path}
+
+
+@app.post("/api/oneoffs/pick-dir")
+async def oneoffs_pick_dir():
+    return await _pick("dir")
+
+
+@app.post("/api/oneoffs/pick-file")
+async def oneoffs_pick_file():
+    return await _pick("file")
+
+
+@app.post("/api/oneoffs/lhs/generate")
+async def lhs_generate(data: dict):
+    try:
+        return lhs.generate(data.get("rows"), data.get("n", 1000), data.get("seed"))
+    except lhs.LhsError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/oneoffs/lhs/load")
+async def lhs_load(data: dict):
+    try:
+        root, cfg = lhs.load_config(str(data.get("path") or "").strip())
+    except lhs.LhsError as exc:
+        raise HTTPException(400, str(exc))
+    return cfg
+
+
+def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
+    water = int(cfg["pumps"]["water_channel"])
+    oil = int(cfg["pumps"]["oil_channel"])
+    name = cfg["tracker"]["name"]
+    request = dict(cfg["record"].get("request") or {})
+    request["fps"] = cfg["record"]["fps"]
+
+    def set_pressures(pw: float, po: float) -> None:
+        execute_hardware_command({"set_pressure": {"channel": water + 1, "pressure": pw}},
+                                 _pump, _stage)
+        execute_hardware_command({"set_pressure": {"channel": oil + 1, "pressure": po}},
+                                 _pump, _stage)
+
+    def read_pressures() -> tuple:
+        if _pump is None:
+            return (None, None)
+        return (_pump.get_pressure(water), _pump.get_pressure(oil))
+
+    # The tracker thread appends to the run accumulators while these run, so
+    # both go through the engine lock the tracker thread itself holds.
+    def reset_tracker() -> bool:
+        with _tracker_engine._lock:
+            tracker = _tracker_engine.get_tracker(name)
+            if tracker is None:
+                return False
+            tracker.reset_state()
+            return True
+
+    def tracker_stats(duration_s: float):
+        with _tracker_engine._lock:
+            tracker = _tracker_engine.get_tracker(name)
+            return tracker.run_stats(duration_s) if tracker else None
+
+    async def start_recording(folder: Path) -> dict:
+        return await _start_recording(dict(request), folder)
+
+    async def stop_recording() -> dict:
+        return await record_stop()
+
+    def log(msg: str, level: str = "INFO") -> None:
+        log_event("ONEOFFS", msg, level=level)
+
+    return lhs.RunnerHooks(set_pressures, read_pressures, reset_tracker, tracker_stats,
+                           start_recording, stop_recording, log)
+
+
+@app.post("/api/oneoffs/lhs/start")
+async def lhs_start(data: dict):
+    """Start a new run in `root`, or resume the one already saved there.
+
+    A folder that already holds a config.json resumes it, but only if the
+    request describes the same corridor and the same points: anything else
+    would mix two experiments in one folder, so it is refused.
+    """
+    if _lhs_runner.running:
+        raise HTTPException(409, "An LHS run is already in progress")
+    if state.recording or state.record_draining:
+        raise HTTPException(409, "A recording is already active; stop it first")
+    if get_latest_frame() is None:
+        raise HTTPException(503, "No camera frame available")
+    root_s = str(data.get("root") or "").strip()
+    if not root_s:
+        raise HTTPException(400, "Select an output directory first")
+    root = Path(root_s).expanduser()
+    points = data.get("points") or []
+    if not points:
+        raise HTTPException(400, "Generate the LHS points first")
+    name = str(data.get("tracker") or "")
+    tracker = _tracker_engine.get_tracker(name)
+    if tracker is None or tracker.type != "array":
+        raise HTTPException(400, "Select an array tracker")
+    try:
+        duration = float(data.get("duration_s"))
+        settle = float(data.get("settle_s", 0))
+        fps = max(1, int(data.get("fps") or 30))
+        water, oil = int(data.get("water_channel", 0)), int(data.get("oil_channel", 1))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Record time, settle time, FPS and channels must be numbers")
+    if duration <= 0 or settle < 0:
+        raise HTTPException(400, "Record time must be > 0 and settle time >= 0")
+    if water == oil or min(water, oil) < 0:
+        raise HTTPException(400, "Water and oil must be two different pump channels")
+    record = {"duration_s": duration, "settle_s": settle, "fps": fps,
+              "request": {k: data.get("record_request", {}).get(k)
+                          for k in ("bit_depth", "save_raw", "draw_roi", "encoder_settings")
+                          if k in (data.get("record_request") or {})}}
+    tracker_info = {"name": name, "settings": tracker.as_dict()}
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if (root / lhs.CONFIG_NAME).is_file():
+            _, cfg = lhs.load_config(root)
+            if not lhs.same_plan(cfg, data.get("rows"), points):
+                raise HTTPException(409, "That folder already holds a different LHS run; "
+                                         "load its config or choose another folder")
+        else:
+            gen = {"rows": lhs.validate_rows(data.get("rows")),
+                   "n": len(points), "seed": data.get("seed"),
+                   "method": lhs.METHOD, "nn_mean_mbar": data.get("nn_mean_mbar"),
+                   "points": [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points]}
+            gen["polygon"] = lhs.polygon(gen["rows"])
+            cfg = lhs.new_config(root, gen, water_channel=water, oil_channel=oil,
+                                 record=record, tracker=tracker_info)
+        # A resume may change the record settings or the tracker; each session
+        # is logged, and every results.json carries the duration it used.
+        cfg["pumps"] = {"water_channel": water, "oil_channel": oil}
+        cfg["record"], cfg["tracker"] = record, tracker_info
+        cfg.setdefault("sessions", []).append(
+            {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
+             "tracker": name, "pumps": cfg["pumps"],
+             "done_at_start": sum(1 for p in cfg["points"] if p.get("done"))})
+        lhs.save_config(root, cfg)
+    except lhs.LhsError as exc:
+        raise HTTPException(400, str(exc))
+    except OSError as exc:
+        raise HTTPException(400, f"Cannot write to {root}: {exc}")
+    _lhs_runner.start(root, cfg, _lhs_hooks(cfg))
+    log_event("ONEOFFS", f"LHS run started in {root} "
+                         f"({sum(1 for p in cfg['points'] if not p.get('done'))} points pending)")
+    return {"ok": True, "config": cfg, "status": _lhs_runner.status()}
+
+
+@app.post("/api/oneoffs/lhs/stop")
+async def lhs_stop():
+    await _lhs_runner.stop()
+    return _lhs_runner.status()
+
+
+@app.get("/api/oneoffs/lhs/status")
+async def lhs_status():
+    return _lhs_runner.status()
 
 
 def _clahe_active() -> bool:

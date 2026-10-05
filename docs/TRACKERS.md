@@ -31,7 +31,13 @@ draws them on the GPU for free. `tracker.contours_drawn` reports how many were
 actually drawn.
 
 Set `inverted` for a channel where droplets are bright against a dark
-background.
+background. It flips which side of the threshold is a droplet, and it also
+flips wall detection: an inverted tracker looks for a *dark* channel first,
+then falls back to a bright one.
+
+On the array plot, each threshold crossing gets a dot. The crossing the Edge
+Action fires on is green and the opposite one is red: `rising` is a droplet's
+trailing edge and `falling` its leading edge. `both` makes every dot green.
 
 A good use for the two types together: the array upstream measures size and
 speed, and a line gate at the needle tip fires on the droplet's trailing edge.

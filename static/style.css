@@ -974,3 +974,25 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 #mini-console-show:hover, #mini-console-show:focus-visible {
   transform: scale(1.1) rotate(15deg);
 }
+
+/* ── One-Offs: LHS Spontaneous Characterization ── */
+.lhs-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0;
+}
+.lhs-row label { font-size: 0.85rem; color: #bbb; }
+.lhs-row input, .lhs-row select { min-width: 0; flex: 1 1 60px; }
+.lhs-row #lhs-dir { flex: 1 1 180px; }
+.lhs-table { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 0.85rem; }
+.lhs-table th { color: #bbb; font-weight: 500; text-align: left; padding: 2px 4px; }
+.lhs-table td { padding: 2px 4px; }
+.lhs-table input { width: 100%; min-width: 0; }
+.lhs-table input.invalid { border-color: #c33; }
+#lhs-plot { background: #111; border: 1px solid #333; border-radius: 4px; margin-top: 8px; width: 100%; height: 300px; display: block; }
+.lhs-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 0.78rem; margin: 4px 0 6px; }
+.lhs-legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+.dot-blue { background: #3d8bff; }
+.dot-red { background: #e03030; }
+.dot-green { background: #20e020; }
+.dot-amber { background: transparent; border: 2px solid #ffb000; }
+.lhs-buttons { display: flex; gap: 8px; margin-top: 8px; }
+#lhs-gen-info { display: block; font-size: 0.8rem; min-height: 1em; }

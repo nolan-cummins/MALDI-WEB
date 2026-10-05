@@ -288,7 +288,7 @@ def _wall_span_at(walls, point, flow):
     return float(np.hypot(first[0] - second[0], first[1] - second[1]))
 
 
-def _detect_walls(gray, start_mid, end_mid, max_width=None):
+def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False):
     """The two channel walls, as (point, unit-direction) lines, plus the flow axis.
 
     Notebook-faithful: one band along the centreline, min-area-rect long sides,
@@ -309,13 +309,26 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None):
     So the binarisation is back, but only where it is needed and only over the
     corridor. That is the part the old code got wrong: it thresholded all
     2.35 Mpixel to analyse a strip ~87 kpixel wide.
+
+    `inverted` is the tracker's polarity. The walls are found as the edges of a
+    BRIGHT channel, which is right for dark droplets in a bright flow but not
+    for bright droplets in a dark flow: there the channel interior is the dark
+    side and the bright-run walk finds nothing. An inverted tracker therefore
+    looks at the negated corridor first, and falls back to the normal polarity
+    if that misses, so a channel that is bright either way still fits. A
+    non-inverted tracker is unchanged.
     """
-    thresholded = _threshold_corridor(gray, start_mid, end_mid)
-    return _walls_from_thresholded(
-        thresholded, start_mid, end_mid, max_width)
+    polarities = (True, False) if inverted else (False,)
+    for negate in polarities:
+        thresholded = _threshold_corridor(gray, start_mid, end_mid, negate=negate)
+        walls = _walls_from_thresholded(
+            thresholded, start_mid, end_mid, max_width)
+        if walls is not None:
+            return walls
+    return None
 
 
-def _threshold_corridor(gray, start_mid, end_mid):
+def _threshold_corridor(gray, start_mid, end_mid, negate=False):
     """Binarise ONLY the strip of frame the walls are looked for in.
 
     Everything outside the corridor is left black, which is also what makes the
@@ -341,6 +354,10 @@ def _threshold_corridor(gray, start_mid, end_mid):
         # same 0..4095 range everything else in the app uses.
         strip = np.clip(strip.astype(np.float32) * (255.0 / 4095.0),
                         0, 255).astype(np.uint8)
+    if negate:
+        # Dark-flow channel (inverted tracker): make the channel the bright
+        # side, which is what the threshold and the run walk below look for.
+        strip = cv2.bitwise_not(strip)
     out[y0:y1, x0:x1] = cv2.adaptiveThreshold(
         cv2.GaussianBlur(strip, (WALL_BLUR, WALL_BLUR), 0), 255,
         cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY,
@@ -626,6 +643,21 @@ class ChannelTracker:
     _prev_active: bool = field(default=False, repr=False)
     _last_result: TrackerResult | None = field(default=None, repr=False)
     _sample_total: int = field(default=0, repr=False)
+    # Per-RUN samples, cleared by reset_state(). `_width` and `_speed` above are
+    # the LATEST droplet only; a characterisation run needs the mean over every
+    # droplet since the reset, so each counted width and each measured advance
+    # is kept here. Bounded so a tracker left running for days cannot grow
+    # without limit; at a few hundred droplets/s that is still minutes of data.
+    _run_widths: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    _run_speeds: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    # The run's time window, from the tracker's own frame timestamps, and the
+    # droplets that ARRIVED inside it. Droplets already in the channel on the
+    # first frame after a reset are counted at once (they complete on that
+    # frame), so dividing the total count by the window overstates the rate by
+    # however many the channel holds. `_run_arrivals` leaves them out.
+    _run_t0: float | None = field(default=None, repr=False)
+    _run_t_last: float | None = field(default=None, repr=False)
+    _run_arrivals: int = field(default=0, repr=False)
 
     def __post_init__(self):
         if self.type == "array":
@@ -753,7 +785,8 @@ class ChannelTracker:
             # only appears occasionally is precisely the one worth seeing.
             t_w = time.perf_counter()
             detected = _detect_walls(gray, start_mid, end_mid,
-                                     self._max_channel_width())
+                                     self._max_channel_width(),
+                                     inverted=self.inverted)
             timings.record("Tracking", "wall_detect", (time.perf_counter() - t_w) * 1000.0)
             self._wall_detections += 1
             if detected is not None:
@@ -883,7 +916,7 @@ class ChannelTracker:
         reach = max(200.0, float(np.linalg.norm(b - a)) * 4)
         start_mid = mid - axis * reach
         end_mid = mid + axis * reach
-        walls = _detect_walls(gray, start_mid, end_mid)
+        walls = _detect_walls(gray, start_mid, end_mid, inverted=gate.inverted)
         if walls is None: return False
         # _detect_walls returns (first, second, flow) lines, not the dict the
         # cached _channel_walls path builds. Keep the two shapes straight here.
@@ -1132,6 +1165,9 @@ class ChannelTracker:
             return TrackerResult(self.name, timestamp, frame_idx, count=self._count)
         length = geometry[2]
         pairs = _edge_pairs(raw_profile, self.threshold, self.inverted, length)
+        if self._run_t0 is None:
+            self._run_t0 = timestamp
+        self._run_t_last = timestamp
 
         # Speed needs to know where the pair was LAST frame, so pairs are still
         # matched across frames. That is the only history kept: a `counted` flag
@@ -1167,6 +1203,7 @@ class ChannelTracker:
                     advance = (pair["fall"] + pair["rise"]) / 2 - (before["fall"] + before["rise"]) / 2
                     if advance > 0:
                         self._speed = advance / dt
+                        self._run_speeds.append(self._speed)
             # Count on COMPLETION. A pair only exists once both of its edges are
             # inside the channel, so this fires once per droplet and the width
             # here is exact -- no clipping, no averaging, and no need to detect
@@ -1181,6 +1218,9 @@ class ChannelTracker:
                 item["counted"] = True
                 self._count += 1
                 self._width = pair["width"]
+                self._run_widths.append(pair["width"])
+                if timestamp > self._run_t0:
+                    self._run_arrivals += 1
                 item["id"] = self._next_droplet_id
                 self._next_droplet_id += 1
             else:
@@ -1256,6 +1296,34 @@ class ChannelTracker:
             # operator is looking at.
             return self._evaluate_array(gray, frame_idx, timestamp)
         return self._evaluate_gate(gray, frame_idx, timestamp)
+
+    def run_stats(self, duration_s: float | None = None) -> dict:
+        """Summary of everything counted since the last reset_state().
+
+        `droplet_count` is every droplet measured, including those already in
+        the channel when the window opened. Sizes are the per-droplet widths at
+        completion and the velocity is the mean of every measured frame-to-frame
+        advance, both in rectified profile pixels (the tracker has no px->um
+        calibration).
+
+        `frequency_hz` is ARRIVALS per second: droplets that entered after the
+        first frame, over the span of frames the tracker actually evaluated.
+        The droplets the channel already held are excluded, or a 400 px channel
+        holding four droplets would add four to every window and overstate a
+        short window's rate badly. `duration_s` is the fallback span when the
+        tracker evaluated fewer than two frames.
+        """
+        widths, speeds = list(self._run_widths), list(self._run_speeds)
+        count = int(self._count)
+        span = (self._run_t_last - self._run_t0
+                if self._run_t0 is not None and self._run_t_last is not None else 0.0)
+        if span <= 0:
+            span = duration_s or 0.0
+        return {"droplet_count": count,
+                "arrivals": int(self._run_arrivals),
+                "avg_size_px": round(float(np.mean(widths)), 3) if widths else None,
+                "avg_velocity_px_s": round(float(np.mean(speeds)), 3) if speeds else None,
+                "frequency_hz": round(self._run_arrivals / span, 4) if span > 0 else None}
 
     def _append_sample(self, intensity, edge):
         """Append one observation and advance the monotonic sample counter.
@@ -1374,6 +1442,9 @@ class ChannelTracker:
         # are accumulated until the next reset.
         self._count = 0
         self._speed = self._width = 0.0
+        self._run_widths.clear(); self._run_speeds.clear()
+        self._run_t0 = self._run_t_last = None
+        self._run_arrivals = 0
         # Rewind the sample counter too: connected clients hold a cursor that now
         # exceeds our total, which makes telemetry() emit a fresh seed so their
         # plot clears instead of keeping the pre-reset window.
