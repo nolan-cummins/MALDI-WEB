@@ -119,9 +119,9 @@ start of the point. They are not recomputed from `raw.mkv`.
   file. The µm values are `null` if that objective has no µm/px. The recording's
   `data.csv` keeps the raw px values, so you can reconvert at another
   calibration. The objective cannot be changed while a run is going.
-- `flow_rate_um3_s` and `flow_rate_nl_min` are the mean velocity × the channel
-  width (`channel_width_um`, the gate length) × the array tracker's
-  **Channel depth** (`depth_um`), see [TRACKERS.md](TRACKERS.md#units-and-flow-rate).
+- `flow_rate_um3_s` and `flow_rate_nl_min` are the mean velocity × the
+  elliptical cross-section π/4 × channel width (`channel_width_um`, the gate
+  length) × the array tracker's **Channel depth** (`depth_um`), see [TRACKERS.md](TRACKERS.md#units-and-flow-rate).
   They are `null` unless the objective is calibrated and a depth is set.
 - `frequency_hz` counts **arrivals** only: droplets that entered after the
   first frame. Droplets already in the channel are excluded; otherwise a

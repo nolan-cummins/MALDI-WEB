@@ -8,6 +8,7 @@ run statistics and inverted-polarity fixes the program relies on.
 """
 import asyncio
 import json
+import math
 import sys
 import tempfile
 from pathlib import Path
@@ -302,12 +303,12 @@ check("calibrated, no depth: um filled, flow null",
       and cal["flow_rate_nl_min"] is None and cal["depth_um"] is None, cal)
 t.depth_um = 50
 full = t.run_stats(1.0)
-want_um3_s = (raw["avg_velocity_px_s"] * 0.5) * (WIDTH_PX * 0.5) * 50
-check("flow = velocity x width x depth", abs(full["flow_rate_um3_s"] - want_um3_s) < 0.01
+want_um3_s = (raw["avg_velocity_px_s"] * 0.5) * (math.pi / 4) * (WIDTH_PX * 0.5) * 50
+check("flow = velocity x elliptical cross-section (pi/4 x width x depth)", abs(full["flow_rate_um3_s"] - want_um3_s) < 0.01
       and abs(full["flow_rate_nl_min"] - want_um3_s * 60e-6) < 1e-3, (full, want_um3_s))
 check("px values unchanged by calibration", full["avg_velocity_px_s"] == raw["avg_velocity_px_s"]
       and full["avg_size_px"] == raw["avg_size_px"])
-check("flow unit math", abs(flow_rate(100, 40, 1.0, 25)["flow_rate_nl_min"] - 100 * 40 * 25 * 60e-6) < 1e-9)
+check("flow unit math", abs(flow_rate(100, 40, 1.0, 25)["flow_rate_nl_min"] - 100 * (math.pi / 4) * 40 * 25 * 60e-6) < 1e-9)
 check("flow needs all four inputs", all(flow_rate(*a) is None for a in
       [(None, 40, 1, 25), (100, None, 1, 25), (100, 40, None, 25), (100, 40, 1, None), (100, 40, 1, 0)]))
 tel = t.telemetry()

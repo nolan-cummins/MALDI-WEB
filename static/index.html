@@ -299,7 +299,7 @@
                     title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
                 </div>
                 <div class="array-gate-row">
-                  <label for="trk-depth" class="subtle" style="flex:1" title="The channel's depth, which the camera cannot measure. With the channel width (the gate length) and the objective's µm/px it turns the mean droplet velocity into a flow rate: velocity × width × depth. Saved with the tracker and with every recording.">Channel depth (µm)</label>
+                  <label for="trk-depth" class="subtle" style="flex:1" title="The channel's depth, which the camera cannot measure. With the channel width (the gate length) and the objective's µm/px it turns the mean droplet velocity into a flow rate: velocity × elliptical cross-section (π/4 × width × depth). Saved with the tracker and with every recording.">Channel depth (µm)</label>
                   <input id="trk-depth" type="number" min="0" step="any" placeholder="µm" style="width:90px" />
                 </div>
               </div>

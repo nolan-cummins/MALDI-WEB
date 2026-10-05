@@ -54,7 +54,7 @@ calibrated in the camera pane's **Magnification** it shows size in µm and speed
 in µm/s, and with an uncalibrated one it stays in px and px/s.
 
 An array also reports a **flow rate**: the mean droplet velocity × the
-channel's cross-section, `v × width × depth`.
+channel's cross-section, `v × (π/4) × width × depth`.
 
 - *Velocity* is the mean frame-to-frame advance of the droplets since the last
   reset, converted with the objective's µm/px.
@@ -67,8 +67,11 @@ channel's cross-section, `v × width × depth`.
 
 The readout shows it in nL/min once all of velocity, width, µm/px and depth
 are known (1 µm³/s = 6×10⁻⁵ nL/min). It is the droplets' mean speed times the
-cross-section, so it assumes the droplets move with the bulk flow in a
-rectangular channel of that depth.
+cross-section, so it assumes the droplets move with the bulk flow. The
+cross-section is an **ellipse** with the width and depth as its full axes
+(π/4 × width × depth). The channels are semi-circular, but a depth that doesn't
+match half the width would make a true semi-circle wrong, so an ellipse is the
+best approximation that still honours both measurements.
 
 ## Partial detections
 

@@ -548,6 +548,9 @@ def _scalar_kalman(value, state, covariance, q=1e-7, r=1e-5):
 # 1 um^3 = 1e-15 L = 1e-6 nL, so um^3/s -> nL/min is x 60 x 1e-6.
 NL_MIN_PER_UM3_S = 60e-6
 
+# Ellipse area = pi x a x b with semi-axes a, b = width/2, depth/2, so pi/4 x width x depth.
+CROSS_SECTION_FACTOR = float(np.pi / 4.0)
+
 
 def _positive(value):
     """A finite number > 0 as a float, else None (blank, 0, NaN, junk)."""
@@ -559,18 +562,21 @@ def _positive(value):
 
 
 def flow_rate(speed_px_s, width_px, um_per_px, depth_um):
-    """Volumetric flow from a droplet velocity: velocity x width x depth.
+    """Volumetric flow from a droplet velocity: velocity x cross-section.
 
     Velocity is in px/s and the channel width in px, both measured on the
     frame; `um_per_px` converts them and `depth_um` (which a camera cannot see,
-    so the operator supplies it) completes the cross-section. Returns None
+    so the operator supplies it) completes the cross-section. The channels are
+    semi-circular, but a depth that doesn't match half the width would make a
+    true semi-circle wrong, so the cross-section is taken as an ELLIPSE with
+    the width and depth as its full axes: pi/4 x width x depth. Returns None
     unless all four are known, never a partial answer.
     """
     speed, width = _positive(speed_px_s), _positive(width_px)
     scale, depth = _positive(um_per_px), _positive(depth_um)
     if None in (speed, width, scale, depth):
         return None
-    um3_s = (speed * scale) * (width * scale) * depth
+    um3_s = (speed * scale) * CROSS_SECTION_FACTOR * (width * scale) * depth
     return {"flow_rate_um3_s": um3_s, "flow_rate_nl_min": um3_s * NL_MIN_PER_UM3_S}
 
 
@@ -1566,7 +1572,7 @@ class ChannelTracker:
                 "avg_velocity_um_s": to_um(avg_speed),
                 "frequency_hz": None if freq is None else round(freq, 4),
                 "frequency_method": freq_method,
-                # Flow = mean droplet velocity x channel cross-section.
+                # Flow = mean droplet velocity x elliptical channel cross-section.
                 "um_per_px": scale,
                 "channel_width_px": None if width_px is None else round(width_px, 3),
                 "channel_width_um": to_um(width_px),
