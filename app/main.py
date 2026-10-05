@@ -1,6 +1,6 @@
 """FastAPI application: routes, WebSocket, device orchestration."""
 from __future__ import annotations
-import json, math, time, asyncio, threading, re, queue
+import json, math, time, asyncio, threading, re, queue, os
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
@@ -16,7 +16,8 @@ import numpy as np
 from .state import (state, state_lock, bus, register_frame_queue, unregister_frame_queue,
                     broadcast_frame, get_raw16_frame, get_raw_frame,
                     register_frame_consumer, unregister_frame_consumer,
-                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset, dumps_strict)
+                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset, dumps_strict,
+                    frame_capture_time)
 
 from .filters import (FilterPipeline, get_pipeline, NEEDS_8BIT, as_gray,
                       start_filter_thread, stop_filter_thread)
@@ -1417,20 +1418,17 @@ async def tracker_walls(name: str):
 
 @app.post("/api/trackers/{name}/recalibrate")
 async def recalibrate_tracker(name: str, snap: bool = False):
-    """Re-detect the channel walls on the next frame.
+    """Fit the tracker's gates to the detected channel walls (the Fit button).
 
-    The channel is static for a run, so this is deliberately the ONLY thing that
-    forces a re-detect. Threshold, edge and save changes must never move it.
+    Optional and never automatic. An array's channel is the four-sided polygon
+    its two drawn gates make, rectified as drawn; this snaps those gates to the
+    detected walls, which can be wrong on a busy frame, so the operator asks for
+    it and can see what it did ("Show wall detection"). A miss leaves the gates
+    exactly as drawn.
 
-    For an array the gates are re-derived from the detected channel on every
-    frame, so the red gate lines always ARE the edges of the blue channel
-    rectangle; the hand-drawn lines only decide where along the channel to look.
-
-    P25: a LINE gate gets the same treatment, as an opt-in "fit to walls". It has
-    no start/end pair to re-derive from, so the fit rewrites the one gate in
-    place to span the walls and sit square to the flow. It is never automatic: a
-    line gate is usually placed deliberately (the needle tip), and moving one
-    without being asked would change what is being measured.
+    P25: a LINE gate gets the same treatment, rewritten in place to span the
+    walls and sit square to the flow. Moving one without being asked would
+    change what is being measured, so it is never automatic either.
     """
     t = _tracker_engine.get_tracker(name)
     if not t:
@@ -1504,13 +1502,42 @@ async def record_start(data: dict = None):
     if state.recording or state.record_draining:
         raise HTTPException(409, "Already recording" if state.recording
                             else "Previous recording is still encoding")
-    RECORDINGS_DIR.mkdir(exist_ok=True)
-    # Trust boundary: only a filename, forced under recordings/. A supplied name
-    # is the folder's stem and never a path.
+    parent = _resolve_output_dir(data.get("output_dir"))
+    # A supplied name is the session folder's stem and never a path: the place
+    # it lands is chosen by `output_dir` alone.
     raw_name = str(data.get("save_location") or "").strip()
     stem = Path(raw_name).stem if raw_name else "recording"
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "recording"
-    return await _start_recording(data, _unique_session_dir(RECORDINGS_DIR, stem))
+    return await _start_recording(data, _unique_session_dir(parent, stem))
+
+
+def _resolve_output_dir(raw) -> Path:
+    """The folder a recording's session folder is created in.
+
+    Blank means the default, recordings/ beside the app. Anything else is the
+    operator's choice (typed or picked with the native dialog), absolute or
+    relative to the app folder. It is created if it does not exist yet, and a
+    folder that cannot be written to is refused here with a clear message,
+    rather than failing later inside the encoder with a half-started session.
+    """
+    text = str(raw or "").strip().strip('"')
+    if not text:
+        parent = RECORDINGS_DIR
+    else:
+        if "\0" in text:
+            raise HTTPException(400, "Output folder is not a valid path")
+        parent = Path(text).expanduser()
+        if not parent.is_absolute():
+            parent = ROOT / parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(400, f"Cannot use output folder {str(parent)!r}: {exc.strerror or exc}")
+    if not parent.is_dir():
+        raise HTTPException(400, f"Output folder {str(parent)!r} is not a folder")
+    if not os.access(parent, os.W_OK):
+        raise HTTPException(400, f"Output folder {str(parent)!r} is not writable")
+    return parent.resolve()
 
 
 def _unique_session_dir(parent: Path, stem: str) -> Path:
@@ -2112,6 +2139,7 @@ async def record_encoder_info():
             "rate_controls": RATE_CONTROLS, "multipass": MULTIPASS,
             "bit_depths": BIT_DEPTHS,
             "defaults": default_encoder_settings(),
+            "default_output_dir": str(RECORDINGS_DIR),
             "ffmpeg": exe is not None,
             "ffmpeg_path": exe,
             "ffmpeg_on_path": bool(_sh.which("ffmpeg")),
@@ -2257,7 +2285,7 @@ from .oneoffs import lhs_spontaneous as lhs
 _lhs_runner = lhs.LhsRunner()
 
 
-def _pick_path(kind: str) -> str:
+def _pick_path(kind: str, initial: str = "") -> str:
     """Open a native folder/file dialog ON THE SERVER and return the choice.
 
     The files are written by the server, so the path has to be one the server
@@ -2273,8 +2301,9 @@ def _pick_path(kind: str) -> str:
         root.withdraw()
         root.attributes("-topmost", True)
         if kind == "dir":
+            start = initial if initial and Path(initial).is_dir() else None
             return filedialog.askdirectory(parent=root, title="Select output folder",
-                                           mustexist=False) or ""
+                                           initialdir=start, mustexist=False) or ""
         return filedialog.askopenfilename(
             parent=root, title="Load characterization config",
             filetypes=[("Characterization config", "config.json"), ("JSON", "*.json"),
@@ -2283,21 +2312,24 @@ def _pick_path(kind: str) -> str:
         root.destroy()
 
 
-async def _pick(kind: str) -> dict:
+async def _pick(kind: str, initial: str = "") -> dict:
     try:
         import tkinter  # noqa: F401
     except ImportError:
         raise HTTPException(501, "No native dialog on this server; type the path instead")
     try:
-        path = await asyncio.to_thread(_pick_path, kind)
+        path = await asyncio.to_thread(_pick_path, kind, initial)
     except Exception as exc:   # e.g. no display on a headless box
         raise HTTPException(501, f"Native dialog unavailable ({exc}); type the path instead")
     return {"path": path}
 
 
 @app.post("/api/oneoffs/pick-dir")
-async def oneoffs_pick_dir():
-    return await _pick("dir")
+@app.post("/api/pick-dir")
+async def pick_dir(data: dict | None = None):
+    """Native folder dialog on the server, opened at `start` when it exists.
+    Shared by the Recording pane and the One-Offs."""
+    return await _pick("dir", str((data or {}).get("start") or "").strip())
 
 
 @app.post("/api/oneoffs/pick-file")
@@ -3238,7 +3270,7 @@ def _tracker_loop():
         if item is None:
             _tracker_stop.wait(_TRACKER_IDLE_WAIT)
             continue
-        frame, _source_frame_n = item
+        frame, source_frame_n = item
         try:
             if not _tracker_engine.has_active():
                 continue
@@ -3246,7 +3278,11 @@ def _tracker_loop():
             # something to reconcile against. Without it a slow tracker was
             # invisible in the sum and invisible in the budget.
             t_trk = time.perf_counter()
-            results = _tracker_engine.process(frame)
+            # Stamped with when the frame was GRABBED, not when this thread got
+            # to it: speeds are distances over the time between frames.
+            results = _tracker_engine.process(
+                frame, timestamp=frame_capture_time(source_frame_n),
+                frame_idx=source_frame_n)
             timings.record("Total", "track_total",
                            (time.perf_counter() - t_trk) * 1000.0)
             _tracker_count += 1

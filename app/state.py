@@ -702,7 +702,25 @@ def next_source_frame_n() -> int:
     """
     global _source_frame_n
     _source_frame_n += 1
-    return _source_frame_n
+    n = _source_frame_n
+    # The moment of the grab, kept for a short while so a consumer several hops
+    # downstream can still ask when its frame was captured. Measuring velocity
+    # needs the time BETWEEN frames, and the time a frame reaches the tracker
+    # (after the filters, the pool and a 2 ms poll) is not that.
+    _capture_times[n] = time.perf_counter()
+    _capture_times.pop(n - _CAPTURE_TIMES_KEPT, None)
+    return n
+
+
+_CAPTURE_TIMES_KEPT = 1024
+_capture_times: dict[int, float] = {}
+
+
+def frame_capture_time(source_frame_n) -> float | None:
+    """perf_counter() at the grab of `source_frame_n`, or None if it has aged out."""
+    if source_frame_n is None:
+        return None
+    return _capture_times.get(source_frame_n)
 
 
 def broadcast_frame(frame_bgr, source_frame_n=None):

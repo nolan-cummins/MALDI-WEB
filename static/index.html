@@ -278,7 +278,7 @@
                 Ax <input id="trk-ax" type="number" /> Ay <input id="trk-ay" type="number" />
                 Bx <input id="trk-bx" type="number" /> By <input id="trk-by" type="number" />
                 <button id="btn-trk-fit-gate" class="btn btn-sm"
-                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only , a hand-placed gate (at the needle tip, say) is never moved unless you ask. The channel is detected once and held; only this button re-detects it.">Fit to walls</button>
+                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only , a hand-placed gate (at the needle tip, say) is never moved unless you ask.">Fit to walls</button>
               </div>
               <div id="trk-array-fields" class="array-fields" hidden>
                 <div class="array-gate-row">
@@ -294,9 +294,9 @@
                   <button id="btn-trk-edit-end" class="btn btn-sm">Redraw</button>
                 </div>
                 <div class="array-gate-row">
-                  <span class="subtle" style="flex:1" title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Held geometry</span>
+                  <span class="subtle" style="flex:1" title="The channel is the four-sided shape the Start and End lines make, straightened into a rectangle to read the profile. It is exactly what you drew; nothing is detected automatically. Fit is optional: it looks for the channel walls and snaps both lines to them.">Channel = your two lines</span>
                   <button id="btn-trk-recalibrate" class="btn btn-sm"
-                    title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
+                    title="Optional. Detect the channel walls on the current frame and snap the Start and End lines to them (wall to wall, square to the flow). Use it if drawing the lines by hand is awkward; check the result with Show wall detection. If no channel is found the lines stay exactly as drawn.">Fit to walls</button>
                 </div>
                 <div class="array-gate-row">
                   <label class="subtle" style="flex:1" title="Draw what the channel-wall detection saw on the stream, to tell whether a bad fit is the walls not being found or something else. Magenta: the outlines of the thresholded corridor. Orange: a method's wall lines (lime: the pair in use). Cyan dots: where the profile fit read the channel's edges (red: rejected as outliers). Yellow dots: where the contour method found the bright run."><input type="checkbox" id="trk-show-walls" /> Show wall detection</label>
@@ -343,7 +343,14 @@
             <legend>Recording</legend>
             <div class="rec-row">
               <label for="rec-location">Name</label>
-              <input id="rec-location" placeholder="my_experiment (saved as recordings/NAME_timestamp/)" />
+              <input id="rec-location" placeholder="my_experiment (saved as FOLDER/NAME_timestamp/)" />
+            </div>
+            <div class="rec-row rec-dir">
+              <label for="rec-dir">Folder</label>
+              <input id="rec-dir" placeholder="recordings/ (default); type a path or browse" spellcheck="false"
+                     title="Where the session folder is created. Blank uses the app's recordings/ folder. A folder that does not exist yet is created." />
+              <button id="btn-rec-dir" class="btn btn-sm" type="button" title="Browse for the output folder">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg></button>
             </div>
             <div class="rec-row">
               <label for="rec-fps">Target FPS</label>

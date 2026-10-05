@@ -898,6 +898,23 @@ function scheduleCameraInfoRefresh() {
     btn.disabled = false; btn.textContent = label;
   });
 
+  // Output folder: remembered per browser, and picked with the server's native
+  // dialog (the files are written by the server, so only it can name a folder
+  // it can open). Typing a path always works, which is the fallback when the
+  // server has no display for a dialog.
+  try { $("rec-dir").value = localStorage.getItem("maldi.recDir") || ""; } catch (e) { /* default */ }
+  $("rec-dir").addEventListener("input", () => {
+    try { localStorage.setItem("maldi.recDir", $("rec-dir").value.trim()); } catch (e) { /* per-viewer */ }
+  });
+  $("btn-rec-dir").addEventListener("click", async () => {
+    try {
+      const r = await api("POST", "/api/pick-dir", { start: $("rec-dir").value.trim() });
+      if (r.path) {
+        $("rec-dir").value = r.path;
+        $("rec-dir").dispatchEvent(new Event("input"));
+      }
+    } catch (e) { toast(`${e.message}`, "err"); $("rec-dir").focus(); }
+  });
   els.btnRecord.addEventListener("click", async () => {
     try {
       const body = { fps: +els.recFps.value || 30,
@@ -907,8 +924,10 @@ function scheduleCameraInfoRefresh() {
                      overlay_scale: overlayScale(),
                      encoder_settings: encoderSettings() };
       if (els.recLocation.value.trim()) body.save_location = els.recLocation.value.trim();
+      const dir = $("rec-dir").value.trim();
+      if (dir) body.output_dir = dir;
       const r = await api("POST", "/api/record/start", body);
-      toast(`Recording to ${r.session.split("/").pop()}/`, "ok");
+      toast(`Recording to ${r.session.split(/[\\/]/).pop()}/`, "ok");
     } catch (e) { toast(`Record: ${e.message}`, "err"); }
   });
   els.btnStopRecord.addEventListener("click", async () => {
@@ -1619,7 +1638,7 @@ function scheduleCameraInfoRefresh() {
         if (item) openTracker(item.dataset.name);
       };
       // The editor panels are hidden until a tracker is selected, and the
-      // array's Recalibrate button lives inside one of them. Without this the
+      // array's Fit to walls button lives inside one of them. Without this the
       // button is unreachable and silently does nothing. Restore the previous
       // selection, or fall back to the first tracker.
       if (!selectedTracker && trackersCache.length) {
@@ -1729,26 +1748,16 @@ function scheduleCameraInfoRefresh() {
              threshold: 128, inverted: false, edge_trigger: "both" };
   }
 
-  // The hand-drawn gates only say WHERE along the channel to look; the server
-  // re-measures the channel and rewrites the gates to its edges. That stable
-  // anchor is the ROI, so every redraw has to send it , otherwise the server
-  // would keep re-deriving the ROI from gates it had already rewritten, and
-  // the channel would drift a little further on each redraw.
-  function gateMid(g) {
-    return [(g.point_a[0] + g.point_b[0]) / 2, (g.point_a[1] + g.point_b[1]) / 2];
-  }
-  function withRoi(t, startGate, endGate) {
-    t.roi = [gateMid(startGate), gateMid(endGate)];
-    return t;
-  }
-
+  // An array's channel is the four-sided shape its two gates make, exactly as
+  // drawn; the server straightens that quad into a rectangle to read it. Nothing
+  // re-detects the walls unless the operator presses Fit to walls.
   // `pending` is passed in rather than read from the module variable, because the
   // completion path calls exitDrawMode() first and that deliberately clears it.
   async function createArrayTracker(pending) {
     const p = pending || pendingArray;
     if (!p) return;
     const existing = p.existing;
-    const t = withRoi({
+    const t = {
       ...(existing || {}),
       name: p.name, type: "array",
       enabled: existing ? existing.enabled !== false : true,
@@ -1756,7 +1765,8 @@ function scheduleCameraInfoRefresh() {
       end_gate: { ...p.end, name: "End" },
       actions: existing ? (existing.actions || []) : [],
       color: [0, 255, 0],
-    }, p.start, p.end);
+    };
+    delete t.roi;                      // retired: older saved trackers carried one
     pendingArray = null;
     const list = existing
       ? trackersCache.map(x => (x.name === t.name ? t : x))
@@ -1786,10 +1796,6 @@ function scheduleCameraInfoRefresh() {
       // discarded, so moving the Threshold slider and pressing Save did nothing.
       return { ...base, type: "array",
         start_gate: t.start_gate, end_gate: t.end_gate,
-        // Preserve the existing ROI: saving a threshold or an edge action is
-        // not a redraw, and sending a fresh ROI here would re-anchor wall
-        // detection on the server-rewritten gates.
-        roi: t.roi || [gateMid(t.start_gate), gateMid(t.end_gate)],
         threshold: +$("trk-thresh").value, inverted: $("trk-inv").checked,
         allow_partial: $("trk-partial").checked,
         depth_um: +$("trk-depth").value > 0 ? +$("trk-depth").value : null,
@@ -1843,11 +1849,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     });
   }
 
-  // Recalibrate (array) and Fit to walls (line gate) are the ONLY things that
-  // re-detect the channel. Threshold, edge and save changes deliberately leave
-  // the geometry alone: the channel is static for a run, and re-detecting from
-  // an arbitrary frame made the overlay jump every time any of those was
-  // touched. P25: a line gate joins the array here, as an opt-in.
+  // Fit to walls is OPTIONAL and the only thing that detects the channel, for an
+  // array and a line gate alike. The gates are whatever the operator drew; this
+  // snaps them to the detected walls, and leaves them alone if none are found.
   async function fitToWalls() {
     const t = trackersCache.find(t => t.name === selectedTracker);
     if (!t) return toast("Select a tracker first", "err");
@@ -1871,10 +1875,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
         await api("PUT", "/api/trackers", { trackers: trackersCache });
         await loadTrackers();
         openTracker(selectedTracker);
-        toast(isArray ? "Channel re-detected; gates re-cropped to the walls"
+        toast(isArray ? "Start and end gates fitted to the channel walls"
                       : "Gate fitted to the channel walls", "ok");
       } else {
-        toast(isArray ? "Channel re-detected , no channel found to snap the gates to"
+        toast(isArray ? "No channel found , the start and end gates were left exactly as drawn"
                       : "No channel found , the gate was left exactly as drawn", "err");
       }
     } catch (e) { toast(`Fit: ${e.message}`, "err"); }
@@ -2530,7 +2534,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // ── Wall detection debug ("Show wall detection") ────────────────────────
   // The server keeps what the last detection saw (GET /api/trackers/{n}/walls);
-  // it changes only when the gates move or Recalibrate is pressed, so it is
+  // it changes only when the gates move or Fit to walls is pressed, so it is
   // polled gently while the box is ticked and drawn from the cache.
   function wallsShown() { return !!($("trk-show-walls") && $("trk-show-walls").checked); }
 
@@ -2765,10 +2769,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
             const redraw = pendingArray.redraw;
             const t = { ...pendingArray.existing,
                         [redraw]: { ...drawn, name: redraw === "start_gate" ? "Start" : "End" } };
-            // A redraw is a new hand-drawn anchor, so the ROI is rebuilt from
-            // whichever pair of gates we now have.
-            withRoi(t, redraw === "start_gate" ? drawn : t.start_gate,
-                       redraw === "end_gate" ? drawn : t.end_gate);
+            delete t.roi;
             gatePts = [];
             exitDrawMode();
             try {
@@ -4884,7 +4885,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   loadStageSettings();
   loadRecordings();
   // The tracker editor stays hidden until a tracker is selected, and the array's
-  // Recalibrate button lives inside it. Loading the list at startup is what makes
+  // Fit to walls button lives inside it. Loading the list at startup is what makes
   // that button reachable at all.
   loadTrackers();
   loadEncoderInfo();

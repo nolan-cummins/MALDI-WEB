@@ -8,7 +8,8 @@ _tracked-interval bookkeeping, which a DOM assertion cannot see.
 import sys
 import numpy as np
 
-sys.path.insert(0, "/home/nolan/google/research/ESI & Droplet/MALDI-WEB")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.trackers import ChannelTracker, LineGate
 
 LENGTH, WIDTH = 200, 40
@@ -36,9 +37,9 @@ def channel():
 def make_tracker():
     return ChannelTracker(
         name="A", type="array", enabled=True,
-        start_gate=LineGate(point_a=(20.0, 2.0), point_b=(20.0, 37.0),
+        start_gate=LineGate(point_a=(20.0, 10.0), point_b=(20.0, 29.0),
                             name="Start", threshold=128, inverted=False),
-        end_gate=LineGate(point_a=(180.0, 2.0), point_b=(180.0, 37.0),
+        end_gate=LineGate(point_a=(180.0, 10.0), point_b=(180.0, 29.0),
                           name="End", threshold=128, inverted=False),
         threshold=128, inverted=False,
     )
@@ -100,16 +101,33 @@ for frame in range(30):
     t3b.evaluate(img, frame_idx=frame, timestamp=frame * 0.01)
 check("flickering-contrast droplet counted once", t3b._count == 1, f"count={t3b._count}")
 
-# ── 4. walls, not the drawn gates, define the channel ─────────────────────
+# ── 4. the drawn gates define the channel; Fit snaps them to the walls ─────
 t4 = make_tracker()
 img = channel()
 t4.evaluate(img, frame_idx=0, timestamp=0.0)
-check("walls detected around the channel", t4._wall_cache is not None,
+check("nothing is detected on a normal frame", t4._wall_cache is None and t4._wall_detections == 0,
+      f"cache={t4._wall_cache} detections={t4._wall_detections}")
+check("quad is the drawn gates, corner for corner",
+      t4._quad is not None and len(t4._quad) == 4
+      and sorted(map(tuple, t4._quad)) == sorted([(20.0, 10.0), (20.0, 29.0), (180.0, 10.0), (180.0, 29.0)]),
+      f"quad={t4._quad}")
+check("Fit finds the walls on request", t4.snap_gates(img) is True and t4._wall_cache is not None,
       f"cache={t4._wall_cache}")
-check("wall flag reported", getattr(t4, "_walls_found", None) is True,
-      f"walls_found={getattr(t4, '_walls_found', None)}")
-check("quad spans gate to gate",
-      t4._quad is not None and len(t4._quad) == 4, f"quad={t4._quad}")
+
+# ── 5. gates drawn wider than the channel are NOT silently refitted ─────────
+# A hand-drawn line that overshoots the walls reads background as channel;
+# that is the operator's drawing, and fixing it is what Fit is for.
+wide = ChannelTracker(
+    name="W", type="array", enabled=True,
+    start_gate=LineGate(point_a=(20.0, 2.0), point_b=(20.0, 37.0), name="Start"),
+    end_gate=LineGate(point_a=(180.0, 2.0), point_b=(180.0, 37.0), name="End"),
+    threshold=128)
+wide.evaluate(img, frame_idx=0, timestamp=0.0)
+check("overshooting gates stay as drawn (no auto fit)",
+      wide._wall_detections == 0 and wide.start_gate.point_a == (20.0, 2.0), wide.start_gate.point_a)
+check("Fit tightens them to the walls", wide.snap_gates(img) is True
+      and abs(wide.start_gate.point_b[1] - wide.start_gate.point_a[1]) < 24,
+      (wide.start_gate.point_a, wide.start_gate.point_b))
 
 print("FAILURES:" if fails else "all array-count checks passed", *fails)
 sys.exit(1 if fails else 0)

@@ -151,6 +151,8 @@ h1 { font-size: 1.3rem; }
 }
 /* Two label+control pairs on one line. */
 .rec-row.duo { grid-template-columns: 116px minmax(0, 1fr) 116px minmax(0, 1fr); }
+/* Folder row: label, path, browse button. */
+.rec-row.rec-dir { grid-template-columns: 116px minmax(0, 1fr) auto; }
 .rec-row label { font-size: 0.85rem; color: #bbb; }
 /* Every control fills its column, so no control is content-sized and the two
    halves of a duo row stay the same width. min-width:0 lets a select actually

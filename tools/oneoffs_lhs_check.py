@@ -234,8 +234,10 @@ LENGTH, WIDTH = 200, 40
 def tracker(inverted):
     return ChannelTracker(
         name="A", type="array", enabled=True,
-        start_gate=LineGate(point_a=(20.0, 2.0), point_b=(20.0, 37.0), name="Start"),
-        end_gate=LineGate(point_a=(180.0, 2.0), point_b=(180.0, 37.0), name="End"),
+        # Drawn wall to wall across the channel (rows 10..29): the gates ARE the
+        # channel, nothing is fitted behind the operator's back.
+        start_gate=LineGate(point_a=(20.0, 10.0), point_b=(20.0, 29.0), name="Start"),
+        end_gate=LineGate(point_a=(180.0, 10.0), point_b=(180.0, 29.0), name="End"),
         threshold=128, inverted=inverted)
 
 
@@ -288,8 +290,7 @@ raw = t.run_stats(1.0)
 check("uncalibrated: um values and flow are null, px kept",
       raw["avg_size_um"] is None and raw["avg_velocity_um_s"] is None
       and raw["flow_rate_nl_min"] is None and raw["avg_size_px"] is not None, raw)
-# The gates are re-cut to the detected walls on evaluation (the 20 px channel
-# reads as 21 px wall to wall), so the width is whatever the gates are now.
+# The width is the drawn gates' length (the 20 px channel, drawn 19 px apart).
 gate_len = [float(np.hypot(g.point_b[0] - g.point_a[0], g.point_b[1] - g.point_a[1]))
             for g in (t.start_gate, t.end_gate)]
 WIDTH_PX = t.channel_width_px()

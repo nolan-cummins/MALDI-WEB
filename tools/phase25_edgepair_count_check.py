@@ -9,7 +9,8 @@ droplet with ragged shoulders reported 31.
 import sys
 import numpy as np
 
-sys.path.insert(0, "/home/nolan/google/research/ESI & Droplet/MALDI-WEB")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.trackers import ChannelTracker, LineGate, _edge_pairs
 
 LENGTH, WIDTH = 200, 40
@@ -23,7 +24,7 @@ def check(name, cond, info=""):
 
 
 def channel():
-    """Bright interior, dark walls: the gates must cross both walls."""
+    """Bright interior, dark walls. The gates are drawn wall to wall (rows 10..29)."""
     img = np.full((WIDTH, LENGTH), 20, np.uint8)
     img[10:30, :] = 200
     return img
@@ -32,9 +33,9 @@ def channel():
 def make_tracker(threshold=128, inverted=False):
     return ChannelTracker(
         name="A", type="array", enabled=True,
-        start_gate=LineGate(point_a=(20.0, 2.0), point_b=(20.0, 37.0),
+        start_gate=LineGate(point_a=(20.0, 10.0), point_b=(20.0, 29.0),
                             name="Start", threshold=threshold, inverted=inverted),
-        end_gate=LineGate(point_a=(180.0, 2.0), point_b=(180.0, 37.0),
+        end_gate=LineGate(point_a=(180.0, 10.0), point_b=(180.0, 29.0),
                           name="End", threshold=threshold, inverted=inverted),
         threshold=threshold, inverted=inverted,
     )

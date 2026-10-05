@@ -18,6 +18,17 @@ every frame `processed.mkv` skipped is still in both. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for why the two feeds are fed from different
 threads.
 
+**Where it goes.** The Recording pane's **Folder** field is where the session
+folder is created (`FOLDER/NAME_timestamp/`). Leave it blank for the app's own
+`recordings/`; otherwise type a path or press the folder button for the server's
+folder dialog (it opens on the machine running the server). The path can be
+absolute or relative to the app folder, and a folder that does not exist yet is
+created. A path that is a file, or that cannot be created or written to, is
+refused at Record with the reason, before anything starts. The choice is
+remembered in the browser. The request field is `output_dir`; `save_location` is
+still only the folder-name stem. Loading a recording back for test playback is
+still limited to `recordings/`.
+
 **Units.** Everything recorded is in px: `data.csv`'s tracker columns
 (`speed_px_s`, `width_px`) and the videos. To convert, `manifest.json` stores
 `magnification` and `um_per_px` as they were at record start (the camera pane's

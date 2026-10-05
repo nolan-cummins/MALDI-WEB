@@ -183,6 +183,155 @@ GAP_BRIDGE_LIMIT = 24.0
 # splits one passage into two, and the counter reports the droplet twice.
 
 
+class _EdgeTracks:
+    """Velocity from each threshold crossing followed over many frames.
+
+    A droplet's two edges are tracked on their own, and an edge's velocity is
+    the least-squares slope of its position against time over its recent
+    samples. Differencing consecutive frames, which this replaces, has two
+    faults that grow with the frame rate. The noise in one edge position (a
+    fraction of a pixel) is divided by a frame interval of a few milliseconds,
+    and keeping only the forward steps turns that noise into a bias. A fit over
+    N frames cuts the noise by roughly N^1.5 and keeps the zero-mean noise.
+
+    Edges are matched to the position the track predicts for this frame, so a
+    fast droplet that moves further than its own width per frame is still
+    followed. A track that has seen no edge for _COAST_FRAMES frames is over;
+    its final velocity joins the run's per-droplet-edge speeds, one entry each,
+    so a slow droplet does not outweigh a fast one by being in view longer.
+    Only forward (start -> end) motion that actually travelled is reported.
+    """
+    WINDOW = 48                # samples the live fit looks back over
+    MIN_SAMPLES = 3            # fewer is noise ...
+    MIN_FAST_PX = 4.0          # ... unless the edge moved far enough to be sure
+    MIN_TRAVEL_PX = 1.0        # a track that never moved is not a droplet in flow
+    BACK_TOL_PX = 1.0          # sub-pixel jitter may step an edge slightly back
+    END_MARGIN_PX = 3.0        # crossings this close to either end are not trusted:
+                               # the warp is clamped there, so they read fast
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.tracks: list[dict] = []
+        self.finished: deque = deque(maxlen=200_000)     # (speed, weight)
+        self._sum = 0.0                                  # sum of speed * weight
+        self._weight = 0.0
+        self._last_t: float | None = None
+
+    @staticmethod
+    def _slope(track):
+        n = len(track["t"])
+        if n < 2:
+            return None
+        t = np.fromiter(track["t"], float, n)
+        x = np.fromiter(track["x"], float, n)
+        t -= t.mean()
+        denom = float(np.dot(t, t))
+        if denom <= 0.0:
+            return None
+        return float(np.dot(t, x - x.mean()) / denom)
+
+    def _usable(self, track):
+        """(speed, weight) if the track is a real forward measurement, else None.
+
+        The weight is the inverse variance of the slope, sum((t - mean t)^2):
+        a track that spans more time pins the speed down far better than three
+        frames of one, and the mean should say so.
+        """
+        n = len(track["t"])
+        travel = track["x"][-1] - track["x"][0]
+        enough = n >= self.MIN_SAMPLES or (n == 2 and travel >= self.MIN_FAST_PX)
+        if not enough or travel < self.MIN_TRAVEL_PX:
+            return None
+        t = np.fromiter(track["t"], float, n)
+        x = np.fromiter(track["x"], float, n)
+        t -= t.mean()
+        weight = float(np.dot(t, t))
+        if weight <= 0.0:
+            return None
+        v = float(np.dot(t, x - x.mean()) / weight)
+        return (v, weight) if v > 0.0 else None
+
+    def update(self, crossings, t, length):
+        """Advance every track with this frame's crossings; return live speeds."""
+        if self._last_t is not None and t <= self._last_t:
+            return self.live_speeds()           # a repeated or earlier stamp tells nothing
+        self._last_t = t
+        reach = max(GAP_BRIDGE_LIMIT, 0.25 * float(length))
+        margin = self.END_MARGIN_PX
+        crossings = [(pos, k) for pos, k in crossings if margin <= pos <= length - 1 - margin]
+        taken_c, taken_t = set(), set()
+        for kind in (True, False):
+            cs = [(i, pos) for i, (pos, k) in enumerate(crossings) if k == kind]
+            ts = [(j, tr) for j, tr in enumerate(self.tracks) if tr["kind"] == kind]
+            cand = []
+            for i, pos in cs:
+                for j, tr in ts:
+                    last = tr["x"][-1]
+                    v = tr["v"]
+                    if v is None:
+                        lo, hi, pred = last - self.BACK_TOL_PX, last + reach, last
+                    else:
+                        pred = last + v * (t - tr["t"][-1])
+                        tol = 2.0 + 0.3 * abs(pred - last)
+                        lo, hi = pred - tol, pred + tol
+                    if lo <= pos <= hi:
+                        cand.append((abs(pos - pred), i, j))
+            for _, i, j in sorted(cand):
+                if i in taken_c or j in taken_t:
+                    continue
+                taken_c.add(i); taken_t.add(j)
+                tr = self.tracks[j]
+                tr["t"].append(t); tr["x"].append(float(crossings[i][0])); tr["missed"] = 0
+                tr["v"] = self._slope(tr) if len(tr["t"]) >= 2 else None
+        for i, (pos, kind) in enumerate(crossings):
+            if i not in taken_c:
+                self.tracks.append({"kind": kind, "v": None, "missed": 0,
+                                    "t": deque([t], maxlen=self.WINDOW),
+                                    "x": deque([float(pos)], maxlen=self.WINDOW)})
+        keep = []
+        for j, tr in enumerate(self.tracks):
+            if j not in taken_t and tr["t"][-1] != t:
+                tr["missed"] += 1
+                if tr["missed"] > _COAST_FRAMES:
+                    self._finish(tr)
+                    continue
+            keep.append(tr)
+        self.tracks = keep
+        return self.live_speeds()
+
+    def _finish(self, track):
+        got = self._usable(track)
+        if got is not None:
+            if len(self.finished) == self.finished.maxlen:
+                v0, w0 = self.finished[0]           # the deque is about to drop it
+                self._sum -= v0 * w0
+                self._weight -= w0
+            self.finished.append(got)
+            self._sum += got[0] * got[1]
+            self._weight += got[1]
+
+    def live_speeds(self):
+        out = []
+        for tr in self.tracks:
+            if tr["missed"] == 0:
+                got = self._usable(tr)
+                if got is not None:
+                    out.append(got[0])
+        return out
+
+    def mean(self):
+        """The run's mean speed, finished tracks plus live ones, weighted by how
+        well each is measured. Cheap enough for the live readout every frame."""
+        total, weight = self._sum, self._weight
+        for tr in self.tracks:
+            got = self._usable(tr)
+            if got is not None:
+                total += got[0] * got[1]; weight += got[1]
+        return total / weight if weight > 0 else None
+
+
 def _segment_distance(segment, point):
     """Signed point-to-segment distance, via the notebook's pointPolygonTest."""
     (x0, y0), (x1, y1) = segment
@@ -980,20 +1129,15 @@ class ChannelTracker:
     # P7B: the geometry a wall miss was already reported for, so a permanent
     # miss logs one line rather than one per frame. Cleared by _invalidate_walls.
     _wall_miss_reported: tuple | None = field(default=None, repr=False)
-    # Where wall detection looks, as (start_mid, end_mid). This is the
-    # hand-drawn ROI and it is deliberately SEPARATE from the gates: the gates
-    # are rewritten to the detected channel's edges on every frame (see
-    # _adopt_channel_corners), so if the cache key were derived from the gates
-    # the key would change with the geometry it is supposed to be stable
-    # against, and the expensive detection would re-run forever.
-    _roi: tuple | None = field(default=None, repr=False)
+    # The last geometry problem reported (a degenerate or twisted gate pair),
+    # so a bad drawing logs once rather than once per frame.
+    _geometry_reported: tuple | None = field(default=None, repr=False)
     # P25: last frame's (fall, rise) edge pairs, each carrying a `counted`
     # flag. This is the ONLY cross-frame state the detector keeps: just enough
     # to measure speed and to count a droplet once. It replaced a pool of
     # tracked intervals that existed only to answer the same question, and
     # whose per-interval departure count multiplied one droplet into 31.
     _prev_pairs: list[dict] = field(default_factory=list, repr=False)
-    _prev_pair_time: float = field(default=0.0, repr=False)
     _live_pairs: list[dict] = field(default_factory=list, repr=False)
     _edges: list[dict] = field(default_factory=list, repr=False)
     _next_droplet_id: int = field(default=1, repr=False)
@@ -1015,11 +1159,11 @@ class ChannelTracker:
     # is kept here. Bounded so a tracker left running for days cannot grow
     # without limit; at a few hundred droplets/s that is still minutes of data.
     _run_widths: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
-    _run_speeds: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
-    # Running mean of the same speeds for the live readout, which cannot afford
-    # to average 200k samples per frame.
-    _run_speed_sum: float = field(default=0.0, repr=False)
-    _run_speed_n: int = field(default=0, repr=False)
+    # Velocity: each threshold crossing followed over many frames (see
+    # _EdgeTracks). `_inst_speeds` is the (time, speed) trace of the live
+    # estimate, which partial mode reads back to size a plug.
+    _edge_tracks: _EdgeTracks = field(default_factory=_EdgeTracks, repr=False)
+    _inst_speeds: deque = field(default_factory=lambda: deque(maxlen=4096), repr=False)
     # The run's time window, from the tracker's own frame timestamps, and the
     # droplets that ARRIVED inside it. Droplets already in the channel on the
     # first frame after a reset are counted at once (they complete on that
@@ -1037,7 +1181,6 @@ class ChannelTracker:
     _run_est_sizes: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
     # When each arrival happened, for the inter-arrival frequency.
     _run_arrival_ts: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
-    _prev_crossings: list = field(default_factory=list, repr=False)
     _live_partials: list = field(default_factory=list, repr=False)
 
     def __post_init__(self):
@@ -1055,18 +1198,12 @@ class ChannelTracker:
         return any(action.enabled and action.edge in (edge, "both") for action in self.actions)
 
     def _adopt_channel_corners(self, corners) -> None:
-        """Make the gates BE the detected channel edges.
+        """Make the gates BE the fitted channel edges (the explicit Fit action).
 
-        The operator's hand-drawn lines only say *where along the channel* to
-        look. The channel decides how wide it is and at what angle, so the gates
-        that actually measure it are the quad's own end edges , what the user
-        asked for: "set the start and end gates as those edges of the blue
-        rectangle, rather than the lines I drew to cross them". Before this the
-        gates stayed where they were drawn, so the red overlay lines and the
-        blue channel disagreed.
-
-        This is a fixed point: detecting again on the adopted gates returns the
-        same corners, because they ARE the corners.
+        Fitting is the one time the operator's drawn gates are rewritten: they
+        become the quad's own start and end edges, so the red gate lines and the
+        blue channel outline agree and the next fit starts from the fitted
+        channel. Nothing else ever moves a gate.
         """
         if self.type != "array" or not (self.start_gate and self.end_gate):
             return
@@ -1077,36 +1214,26 @@ class ChannelTracker:
         self.end_gate.point_b = (float(corners[2][0]), float(corners[2][1]))
 
     def _channel_midpoints(self):
-        """The stable ROI wall detection looks in, taken from _roi.
-
-        Deliberately NOT derived from the gates: the gates are rewritten to the
-        detected channel edges every frame, so a gate-derived key would change
-        with the geometry the cache is meant to be stable against, and the
-        expensive detection would re-run forever.
-        """
-        if self._roi is not None:
-            return self._roi
+        """(start_mid, end_mid): the centre of each drawn gate, or None."""
         if not (self.start_gate and self.end_gate):
             return None
         sa, sb = np.array(self.start_gate.point_a, float), np.array(self.start_gate.point_b, float)
         ea, eb = np.array(self.end_gate.point_a, float), np.array(self.end_gate.point_b, float)
-        self._roi = (tuple((sa + sb) / 2.0), tuple((ea + eb) / 2.0))
-        return self._roi
+        return tuple((sa + sb) / 2.0), tuple((ea + eb) / 2.0)
 
-    def set_roi(self, start_mid, end_mid) -> None:
-        """Latch a new hand-drawn ROI; the operator drew new gates."""
-        self._roi = ((float(start_mid[0]), float(start_mid[1])),
-                     (float(end_mid[0]), float(end_mid[1])))
-        self._invalidate_walls()
+    def _channel_corners(self, gray=None, detect=False):
+        """The channel as a four-sided polygon, plus the rectified strip size.
 
-    def _channel_corners(self, gray=None):
-        """Channel quad for rectification, from detected walls when possible.
+        The operator's two gates ARE the polygon: the start gate is one end of
+        the channel, the end gate the other, and the sides join their matching
+        endpoints. That quad is mapped onto a rectangle to read the profile
+        (see _rectify), so a channel that is slanted or narrows along its length
+        is straightened, exactly as drawn. Nothing is detected per frame.
 
-        The hand-drawn ROI says WHERE along the channel to look. The walls
-        define the channel itself: which way it runs, how wide it is, and
-        therefore how to rectify it. Treating the gates as the boundary, as an
-        earlier version did, gets the orientation wrong for any channel that is
-        not axis-aligned, which breaks the profile and with it droplet matching.
+        `detect=True` is the explicit Fit: find the channel walls in `gray`, and
+        when found, snap the gates to them (the polygon then follows the real
+        walls). It falls back to the drawn gates when no walls are found.
+        Returns None when the gates do not make a usable quad.
         """
         start, end = self.start_gate, self.end_gate
         if not start or not end: return None
@@ -1114,17 +1241,38 @@ class ChannelTracker:
         if mids is None: return None
         start_mid, end_mid = (np.array(m, float) for m in mids)
         axis = end_mid - start_mid
-        if np.linalg.norm(axis) < 4: return None
+        if np.linalg.norm(axis) < 4:
+            self._report_bad_geometry((np.array(start.point_a, float), np.array(start.point_b, float),
+                                       np.array(end.point_a, float), np.array(end.point_b, float)))
+            return None
 
-        walls = self._channel_walls(gray, start_mid, end_mid)
-        if walls is not None:
-            corners, width, length = self._corners_from_walls(walls, start_mid, end_mid)
-            if corners is not None:
-                self._adopt_channel_corners(corners)
-                return corners, width, length
+        if detect:
+            walls = self._channel_walls(gray, start_mid, end_mid)
+            if walls is not None:
+                corners, width, length = self._corners_from_walls(walls, start_mid, end_mid)
+                if corners is not None:
+                    self._adopt_channel_corners(corners)
+                    return corners, width, length
         sa, sb = np.array(start.point_a, float), np.array(start.point_b, float)
         ea, eb = np.array(end.point_a, float), np.array(end.point_b, float)
-        return self._corners_from_gates(sa, sb, ea, eb, axis)
+        geometry = self._corners_from_gates(sa, sb, ea, eb, axis)
+        if geometry is None:
+            self._report_bad_geometry((sa, sb, ea, eb))
+        return geometry
+
+    def _report_bad_geometry(self, pts) -> None:
+        key = tuple(round(float(v), 1) for p in pts for v in p)
+        if self._geometry_reported == key:
+            return
+        self._geometry_reported = key
+        try:
+            from .logging_bus import log_event
+            log_event("TRACKERS",
+                      f"{self.name}: the start and end gates do not form a usable channel "
+                      f"(too short, or the lines cross); redraw them", level="WARN",
+                      tracker=self.name)
+        except Exception:
+            pass
 
     def _max_channel_width(self):
         """Widest channel that is still credible for the gates as drawn.
@@ -1149,12 +1297,11 @@ class ChannelTracker:
     def _channel_walls(self, gray, start_mid, end_mid):
         """Detect the channel walls once per gate geometry.
 
-        Wall detection is contour work over the full frame, far too expensive to
-        repeat at 100 fps, so it is keyed on the gate geometry and recomputed
-        only when a gate actually MOVES , not on every threshold, edge or save.
-        (load_dict used to rebuild the tracker and drop this cache on every
-        PUT /api/trackers, which made the overlay jump each time.) An explicit
-        Recalibrate clears it; see _invalidate_walls.
+        Only the explicit Fit calls this (snap_gates); nothing runs it per
+        frame. It is contour work over the full frame, so the result is still
+        keyed on the gate geometry and polarity and recomputed only when a gate
+        moves, and Fit clears it first (see _invalidate_walls) so every press
+        looks at a fresh frame.
         """
         # Polarity is part of the key: an inverted tracker detects walls
         # differently (see _detect_walls), so toggling Inverted re-detects
@@ -1205,13 +1352,14 @@ class ChannelTracker:
     def wall_debug(self) -> dict:
         """The last wall detection's working, for the debug overlay.
 
-        `detected` is False until detection has run on a frame (an array only
-        detects while it is enabled and frames are flowing).
+        `detected` is False until Fit to walls has run: nothing detects on its
+        own.
         """
         dbg = self._wall_debug
         if not dbg:
-            return {"detected": False, "notes": ["No detection has run yet: the tracker "
-                                                  "needs to be enabled with a frame flowing."]}
+            return {"detected": False, "notes": ["No detection has run yet. The channel is "
+                                                  "your two gates as drawn; press Fit to walls "
+                                                  "to detect the walls and see how."]}
         out = dict(dbg)
         out["detected"] = True
         out["chosen"] = next((c["tag"] for c in dbg.get("candidates", []) if c["chosen"]), None)
@@ -1232,8 +1380,7 @@ class ChannelTracker:
         try:
             from .logging_bus import log_event
             log_event("TRACKERS",
-                      f"{self.name}: no channel walls found; using the drawn "
-                      f"gates until Recalibrate", level="WARN",
+                      f"{self.name}: no channel walls found; the gates stay as drawn", level="WARN",
                       tracker=self.name)
         except Exception:
             # Never let reporting a measurement break the measurement.
@@ -1282,7 +1429,7 @@ class ChannelTracker:
         # returns, so the operator can retry.
         if self._channel_walls(gray, start_mid, end_mid) is None:
             return False
-        self._channel_corners(gray)
+        self._channel_corners(gray, detect=True)
         return True
 
     def fit_gate(self, gray) -> bool:
@@ -1384,13 +1531,37 @@ class ChannelTracker:
 
     @staticmethod
     def _corners_from_gates(sa, sb, ea, eb, axis):
-        """Fallback when no wall is detected: use the gates as the boundary."""
+        """The drawn gates as a quad [start_a, start_b, end_b, end_a], or None.
+
+        Each gate is oriented on its OWN against the flow axis, so it does not
+        matter which way the operator dragged either line: start_a and end_a
+        always sit on the same side of the channel. Orienting only the start
+        gate (as this used to) left the end gate's endpoints swapped whenever
+        it was drawn the other way, and the quad twisted into a bow-tie.
+
+        None when the lines cannot bound a channel: a gate a couple of pixels
+        long, or a quad that is not convex (the gates cross, or the sides
+        fold back over each other), which no perspective map can straighten.
+        """
         direction = axis / np.linalg.norm(axis)
-        a, b, c, d = sa, sb, ea, eb
-        cross = float((b - a)[0] * direction[1] - (b - a)[1] * direction[0])
-        if cross < 0:
-            a, b, c, d = b, a, d, c
-        corners = np.float32([a, b, d, c])
+
+        def oriented(p, q):
+            cross = float((q - p)[0] * direction[1] - (q - p)[1] * direction[0])
+            return (p, q) if cross >= 0 else (q, p)
+
+        a, b = oriented(sa, sb)
+        c, d = oriented(ea, eb)
+        if min(np.linalg.norm(b - a), np.linalg.norm(d - c)) < 2.0:
+            return None
+        quad = [a, b, d, c]
+        signs = []
+        for i in range(4):
+            p0, p1, p2 = quad[i], quad[(i + 1) % 4], quad[(i + 2) % 4]
+            turn = float((p1 - p0)[0] * (p2 - p1)[1] - (p1 - p0)[1] * (p2 - p1)[0])
+            signs.append(turn)
+        if not (all(t > 1e-6 for t in signs) or all(t < -1e-6 for t in signs)):
+            return None
+        corners = np.float32(quad)
         width = _span_to_rows((np.linalg.norm(b - a) + np.linalg.norm(d - c)) / 2)
         length = max(2, int(round(np.linalg.norm(axis))))
         return corners, width, length
@@ -1586,12 +1757,12 @@ class ChannelTracker:
         if self._run_t0 is None:
             self._run_t0 = timestamp
         self._run_t_last = timestamp
+        # Velocity comes from the edges themselves, followed over many frames
+        # (see _EdgeTracks), so it needs no droplet pair: a plug longer than the
+        # array shows one edge and still has a speed. It is separate from the
+        # pair matching below, which only decides what to count.
+        self._track_speed(crossings, timestamp, length)
         if self.allow_partial:
-            # Speed from single edges, so a plug longer than the array (which
-            # is never a pair) still has one. Replaces the pair-based speed
-            # below in this mode rather than adding to it, so a frame is never
-            # sampled twice.
-            self._single_edge_speed(crossings, timestamp, length)
             self._live_partials = _open_spans(crossings, length)
         else:
             self._live_partials = []
@@ -1601,7 +1772,6 @@ class ChannelTracker:
         # rides along so a droplet is counted once, on completion, and never
         # recounted while it sits in the channel.
         previous = self._prev_pairs
-        dt = max(timestamp - self._prev_pair_time, 1e-9) if self._prev_pair_time else 0.0
         current = []
         used = set()
         for pair in pairs:
@@ -1626,11 +1796,6 @@ class ChannelTracker:
             else:
                 index, before = match; used.add(index)
                 item = dict(pair, counted=before.get("counted", False), timestamp=timestamp)
-                if dt > 0 and pair["width"] > 0:
-                    advance = (pair["fall"] + pair["rise"]) / 2 - (before["fall"] + before["rise"]) / 2
-                    if advance > 0 and not self.allow_partial:
-                        self._speed = advance / dt
-                        self._note_speed(self._speed)
             # Count on COMPLETION. A pair only exists once both of its edges are
             # inside the channel, so this fires once per droplet and the width
             # here is exact -- no clipping, no averaging, and no need to detect
@@ -1677,11 +1842,9 @@ class ChannelTracker:
         # one. Both read the live pairs, kept separately for one line.
         self._live_pairs = [item for item in current if "missed" not in item]
         self._prev_pairs = current
-        self._prev_pair_time = timestamp
         self._profile = raw_profile.astype(float).tolist()
         self._raw_profile = raw_profile.tolist() if raw_profile is not None else None
         self._quad = [[float(x), float(y)] for x, y in geometry[0]]
-        self._walls_found = self._wall_cache is not None
         self._contours = self._droplet_contours(geometry)
         self._edges = self._edge_markers(geometry)
         start_intensity = self.start_gate.mean_intensity(gray)
@@ -1731,28 +1894,16 @@ class ChannelTracker:
             return self._evaluate_array(gray, frame_idx, timestamp)
         return self._evaluate_gate(gray, frame_idx, timestamp)
 
-    def _single_edge_speed(self, crossings, timestamp, length):
-        """Speed from each edge's advance since last frame.
+    def _track_speed(self, crossings, timestamp, length):
+        """Feed this frame's crossings to the edge tracks and update the speed.
 
-        Every crossing is matched to the nearest previous crossing of the SAME
-        kind behind it (a leading edge to a leading edge), no further back than
-        half the array. One edge is enough, which is the point: a plug longer
-        than the array shows only one of its edges at a time. The frame's
-        speed is the median advance, so one mismatched edge cannot skew it.
+        `_speed` is the median over the live tracks, so one mismatched edge
+        cannot skew it, and it holds its last value while nothing is moving.
         """
-        prev, prev_t = self._prev_crossings, self._prev_pair_time
-        self._prev_crossings = list(crossings)
-        if not prev or not prev_t or timestamp <= prev_t:
-            return
-        reach = 0.5 * length
-        advances = []
-        for pos, entered in crossings:
-            behind = [pos - p for p, e in prev if e == entered and 0 < pos - p <= reach]
-            if behind:
-                advances.append(min(behind))
-        if advances:
-            self._speed = float(np.median(advances)) / (timestamp - prev_t)
-            self._note_speed(self._speed)
+        live = self._edge_tracks.update(crossings, timestamp, length)
+        if live:
+            self._speed = float(np.median(live))
+            self._inst_speeds.append((timestamp, self._speed))
 
     def _partial_gate_edge(self, edge, timestamp):
         """Pair edges at the start gate: falling (leading) then rising (trailing).
@@ -1766,30 +1917,25 @@ class ChannelTracker:
         if edge == "falling":
             if self._pend_fall is not None:
                 self._partial_discards += 1
-            self._pend_fall = (timestamp, len(self._run_speeds))
+            self._pend_fall = timestamp
             return
         if edge != "rising":
             return
         if self._pend_fall is None:
             self._partial_discards += 1
             return
-        t_fall, n_speeds = self._pend_fall
+        t_fall = self._pend_fall
         self._pend_fall = None
         duration = timestamp - t_fall
         self._count += 1
         self._run_arrivals += 1
         self._run_arrival_ts.append(timestamp)
         # Speed while THIS plug crossed the gate, else the latest one.
-        during = list(self._run_speeds)[n_speeds:] if n_speeds <= len(self._run_speeds) else []
+        during = [v for t, v in self._inst_speeds if t_fall <= t <= timestamp]
         speed = float(np.mean(during)) if during else self._speed
         if speed > 0 and duration > 0:
             self._width = speed * duration
             self._run_est_sizes.append(self._width)
-
-    def _note_speed(self, speed: float) -> None:
-        self._run_speeds.append(speed)
-        self._run_speed_sum += speed
-        self._run_speed_n += 1
 
     def channel_width_px(self) -> float | None:
         """The channel's width in frame px: the mean length of the start and end
@@ -1807,9 +1953,9 @@ class ChannelTracker:
 
         `droplet_count` is every droplet measured, including those already in
         the channel when the window opened. Sizes are the per-droplet widths at
-        completion and the velocity is the mean of every measured frame-to-frame
-        advance, both in rectified profile pixels (the tracker has no px->um
-        calibration).
+        completion and the velocity is the mean of the per-edge fitted speeds
+        (see _EdgeTracks), both in rectified profile pixels (the tracker has no
+        px->um calibration).
 
         `frequency_hz` is ARRIVALS per second: droplets that entered after the
         first frame, over the span of frames the tracker actually evaluated.
@@ -1818,7 +1964,7 @@ class ChannelTracker:
         short window's rate badly. `duration_s` is the fallback span when the
         tracker evaluated fewer than two frames.
         """
-        widths, speeds = list(self._run_widths), list(self._run_speeds)
+        widths, avg_speed = list(self._run_widths), self._edge_tracks.mean()
         estimated = list(self._run_est_sizes)
         count = int(self._count)
         span = (self._run_t_last - self._run_t0
@@ -1846,7 +1992,6 @@ class ChannelTracker:
             sizes, source = widths, "pair width"
         avg_size = float(np.mean(sizes)) if sizes else None
         avg_pair = float(np.mean(widths)) if widths else None
-        avg_speed = float(np.mean(speeds)) if speeds else None
         scale = _positive(self.um_per_px)
         width_px = self.channel_width_px()
         to_um = (lambda v: None if v is None or scale is None else round(v * scale, 3))
@@ -1946,7 +2091,7 @@ class ChannelTracker:
             data["depth_um"] = self.depth_um
             width_px = self.channel_width_px()
             data["channel_width_px"] = None if width_px is None else round(width_px, 2)
-            avg = self._run_speed_sum / self._run_speed_n if self._run_speed_n else None
+            avg = self._edge_tracks.mean()
             data["avg_speed_px_s"] = None if avg is None else round(avg, 3)
             flow = flow_rate(avg, width_px, self.um_per_px, self.depth_um)
             data["flow_rate_nl_min"] = None if flow is None else round(flow["flow_rate_nl_min"], 4)
@@ -1962,7 +2107,6 @@ class ChannelTracker:
         if self.type == "array":
             data.update({"start_gate": self.start_gate.as_dict(), "end_gate": self.end_gate.as_dict(),
                          "threshold": self.threshold, "inverted": self.inverted,
-                         "roi": [list(m) for m in self._roi] if self._roi else None,
                          "length_tolerance": self.length_tolerance,
                          "allow_partial": self.allow_partial,
                          "depth_um": self.depth_um})
@@ -1983,15 +2127,6 @@ class ChannelTracker:
                        length_tolerance=float(data.get("length_tolerance", 0.03)),
                        allow_partial=bool(data.get("allow_partial", False)),
                        depth_um=data.get("depth_um"))
-            roi = data.get("roi")
-            if roi and len(roi) == 2:
-                # The gates are now the DETECTED channel edges, so they change
-                # on their own as the channel is re-measured. The ROI is the
-                # operator's original draw and is what wall detection keys on;
-                # without it a reload would re-derive it from the already
-                # adopted gates and the channel would jump on every save.
-                tracker._roi = ((float(roi[0][0]), float(roi[0][1])),
-                                (float(roi[1][0]), float(roi[1][1])))
             return tracker
         return cls(name=data.get("name", "Tracker"), type="gate",
                    gates=[LineGate.from_dict(g) for g in data.get("gates", [])],
@@ -1999,7 +2134,7 @@ class ChannelTracker:
                    color=tuple(data.get("color", (255, 40, 40))), enabled=data.get("enabled", True))
 
     def reset_state(self):
-        self._prev_pairs.clear(); self._live_pairs.clear(); self._prev_pair_time = 0.0
+        self._prev_pairs.clear(); self._live_pairs.clear()
         self._edges.clear()
         self._intensity_history.clear(); self._edge_history.clear()
         self._profile.clear(); self._quad.clear(); self._contours.clear()
@@ -2008,12 +2143,12 @@ class ChannelTracker:
         # are accumulated until the next reset.
         self._count = 0
         self._speed = self._width = 0.0
-        self._run_widths.clear(); self._run_speeds.clear()
-        self._run_speed_sum = 0.0; self._run_speed_n = 0
+        self._run_widths.clear()
+        self._edge_tracks.reset(); self._inst_speeds.clear()
         self._run_t0 = self._run_t_last = None
         self._run_arrivals = 0
         self._pend_fall = None; self._partial_discards = 0
-        self._run_est_sizes.clear(); self._prev_crossings = []
+        self._run_est_sizes.clear()
         self._run_arrival_ts.clear()
         self._live_partials = []
         # Rewind the sample counter too: connected clients hold a cursor that now
@@ -2046,8 +2181,14 @@ class TrackerEngine:
     def get_tracker(self, name): return self.trackers.get(name)
     def has_active(self): return any(t.enabled for t in self.trackers.values())
     def clear_all(self): self.trackers.clear()
-    def process(self, frame_bgr, px_um=1.0):
-        results = []; now = time.perf_counter()
+    def process(self, frame_bgr, px_um=1.0, timestamp=None, frame_idx=0):
+        """Run every enabled tracker on one frame.
+
+        `timestamp` is when the frame was captured (perf_counter seconds); the
+        trackers' speeds are distances over the time between frames, so the
+        time the frame happened to reach this thread is only the fallback.
+        """
+        results = []; now = time.perf_counter() if timestamp is None else timestamp
         # Convert the frame to grey ONCE per frame, here, rather than inside
         # each tracker's evaluate(). With two trackers that was two identical
         # full-frame cvtColor calls, and profiling put 0.268 s of 0.381 s in
@@ -2063,7 +2204,7 @@ class TrackerEngine:
                     # Per-tracker rows, so a slow tracker is named rather than
                     # hidden inside one engine-wide number.
                     t_t = time.perf_counter()
-                    try: results.append(tracker.evaluate(gray, timestamp=now, px_um=px_um))
+                    try: results.append(tracker.evaluate(gray, frame_idx=frame_idx, timestamp=now, px_um=px_um))
                     except Exception as exc: print(f"[TRACKERS] {tracker.name} error: {exc}", flush=True)
                     timings.record("Tracking", tracker.name, (time.perf_counter() - t_t) * 1000.0)
         return results
@@ -2116,22 +2257,14 @@ class TrackerEngine:
                     # re-detects on its own.
                     tracker._wall_cache = old._wall_cache
                     tracker._wall_cache_key = old._wall_cache_key
-                    # The hand-drawn ROI is what the cache is keyed on and the
-                    # gates are now derived from it, so it must survive a reload
-                    # too. Without this the ROI would be re-derived from the
-                    # already-adopted gates and the channel would drift.
-                    tracker._roi = old._roi
             self.trackers = fresh
 
     def recalibrate(self, name: str | None = None, snap: bool = False,
                     gray=None) -> list[str]:
-        """Drop the cached wall geometry so the next frame re-detects it.
+        """Drop the cached wall geometry; with `snap`, fit the gates to the walls.
 
-        The channel is static for a run, so nothing else should trigger this:
-        but the stage drifts sub-pixel over a long session, and a recalibrate is
-        the honest way to refresh it. The gates are re-derived from the detected
-        channel on every frame (_adopt_channel_corners), so this needs no
-        separate snap step.
+        The fit is never automatic: the gates are the operator's drawing, and
+        only this (the Fit button) moves them.
         """
         with self._lock:
             targets = ([self.trackers[name]] if name in self.trackers
