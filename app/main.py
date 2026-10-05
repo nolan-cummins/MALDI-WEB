@@ -1,6 +1,6 @@
 """FastAPI application: routes, WebSocket, device orchestration."""
 from __future__ import annotations
-import json, time, asyncio, threading, re, queue
+import json, math, time, asyncio, threading, re, queue
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
@@ -105,7 +105,8 @@ def _load_config():
     try:
         with open(CONFIG_PATH) as f:
             cfg = json.load(f)
-        for legacy in ("sim", "sim_source", "sim_clip"):
+        # histogram_roi: the ROI is per session now and is never read back.
+        for legacy in ("sim", "sim_source", "sim_clip", "histogram_roi"):
             cfg.pop(legacy, None)
         return cfg
     except Exception:
@@ -211,8 +212,7 @@ async def startup():
     _watchdog.start_monitoring()
     # Trackers are per server session: they are not loaded from (or saved to)
     # trackers.json any more. A characterization run brings its own back from
-    # its config.json (see lhs_load).
-    _roi_restore()          # P20: the ROI survives a restart
+    # its config.json (see lhs_load). The histogram ROI is per session too.
 
 def _on_device_state(name, new_state, message):
     with state_lock:
@@ -283,6 +283,9 @@ async def get_config():
 
 @app.post("/api/config")
 async def post_config(data: dict):
+    # The page merges into a cached copy of the whole file, so its body can
+    # carry a stale "optics" block. /api/optics owns that one: drop it here.
+    data = {k: v for k, v in data.items() if k not in ("optics", "histogram_roi")}
     def write():
         cfg = _deep_merge(_load_config(), data)
         _save_config(cfg)
@@ -1145,40 +1148,17 @@ async def set_filter(data: dict):
     return {"ok": True, "filter": {k: f[k] for k in ("name", "enabled", "params", "scope")}}
 
 # ── Histogram ROI (Qt pre-processing parity) ────────────────────
+# Per server session, like the trackers: it is not saved to config.json, so a
+# restart starts with no ROI (and every roi-scoped filter acting globally).
 _histogram_roi: list | None = None  # [x1, y1, x2, y2] in frame px
-
-def _roi_restore():
-    """Re-apply a persisted ROI at startup.
-
-    P20: the ROI was a module global only, so it vanished on every server
-    restart. That was survivable when three filters quietly fell back to global;
-    now that every filter has an explicit scope switch, an ROI that vanishes
-    makes nine switches inert with no indication why. Persisted in config.json
-    alongside the other operator choices.
-    """
-    global _histogram_roi
-    roi = _load_config().get("histogram_roi")
-    if not (isinstance(roi, list) and len(roi) == 4):
-        return
-    try:
-        x1, y1, x2, y2 = (int(v) for v in roi)
-    except Exception:
-        return
-    if x2 - x1 < 4 or y2 - y1 < 4:
-        return
-    _histogram_roi = [x1, y1, x2, y2]
-    get_pipeline().roi = tuple(_histogram_roi)
 
 @app.post("/api/histogram/roi")
 async def set_histogram_roi(data: dict):
     global _histogram_roi
     roi = data.get("roi")
-    cfg = _load_config()
     if roi is None:
         _histogram_roi = None
         get_pipeline().roi = None
-        cfg["histogram_roi"] = None
-        _save_config(cfg)
         return {"ok": True, "roi": None}
     try:
         x1, y1, x2, y2 = (int(v) for v in roi)
@@ -1190,8 +1170,6 @@ async def set_histogram_roi(data: dict):
     # Filters with scope == "roi" apply inside the ROI; everything else stays
     # global. Which is which is per-filter state, not a hardcoded set.
     get_pipeline().roi = tuple(_histogram_roi)
-    cfg["histogram_roi"] = _histogram_roi
-    _save_config(cfg)
     return {"ok": True, "roi": _histogram_roi}
 
 @app.get("/api/histogram")
@@ -1206,6 +1184,66 @@ async def get_histogram():
     source = _filter_pipeline.histogram_frame()
     return {"bins": _filter_pipeline.histogram(source if source is not None else frame, _histogram_roi),
             "roi": _histogram_roi}
+
+# ── Optics: objective magnification and its µm/px ───────────────
+# A system setting (which objective is on the scope), so it lives in the root
+# config.json and survives restarts. Calibrations are per magnification; one
+# that has not been measured yet is null.
+MAGNIFICATIONS = ("20x", "10x", "4x")
+_OPTICS_DEFAULT = {"magnification": "20x",
+                   "um_per_px": {"20x": 0.531447395, "10x": 0.3776319968, "4x": None}}
+
+def _optics() -> dict:
+    """The saved optics merged over the defaults, for every magnification."""
+    saved = _load_config().get("optics")
+    saved = saved if isinstance(saved, dict) else {}
+    cal = dict(_OPTICS_DEFAULT["um_per_px"])
+    for mag, v in (saved.get("um_per_px") or {}).items():
+        if mag in cal:
+            try:
+                cal[mag] = float(v) if v is not None and float(v) > 0 else None
+            except (TypeError, ValueError):
+                pass
+    mag = saved.get("magnification")
+    if mag not in MAGNIFICATIONS:
+        mag = _OPTICS_DEFAULT["magnification"]
+    return {"magnification": mag, "um_per_px": cal,
+            "current_um_per_px": cal[mag], "magnifications": list(MAGNIFICATIONS)}
+
+@app.get("/api/optics")
+async def get_optics():
+    return await asyncio.to_thread(_optics)
+
+@app.post("/api/optics")
+async def set_optics(data: dict):
+    """Select a magnification and/or set calibrations: {magnification?,
+    um_per_px?: {"20x": 0.53, "4x": null}}. A null (or empty) value clears it."""
+    mag = data.get("magnification")
+    if mag is not None and mag not in MAGNIFICATIONS:
+        raise HTTPException(400, f"magnification must be one of {', '.join(MAGNIFICATIONS)}")
+    updates = {}
+    for k, v in (data.get("um_per_px") or {}).items():
+        if k not in MAGNIFICATIONS:
+            raise HTTPException(400, f"unknown magnification {k!r}")
+        if v is None or v == "":
+            updates[k] = None
+            continue
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"µm/px for {k} must be a number")
+        if not (math.isfinite(v) and v > 0):
+            raise HTTPException(400, f"µm/px for {k} must be greater than 0")
+        updates[k] = v
+
+    def write():
+        cur = _optics()
+        cfg = _load_config()
+        cfg["optics"] = {"magnification": mag or cur["magnification"],
+                         "um_per_px": {**cur["um_per_px"], **updates}}
+        _save_config(cfg)
+        return _optics()
+    return await asyncio.to_thread(write)
 
 # ── Scripts ─────────────────────────────────────────────────────
 SCRIPTS_DIR = ROOT / "scripts"
@@ -1669,6 +1707,7 @@ async def _start_recording(data: dict, session: Path) -> dict:
                     "started": time.time(), "spool_limit_bytes": spool_limit,
                     "encoder_fallback": encoder_fallback,
                     "overlay_scale": _overlay_scale,
+                    "optics": _optics(),
                     # P7H: pool drops at the moment recording started, so the
                     # stop can report the DELTA. raw.mkv and data.csv are fed
                     # straight from the capture thread and are therefore
@@ -1945,6 +1984,10 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
         # Frame px per CSS px the overlay was drawn at (the operator's view at
         # record start); null means the 1560 px default view was assumed.
         "overlay_scale": (meta or {}).get("overlay_scale"),
+        # The objective and its calibration at record start. um_per_px is null
+        # when that magnification has not been calibrated.
+        "magnification": ((meta or {}).get("optics") or {}).get("magnification"),
+        "um_per_px": ((meta or {}).get("optics") or {}).get("current_um_per_px"),
         "outputs": stats,
         "csv_rows": rows,
         # P7H: the recorder's own feed health. A non-zero *_full means the

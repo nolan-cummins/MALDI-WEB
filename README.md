@@ -30,7 +30,11 @@ nothing, the server is the reason, not your code.
 ## Usage
 
 - **Control** — camera stream with FPS/REC overlay, plus camera, pumps, stage
-  and recording panels.
+  and recording panels. The camera panel's **Magnification** (20x, 10x, 4x)
+  selects the objective; the pencil edits that objective's µm/px. Both are
+  system settings, saved under `optics` in the root `config.json`, and each
+  recording's `manifest.json` records the `magnification` and `um_per_px` in
+  effect (`null` for an uncalibrated objective).
 - **Scripts** — JSON script IDE and a run/stop list.
 - **Console** — command console and the mini console (button, lower right). See
   [docs/CONSOLE.md](docs/CONSOLE.md).

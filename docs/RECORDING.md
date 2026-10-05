@@ -53,7 +53,7 @@ by `tools/build_overlay_font.py`.
 | `data.csv` | Per-frame telemetry at **capture** rate: timestamp, `source_frame`, `perf_counter_ns`, pumps, stage XYZ, every filter's state, every tracker's fields. |
 | `raw.frames.csv` | `video_frame, source_frame` — the join key from `raw.mkv` to `data.csv`. |
 | `processed.frames.csv` | Same for `processed.mkv`. |
-| `manifest.json` | Geometry, fps, per-output encoder/pix_fmt/lossless/dropped, `csv_rows`, **`feeds_refused`**, `no_frames_dropped`, and what was *requested* vs *used*. |
+| `manifest.json` | Geometry, fps, `magnification` and `um_per_px` (the camera panel's objective at record start; `null` if uncalibrated), per-output encoder/pix_fmt/lossless/dropped, `csv_rows`, **`feeds_refused`**, `no_frames_dropped`, and what was *requested* vs *used*. |
 | `data.events.jsonl` | Append-only session log: `record_start`, `recording_stop`. Survives restarts. |
 | `*.mkv.log` | ffmpeg's stderr. |
 

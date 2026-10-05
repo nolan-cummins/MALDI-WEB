@@ -556,6 +556,73 @@ function scheduleCameraInfoRefresh() {
     } catch (e) {}
   }
 
+  // ── Optics: magnification and its µm/px ──────────────────
+  // A system setting kept in the root config.json by /api/optics. The pencil
+  // edits the calibration of the magnification currently selected.
+  let optics = null;
+  function renderOptics() {
+    if (!optics) return;
+    $("cam-mag").value = optics.magnification;
+    const v = optics.um_per_px[optics.magnification];
+    const el = $("cam-mag-scale");
+    el.textContent = v == null ? "not calibrated" : `${+v.toPrecision(6)} µm/px`;
+    el.classList.toggle("unset", v == null);
+  }
+  async function loadOptics() {
+    try { optics = await api("GET", "/api/optics"); renderOptics(); } catch (e) {}
+  }
+  async function saveOptics(body) {
+    try {
+      optics = await api("POST", "/api/optics", body);
+      renderOptics();
+      return true;
+    } catch (e) {
+      toast(`Magnification: ${e.message}`, "err");
+      renderOptics();
+      return false;
+    }
+  }
+  function magEditing() { return !$("cam-mag-input").hidden; }
+  function magEdit(on) {
+    const input = $("cam-mag-input");
+    input.hidden = !on;
+    $("cam-mag-scale").hidden = on;
+    if (on) {
+      const v = optics && optics.um_per_px[optics.magnification];
+      input.value = v == null ? "" : v;
+      input.focus();
+      input.select();
+    }
+  }
+  async function magCommit() {
+    if (!magEditing() || !optics) return;
+    const raw = $("cam-mag-input").value.trim();
+    const mag = optics.magnification;
+    const v = raw === "" ? null : +raw;
+    if (v !== null && !(v > 0)) { toast("µm/px must be greater than 0", "err"); return; }
+    magEdit(false);
+    if (v === optics.um_per_px[mag]) return;
+    if (await saveOptics({ um_per_px: { [mag]: v } })) {
+      toast(v == null ? `${mag} calibration cleared` : `${mag}: ${v} µm/px saved`, "ok");
+    }
+  }
+  $("cam-mag").addEventListener("change", (e) => {
+    magEdit(false);
+    saveOptics({ magnification: e.target.value });
+  });
+  $("btn-mag-edit").addEventListener("click", () => {
+    if (magEditing()) magCommit(); else magEdit(true);
+  });
+  $("cam-mag-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); magCommit(); }
+    else if (e.key === "Escape") { e.preventDefault(); magEdit(false); }
+  });
+  // Clicking the pencil also blurs the input; let the click do the commit.
+  $("cam-mag-input").addEventListener("blur", (e) => {
+    if (e.relatedTarget === $("btn-mag-edit")) return;
+    magCommit();
+  });
+
 // ── stage (Qt control view) ──────────────────────────────
   let stageBuilt = false;
   function renderStage(stage) {
@@ -4621,6 +4688,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   loadSavedConfig();
   refreshPumpRanges();
   loadCameraInfo();
+  loadOptics();
   loadStageSettings();
   loadRecordings();
   // The tracker editor stays hidden until a tracker is selected, and the array's

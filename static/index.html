@@ -63,6 +63,10 @@
     <path d="M3.5 6.5h5l2 2.5h10v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z"
           fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
   </symbol>
+  <symbol id="icon-pencil" viewBox="0 0 24 24">
+    <path d="M15.5 4.5 19.5 8.5 8.5 19.5H4.5V15.5zM13 7l4 4" fill="none" stroke="currentColor"
+          stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
   <symbol id="icon-fullscreen" viewBox="0 0 24 24">
     <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none"
           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -196,6 +200,20 @@
                    Hence this row keeps an Apply button while the four above do not. -->
               <select id="cam-bitdepth"><option value="8">8-bit</option><option value="12">12-bit</option></select>
               <button id="btn-bd-apply" class="btn btn-sm">Apply</button>
+            </div>
+            <!-- The objective on the scope and its calibration. A system setting:
+                 saved in the root config.json (not a recording) by /api/optics,
+                 and written into every recording's manifest.json. -->
+            <div class="mag-row">
+              <label for="cam-mag">Magnification</label>
+              <select id="cam-mag"><option>20x</option><option>10x</option><option>4x</option></select>
+              <span id="cam-mag-scale" class="mag-scale" title="Calibration for this magnification"></span>
+              <input id="cam-mag-input" class="mag-input" type="number" step="any" min="0"
+                     placeholder="µm/px" hidden>
+              <button id="btn-mag-edit" class="btn-icon" title="Edit µm/px for this magnification"
+                      aria-label="Edit µm/px for this magnification">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pencil"/></svg>
+              </button>
             </div>
             <span id="cam-status" class="msg"></span>
           </fieldset>

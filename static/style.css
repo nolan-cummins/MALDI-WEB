@@ -116,6 +116,15 @@ h1 { font-size: 1.3rem; }
    number keep their widths because they are the readable part. */
 .cam-row { display: grid; grid-template-columns: 70px minmax(0, 1fr) 80px auto; gap: 8px; align-items: center; margin-bottom: 8px; min-width: 0; }
 .cam-row label { font-size: 0.85rem; color: #bbb; }
+/* Magnification: label | select | µm/px (or its editor) | pencil, packed left
+   so the pencil sits by what it edits. Its own row, since "Magnification" does
+   not fit the 70px slider-label track. */
+.mag-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; min-width: 0; }
+.mag-row select { width: auto; flex: 0 0 auto; }
+.mag-row label { font-size: 0.85rem; color: #bbb; }
+.mag-scale { font-size: 0.8rem; color: #8cf; font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mag-scale.unset { color: #888; font-family: inherit; }
+.mag-input { width: 110px; flex: 0 1 110px; min-width: 0; }
 
 /* Pumps: Qt-style blocks */
 .pump-row { display: grid; grid-template-columns: 110px 1fr 80px auto; gap: 8px; align-items: center; margin-bottom: 8px; }

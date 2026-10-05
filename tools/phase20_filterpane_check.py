@@ -9,7 +9,7 @@ Covers, behaviourally:
     and their old histogram controls being gone
   * the Histogram sitting inside the Filters dropdown
   * a per-filter-card +/- collapse that is independent per card
-  * the ROI surviving a server restart
+  * the ROI resetting on a server restart (it is per session)
 
 Every assertion reads the SERVER for anything the server owns. A check that
 only inspects the DOM would pass while the payload was silently dropped.
@@ -388,20 +388,20 @@ def main():
         page.close()
         b.close()
 
-    # ── ROI persistence across a restart ─────────────────────────────────
+    # ── The ROI is per session: a restart clears it ──────────────────────
     api("/api/histogram/roi", {"roi": [420, 320, 880, 690]}, "POST")
     subprocess.run(["bash", str(Path.home() / "src/scripts/restart-maldi.sh")],
                    capture_output=True, timeout=120)
-    got = None
+    got, up = "unreached", False
     for _ in range(30):
         time.sleep(1)
         try:
             got = api("/api/histogram").get("roi")
-            if got:
-                break
+            up = True
+            break
         except Exception:
             pass
-    check("the ROI survives a server restart", got == [420, 320, 880, 690], str(got))
+    check("the ROI resets on a server restart", up and got is None, str(got))
     api("/api/histogram/roi", {"roi": None}, "POST")
 
     print(f"\n{'FAILED: ' + ', '.join(_failed) if _failed else 'all P20 filter-pane checks passed'}")
