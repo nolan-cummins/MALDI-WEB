@@ -351,7 +351,14 @@ def build_command(filepath, fps, width, height, is_16bit, out_depth, settings,
            "-s", f"{width}x{height}", "-pix_fmt", in_pix,
            "-r", str(fps), "-i", "-"]
     if enc == "ffv1":
-        cmd += ["-c:v", "ffv1", "-pix_fmt", in_pix]
+        # -g 1: every frame a keyframe. FFV1's default GOP (12) carries each
+        # slice's context state from the previous frame, so a player that skips
+        # or drops one frame -- routine when a 400 fps file plays in real time,
+        # or on a seek -- decodes the rest of the GOP as per-slice noise. The
+        # file itself was intact; only its viewers were not. Measured here at
+        # 1936x484: same encode speed, +0.2% size, and one lost packet corrupts
+        # 0 later frames instead of 8.
+        cmd += ["-c:v", "ffv1", "-g", "1", "-pix_fmt", in_pix]
     elif enc == "libx264_lossless":
         # qp 0 is x264's lossless setting -- not crf 0, and not "visually
         # lossless". Verified bit-exact against the source frames in
