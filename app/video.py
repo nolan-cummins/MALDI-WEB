@@ -208,6 +208,91 @@ def is_lossless(enc: str, rate_control: str, src_16bit: bool, out_depth: int) ->
     return False
 
 
+_ENC_CAPS: dict = {}
+
+
+def encoder_caps(enc: str):
+    """The private options `enc` accepts in THIS ffmpeg, and their named values.
+
+    NVENC's option set differs between ffmpeg builds: older ones know only
+    `-spatial-aq` (no `-spatial_aq`) and predate the p1..p7 presets, `-tune`
+    and `-multipass`. One unknown option name makes ffmpeg refuse the whole
+    command line ("Unrecognized option 'spatial_aq'"), so the command is built
+    from what the binary says it has. Returns None when the help cannot be read,
+    and the caller then builds the full command as before.
+    """
+    import re
+    exe = ffmpeg_exe()
+    if not exe:
+        return None
+    key = (exe, enc)
+    if key not in _ENC_CAPS:
+        caps = None
+        try:
+            r = subprocess.run([exe, "-hide_banner", "-h", f"encoder={enc}"],
+                               capture_output=True, text=True, timeout=15)
+            out = r.stdout + r.stderr
+            if r.returncode == 0 and "AVOptions" in out:
+                caps = {"options": set(), "values": {}}
+                opt = None
+                for line in out.splitlines():
+                    m = re.match(r"^  -(\S+)\s", line)
+                    if m:
+                        opt = m.group(1)
+                        caps["options"].add(opt)
+                        caps["values"].setdefault(opt, set())
+                        continue
+                    m = re.match(r"^ {4,}(\S+)\s", line)
+                    if m and opt:
+                        caps["values"][opt].add(m.group(1))
+        except Exception:
+            caps = None
+        _ENC_CAPS[key] = caps
+    return _ENC_CAPS[key]
+
+
+# p1..p7 arrived with NVENC SDK 10 (ffmpeg 4.3); older builds take the legacy names.
+_LEGACY_PRESET = {"p1": "fast", "p2": "fast", "p3": "fast", "p4": "medium",
+                  "p5": "slow", "p6": "slow", "p7": "slow"}
+
+
+def nvenc_args(enc: str, s: dict) -> list:
+    """The NVENC-specific arguments for settings `s`, limited to what this
+    ffmpeg's `enc` accepts (see encoder_caps). An option the build lacks is
+    left at the encoder default rather than passed and fatal."""
+    caps = encoder_caps(enc)
+
+    def has(opt):
+        return caps is None or opt in caps["options"]
+
+    def takes(opt, val):
+        # An option whose values are not named (numeric) accepts any value.
+        return caps is None or (opt in caps["options"] and
+                                (not caps["values"].get(opt) or
+                                 val in caps["values"][opt]))
+
+    args = []
+    preset = s["preset"]
+    if not takes("preset", preset):
+        preset = _LEGACY_PRESET.get(preset, "medium")
+    if takes("preset", preset):
+        args += ["-preset", preset]
+    if takes("tune", s["tune"]):
+        args += ["-tune", s["tune"]]
+    if takes("rc", s["rate_control"]):
+        args += ["-rc", s["rate_control"]]
+    if has("cq"):
+        args += ["-cq", str(s["cq"])]
+    for name, on in (("spatial", s["spatial_aq"]), ("temporal", s["temporal_aq"])):
+        # The hyphenated spelling is the one every NVENC-capable build has.
+        spelling = next((o for o in (f"{name}-aq", f"{name}_aq") if has(o)), None)
+        if spelling:
+            args += [f"-{spelling}", "1" if on else "0"]
+    if s["multipass"] != "none" and takes("multipass", s["multipass"]):
+        args += ["-multipass", s["multipass"]]
+    return args
+
+
 def build_command(filepath, fps, width, height, is_16bit, out_depth, settings,
                   rec_mode="gray8", raw_codec="ffv1") -> list:
     """The ffmpeg argv for one output. Split out from `start` so a test encode
@@ -282,14 +367,9 @@ def build_command(filepath, fps, width, height, is_16bit, out_depth, settings,
         crf = "0" if s["rate_control"] == "lossless" else str(min(16, int(s["cq"] * 30 / 51)))
         cmd += ["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", out_pix]
     else:
-        cmd += ["-c:v", enc, "-preset", s["preset"], "-tune", s["tune"],
-                "-rc", s["rate_control"], "-cq", str(s["cq"]),
+        cmd += ["-c:v", enc] + nvenc_args(enc, s) + [
                 "-b:v", "0", "-g", str(s["gop"]), "-bf", str(s["bframes"]),
-                "-spatial_aq", "1" if s["spatial_aq"] else "0",
-                "-temporal_aq", "1" if s["temporal_aq"] else "0",
                 "-pix_fmt", out_pix]
-        if s["multipass"] != "none":
-            cmd += ["-multipass", s["multipass"]]
     cmd.append(str(filepath))
     return cmd
 

@@ -12,7 +12,7 @@ named rather than guessed at.
 The container is contended: repeated runs on identical input have varied about
 6x here (1.7-10.5 ms for the 12-contour case). Read the band, not a single
 number. The "OLD full-frame fill" row is printed as a reference baseline for the
-`_ov_blend_masked` that replaced it -- it is not what the code costs today.
+bbox-local `_fill` that replaced it -- it is not what the code costs today.
 
 Run:  .venv\\Scripts\\python.exe tools\\overlay_prof.py
 """
@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app import main as M                       # noqa: E402
+from app import overlay as OV                    # noqa: E402
 from app.trackers import ChannelTracker, LineGate  # noqa: E402
 
 W, H = 1936, 442
@@ -60,8 +61,9 @@ def main():
     M._histogram_roi = (362, 96, 893, 325)
     print("\ncompose with the ROI (a dashed rectangle):")
     print(f"  _compose_processed_bgr   {ms(lambda: M._compose_processed_bgr(gray)):6.3f} ms")
-    print(f"  _ov_dashed_rect alone    "
-          f"{ms(lambda: M._ov_dashed_rect(np.zeros((H, W, 3), np.uint8), 362, 96, 893, 325, (0, 255, 255), 6, 4, 2)):6.3f} ms")
+    rect = [(362, 96), (893, 96), (893, 325), (362, 325)]
+    print(f"  dashed ROI stroke alone  "
+          f"{ms(lambda: OV._stroke(np.zeros((H, W, 3), np.uint8), rect, (0, 255, 255), 1, 1.0, closed=True, dash=(6, 4), aa=False)):6.3f} ms")
 
     # One array tracker, which is what a real session has.
     t = ChannelTracker(
@@ -96,7 +98,7 @@ def main():
         np.copyto(img, blended, where=mask[:, :, None].astype(bool))
 
     print(f"\n  the OLD full-frame fill   {ms(fill_path):6.3f} ms  "
-          f"(reference only -- _ov_blend_masked replaces this)")
+          f"(reference only -- the bbox-local _fill replaces this)")
     print(f"  np.full_like alone       {ms(lambda: np.full_like(img, (92, 214, 255))):6.3f} ms")
     print(f"  addWeighted alone        {ms(lambda: cv2.addWeighted(img, 0.84, img, 0.16, 0.0)):6.3f} ms")
 

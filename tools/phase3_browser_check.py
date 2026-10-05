@@ -14,7 +14,6 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "http://127.0.0.1:8765"
-TRACKERS = ROOT / "trackers.json"
 
 _failures = []
 
@@ -96,7 +95,8 @@ def add_line_gate(page):
 
 
 def main():
-    saved = TRACKERS.read_text() if TRACKERS.exists() else None
+    # Trackers are per server session now (no trackers.json): back up the live set.
+    saved = json.dumps(api("/api/trackers")[1]["trackers"])
     api("/api/camera/start?filepath=recordings/test.mkv", "POST")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=["--no-sandbox"])
@@ -212,9 +212,7 @@ def main():
         check("no uncaught page errors", not errors, str(errors))
         browser.close()
 
-    if saved is not None:
-        TRACKERS.write_text(saved)
-        api("/api/trackers", "PUT", {"trackers": json.loads(saved)})
+    api("/api/trackers", "PUT", {"trackers": json.loads(saved)})
     print(f"\n{'FAILED: ' + ', '.join(_failures) if _failures else 'all P3 browser checks passed'}")
     sys.exit(1 if _failures else 0)
 

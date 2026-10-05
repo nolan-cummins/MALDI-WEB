@@ -16,7 +16,7 @@ import numpy as np
 from .state import (state, state_lock, bus, register_frame_queue, unregister_frame_queue,
                     broadcast_frame, get_raw16_frame, get_raw_frame,
                     register_frame_consumer, unregister_frame_consumer,
-                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset)
+                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset, dumps_strict)
 
 from .filters import (FilterPipeline, get_pipeline, NEEDS_8BIT, as_gray,
                       start_filter_thread, stop_filter_thread)
@@ -209,7 +209,9 @@ async def startup():
     _watchdog.register_device("pumps", expected_hz=5.0, on_state_change=_on_device_state)
     _watchdog.register_device("stage", expected_hz=5.0, on_state_change=_on_device_state)
     _watchdog.start_monitoring()
-    _load_trackers()
+    # Trackers are per server session: they are not loaded from (or saved to)
+    # trackers.json any more. A characterization run brings its own back from
+    # its config.json (see lhs_load).
     _roi_restore()          # P20: the ROI survives a restart
 
 def _on_device_state(name, new_state, message):
@@ -217,23 +219,6 @@ def _on_device_state(name, new_state, message):
         state.last_error = f"{name}: {new_state.value}: {message}"
     if _session_logger:
         _session_logger.log_event("watchdog", {"device": name, "state": new_state.value, "message": message})
-
-def _load_trackers():
-    path = ROOT / "trackers.json"
-    if path.is_file():
-        try:
-            with open(path) as f:
-                _tracker_engine.load_dict(json.load(f))
-            print(f"[trackers] Loaded {len(_tracker_engine.trackers)} tracker(s)")
-        except Exception as e:
-            print(f"[trackers] Load error: {e}")
-
-def _save_trackers():
-    path = ROOT / "trackers.json"
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(_tracker_engine.as_dict(), f, indent=2)
-    tmp.replace(path)
 
 @app.on_event("shutdown")
 async def shutdown():
@@ -1352,10 +1337,6 @@ async def put_trackers(data: dict):
     except Exception as e:
         raise HTTPException(400, f"Invalid tracker data: {e}")
     _tracker_engine.load_dict(trackers)
-    try:
-        await asyncio.to_thread(_save_trackers)
-    except Exception as e:
-        print(f"[trackers] save error: {e}", flush=True)
     return {"ok": True}
 
 @app.post("/api/trackers/{name}/reset")
@@ -1424,7 +1405,9 @@ async def trackers_ws(websocket: WebSocket):
             frames = _tracker_engine.telemetry(cursors)
             for frame in frames:
                 cursors[frame["name"]] = frame["total"]
-            await websocket.send_json({"seq": sequence, "trackers": frames})
+            # Strict JSON: a NaN in a measurement would make the browser drop
+            # the whole tick (JSON.parse rejects it), freezing the contours.
+            await websocket.send_text(dumps_strict({"seq": sequence, "trackers": frames}))
             await asyncio.sleep(1 / 30)
     except (WebSocketDisconnect, RuntimeError):
         pass
@@ -1448,6 +1431,39 @@ async def record_start(data: dict = None):
     other.
     """
     data = data or {}
+    if get_latest_frame() is None:
+        raise HTTPException(503, "No camera frame available")
+    if state.recording or state.record_draining:
+        raise HTTPException(409, "Already recording" if state.recording
+                            else "Previous recording is still encoding")
+    RECORDINGS_DIR.mkdir(exist_ok=True)
+    # Trust boundary: only a filename, forced under recordings/. A supplied name
+    # is the folder's stem and never a path.
+    raw_name = str(data.get("save_location") or "").strip()
+    stem = Path(raw_name).stem if raw_name else "recording"
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "recording"
+    return await _start_recording(data, _unique_session_dir(RECORDINGS_DIR, stem))
+
+
+def _unique_session_dir(parent: Path, stem: str) -> Path:
+    """`parent/stem_<timestamp>`, suffixed if that second is already taken."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    session = parent / f"{stem}_{stamp}"
+    suffix = 1
+    while session.exists():          # same name twice in the same second
+        session = parent / f"{stem}_{stamp}-{suffix}"
+        suffix += 1
+    return session
+
+
+async def _start_recording(data: dict, session: Path) -> dict:
+    """Start recording into `session`, a folder that must not exist yet.
+
+    The body of POST /api/record/start, minus choosing the folder. The route
+    forces sessions under recordings/; in-process callers that own their own
+    layout (the One-Offs runners) pass an explicit folder instead.
+    """
+    data = data or {}
     frame = get_latest_frame()
     if frame is None:
         raise HTTPException(503, "No camera frame available")
@@ -1455,18 +1471,6 @@ async def record_start(data: dict = None):
         raise HTTPException(409, "Already recording" if state.recording
                             else "Previous recording is still encoding")
     h, w = frame.shape[:2]
-    RECORDINGS_DIR.mkdir(exist_ok=True)
-    # Trust boundary: only a filename, forced under recordings/. A supplied name
-    # is the folder's stem and never a path.
-    raw_name = str(data.get("save_location") or "").strip()
-    stem = Path(raw_name).stem if raw_name else "recording"
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "recording"
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    session = RECORDINGS_DIR / f"{stem}_{stamp}"
-    suffix = 1
-    while session.exists():          # same name twice in the same second
-        session = RECORDINGS_DIR / f"{stem}_{stamp}-{suffix}"
-        suffix += 1
     session.mkdir(parents=True)
 
     # P21: recording INTO the clip being streamed freezes the view, because the
@@ -1488,7 +1492,28 @@ async def record_start(data: dict = None):
     bit_depth = 12 if int(data.get("bit_depth") or 8) == 12 else 8
     save_raw = bool(data.get("save_raw", True))
     draw_roi = bool(data.get("draw_roi", True))
+    global _overlay_scale
+    try:
+        sc = data.get("overlay_scale")
+        _overlay_scale = [float(sc[0]), float(sc[1])] if sc else None
+    except (TypeError, ValueError, IndexError):
+        _overlay_scale = None
     settings = _validate(data.get("encoder_settings") or {})
+    # processed.mkv is the operator view, so an encoder this ffmpeg cannot run
+    # with these settings is replaced rather than allowed to kill the session.
+    # The check is a real test encode of the same command line the recording
+    # will use: "hevc_nvenc is listed" and even "a bare hevc_nvenc encode runs"
+    # both passed on a build that then rejected the recording's own options
+    # ("Unrecognized option 'spatial_aq'"). The swap is logged once and the
+    # manifest's per-output `encoder` reports what was actually used.
+    encoder_fallback = None
+    if not ENCODERS[settings["encoder"]]["sw"]:
+        ok, why = await asyncio.to_thread(_encoder_runs, settings)
+        if not ok:
+            encoder_fallback = {"requested": settings["encoder"], "used": "libx264",
+                                "reason": why}
+            settings["encoder"] = "libx264"
+            _warn_fallback(encoder_fallback)
     raw_settings = dict(settings)
     # The raw file is the reference: lossless and never affected by whichever
     # encoder the operator chose for the processed one.
@@ -1565,11 +1590,30 @@ async def record_start(data: dict = None):
                              limit_bytes=spool_limit,
                              spool_backend=spool_backend):
         err = _proc_saver.error
-        if _raw_saver is not None:
-            await asyncio.to_thread(_raw_saver.stop)
-            _raw_saver = None
         _proc_saver = None
-        raise HTTPException(500, err or "processed encoder failed to start")
+        # Last line of defence behind the test encode: the raw file is the
+        # science copy, so a processed encoder that still will not start is
+        # swapped for libx264 instead of taking raw.mkv down with it.
+        if settings["encoder"] != "libx264":
+            encoder_fallback = {"requested": settings["encoder"], "used": "libx264",
+                                "reason": err}
+            settings["encoder"] = "libx264"
+            _warn_fallback(encoder_fallback)
+            _proc_saver = VideoSaver("processed")
+            _proc_saver.rec_mode = "bgr24"
+            _proc_saver.set_fps(proc_fps, proc_fps)
+            if not _proc_saver.start(session / "processed.mkv", fps=proc_fps, width=w,
+                                     height=h, is_16bit=False, settings=settings,
+                                     spool_dir=session / ".spool_processed",
+                                     limit_bytes=spool_limit,
+                                     spool_backend=spool_backend):
+                err = _proc_saver.error
+                _proc_saver = None
+        if _proc_saver is None:
+            if _raw_saver is not None:
+                await asyncio.to_thread(_raw_saver.stop)
+                _raw_saver = None
+            raise HTTPException(500, err or "processed encoder failed to start")
     started["processed"] = str(session / "processed.mkv")
 
     # P7H: clear the recorder feeds BEFORE any producer is switched on. The order
@@ -1623,6 +1667,8 @@ async def record_start(data: dict = None):
                     "draw_roi": draw_roi, "settings": settings,
                     "raw_settings": raw_settings, "size": [w, h],
                     "started": time.time(), "spool_limit_bytes": spool_limit,
+                    "encoder_fallback": encoder_fallback,
+                    "overlay_scale": _overlay_scale,
                     # P7H: pool drops at the moment recording started, so the
                     # stop can report the DELTA. raw.mkv and data.csv are fed
                     # straight from the capture thread and are therefore
@@ -1896,6 +1942,9 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
         "camera_bit_depth": (meta or {}).get("camera_bit_depth"),
         "raw_16bit": (meta or {}).get("is16"),
         "roi_drawn_on_processed": (meta or {}).get("draw_roi"),
+        # Frame px per CSS px the overlay was drawn at (the operator's view at
+        # record start); null means the 1560 px default view was assumed.
+        "overlay_scale": (meta or {}).get("overlay_scale"),
         "outputs": stats,
         "csv_rows": rows,
         # P7H: the recorder's own feed health. A non-zero *_full means the
@@ -1946,6 +1995,10 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
     for name, st in stats.items():
         key = "raw_settings" if name == "raw" else "settings"
         manifest.setdefault("requested", {})[name] = (meta or {}).get(key)
+    if (meta or {}).get("encoder_fallback"):
+        # The operator asked for an encoder this ffmpeg lacks; say so here, not
+        # only in the console, since `requested` above already holds the swap.
+        manifest["encoder_fallback"] = meta["encoder_fallback"]
     path = session / "manifest.json"
     try:
         path.write_text(json.dumps(manifest, indent=2, default=str))
@@ -1981,7 +2034,8 @@ async def record_encoder_info():
             "ffmpeg_error": (None if exe else
                              "no ffmpeg on PATH could be executed; recordings would "
                              "produce no video"),
-            "nvenc_available": "hevc_nvenc" in _nvenc_probe()}
+            "nvenc_available": ("hevc_nvenc" in _nvenc_probe() and
+                                _encoder_runs(default_encoder_settings())[0])}
 
 
 def _nvenc_probe() -> list:
@@ -1995,6 +2049,11 @@ def _nvenc_probe() -> list:
     exe = ffmpeg_exe()
     if not exe:
         return []
+    # One probe per binary: a recording start asks this every time (a characterization run
+    # does it a thousand times), and the answer cannot change under a running
+    # server unless the binary itself does.
+    if exe in _NVENC_CACHE:
+        return _NVENC_CACHE[exe]
     try:
         r = _sp.run([exe, "-hide_banner", "-encoders"], capture_output=True,
                     text=True, timeout=15)
@@ -2003,23 +2062,72 @@ def _nvenc_probe() -> list:
         out = r.stdout
     except Exception:
         return []
-    return _re.findall(r"^\s*\S+\s+(\S+_nvenc)\b", out, _re.MULTILINE)
+    listed = _re.findall(r"^\s*\S+\s+(\S+_nvenc)\b", out, _re.MULTILINE)
+    # Listed is not runnable. A build compiled with NVENC still lists it on a
+    # machine with no NVIDIA GPU or driver, and then dies at launch. So each
+    # encoder the UI can choose gets a one-frame test encode; only those that
+    # actually run are reported.
+    found = []
+    for enc in listed:
+        if enc not in ENCODERS:
+            continue
+        try:
+            r = _sp.run([exe, "-hide_banner", "-loglevel", "error",
+                         "-f", "lavfi", "-i", "color=c=gray:s=256x256:d=0.1",
+                         "-frames:v", "1", "-c:v", enc, "-f", "null", "-"],
+                        capture_output=True, timeout=20)
+            if r.returncode == 0:
+                found.append(enc)
+        except Exception:
+            pass
+    _NVENC_CACHE[exe] = found
+    return found
 
 
-def _nvenc_probe() -> list:
-    """Which nvenc encoders this machine can actually run.
+_NVENC_CACHE: dict = {}
+_FALLBACK_WARNED: set = set()
+_ENCODE_OK: dict = {}
 
-    The old code started nvenc, waited 0.6s, and silently fell back to x264 if
-    the process had died , so a recording could be many times larger than asked
-    for with nothing on screen saying so. This reports the truth up front.
+
+def _encoder_runs(settings: dict) -> tuple:
+    """(ok, reason): whether processed.mkv's exact command line runs here.
+
+    Two frames through build_command() in the processed saver's own payload
+    mode, so every option the recording will pass is exercised. Cached per
+    binary and settings: a characterization run starts a thousand recordings with the same
+    ones, and the answer cannot change under a running server.
     """
-    import subprocess as _sp, re as _re
+    import tempfile, subprocess as _sp
+    key = (ffmpeg_exe(), tuple(sorted(settings.items())))
+    if key in _ENCODE_OK:
+        return _ENCODE_OK[key]
+    w, h = 256, 256
+    out_depth = 8   # the processed saver is fed 8-bit BGR
     try:
-        out = _sp.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
-                      text=True, timeout=10).stdout
-    except Exception:
-        return []
-    return _re.findall(r"^\s*\S+\s+(\S+_nvenc)\b", out, __import__("re").MULTILINE)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "probe.mkv"
+            cmd = build_command(out, 30, w, h, False, out_depth, settings,
+                                rec_mode="bgr24")
+            r = _sp.run(cmd, input=bytes(w * h * 3) * 2, capture_output=True,
+                        timeout=30)
+            ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
+            tail = r.stderr.decode(errors="replace").strip().splitlines()[-3:]
+            why = "" if ok else ("; ".join(tail) or
+                                 f"ffmpeg exited with code {r.returncode}")
+    except Exception as e:
+        ok, why = False, str(e)
+    _ENCODE_OK[key] = (ok, why)
+    return ok, why
+
+
+def _warn_fallback(fb: dict) -> None:
+    # Once per encoder, not per session: a characterization run starts a thousand.
+    if fb["requested"] in _FALLBACK_WARNED:
+        return
+    _FALLBACK_WARNED.add(fb["requested"])
+    log_event("RECORD", f"{fb['requested']} cannot run with these settings in this "
+                        f"ffmpeg ({fb.get('reason') or 'unknown error'}); "
+                        f"processed.mkv uses libx264 instead", level="WARN")
 
 
 @app.post("/api/record/test-encode")
@@ -2055,6 +2163,233 @@ async def record_test_encode(data: dict = None):
         return {"ok": ok, "encoder": settings["encoder"], "returncode": p.returncode,
                 "bytes": out.stat().st_size if out.exists() else 0,
                 "error": "" if ok else err[-800:], "command": " ".join(cmd)}
+
+
+# ── One-Offs ────────────────────────────────────────────────────
+# Hard-coded programs too involved for a JSON script. Each one's logic lives in
+# app/oneoffs/; this section only wires it to the pumps, trackers and recorder.
+from .oneoffs import lhs_spontaneous as lhs
+
+_lhs_runner = lhs.LhsRunner()
+
+
+def _pick_path(kind: str) -> str:
+    """Open a native folder/file dialog ON THE SERVER and return the choice.
+
+    The files are written by the server, so the path has to be one the server
+    can open; a browser picker only ever hands back a sandboxed handle. The lab
+    PC runs both, so the dialog appears in front of the operator. Runs in a
+    worker thread with its own throwaway Tk root, which is the only safe way to
+    use tkinter from a non-main thread.
+    """
+    import tkinter
+    from tkinter import filedialog
+    root = tkinter.Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        if kind == "dir":
+            return filedialog.askdirectory(parent=root, title="Select output folder",
+                                           mustexist=False) or ""
+        return filedialog.askopenfilename(
+            parent=root, title="Load characterization config",
+            filetypes=[("Characterization config", "config.json"), ("JSON", "*.json"),
+                       ("All files", "*.*")]) or ""
+    finally:
+        root.destroy()
+
+
+async def _pick(kind: str) -> dict:
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        raise HTTPException(501, "No native dialog on this server; type the path instead")
+    try:
+        path = await asyncio.to_thread(_pick_path, kind)
+    except Exception as exc:   # e.g. no display on a headless box
+        raise HTTPException(501, f"Native dialog unavailable ({exc}); type the path instead")
+    return {"path": path}
+
+
+@app.post("/api/oneoffs/pick-dir")
+async def oneoffs_pick_dir():
+    return await _pick("dir")
+
+
+@app.post("/api/oneoffs/pick-file")
+async def oneoffs_pick_file():
+    return await _pick("file")
+
+
+@app.post("/api/oneoffs/lhs/generate")
+async def lhs_generate(data: dict):
+    try:
+        # CVT is a few seconds of k-means; keep it off the event loop.
+        return await asyncio.to_thread(lhs.generate, data.get("rows"), data.get("n", 1000),
+                                       data.get("seed"), data.get("design") or "cvt")
+    except lhs.LhsError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/oneoffs/lhs/load")
+async def lhs_load(data: dict):
+    try:
+        root, cfg = lhs.load_config(str(data.get("path") or "").strip())
+    except lhs.LhsError as exc:
+        raise HTTPException(400, str(exc))
+    # Trackers only live for a server session, so after a restart the run's
+    # tracker is gone. config.json holds its full settings: put it back, so a
+    # resume measures with the same tracker it started with.
+    t = cfg.get("tracker") or {}
+    if t.get("name") and isinstance(t.get("settings"), dict):
+        with _tracker_engine._lock:
+            if _tracker_engine.get_tracker(t["name"]) is None:
+                try:
+                    restored = ChannelTracker.from_dict({**t["settings"], "name": t["name"]})
+                    _tracker_engine.add_tracker(restored)
+                    cfg["tracker_restored"] = True
+                    log_event("ONEOFFS", f"Restored tracker {t['name']!r} from {root / lhs.CONFIG_NAME}")
+                except Exception as exc:
+                    log_event("ONEOFFS", f"Could not restore tracker {t['name']!r}: {exc}",
+                              level="WARN")
+    return cfg
+
+
+def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
+    water = int(cfg["pumps"]["water_channel"])
+    oil = int(cfg["pumps"]["oil_channel"])
+    name = cfg["tracker"]["name"]
+    request = dict(cfg["record"].get("request") or {})
+    request["fps"] = cfg["record"]["fps"]
+
+    def set_pressures(pw: float, po: float) -> None:
+        execute_hardware_command({"set_pressure": {"channel": water + 1, "pressure": pw}},
+                                 _pump, _stage)
+        execute_hardware_command({"set_pressure": {"channel": oil + 1, "pressure": po}},
+                                 _pump, _stage)
+
+    def read_pressures() -> tuple:
+        if _pump is None:
+            return (None, None)
+        return (_pump.get_pressure(water), _pump.get_pressure(oil))
+
+    # The tracker thread appends to the run accumulators while these run, so
+    # both go through the engine lock the tracker thread itself holds.
+    def reset_tracker() -> bool:
+        with _tracker_engine._lock:
+            tracker = _tracker_engine.get_tracker(name)
+            if tracker is None:
+                return False
+            tracker.reset_state()
+            return True
+
+    def tracker_stats(duration_s: float):
+        with _tracker_engine._lock:
+            tracker = _tracker_engine.get_tracker(name)
+            return tracker.run_stats(duration_s) if tracker else None
+
+    async def start_recording(folder: Path) -> dict:
+        return await _start_recording(dict(request), folder)
+
+    async def stop_recording() -> dict:
+        return await record_stop()
+
+    def log(msg: str, level: str = "INFO") -> None:
+        log_event("ONEOFFS", msg, level=level)
+
+    return lhs.RunnerHooks(set_pressures, read_pressures, reset_tracker, tracker_stats,
+                           start_recording, stop_recording, log)
+
+
+@app.post("/api/oneoffs/lhs/start")
+async def lhs_start(data: dict):
+    """Start a new run in `root`, or resume the one already saved there.
+
+    A folder that already holds a config.json resumes it, but only if the
+    request describes the same corridor and the same points: anything else
+    would mix two experiments in one folder, so it is refused.
+    """
+    if _lhs_runner.running:
+        raise HTTPException(409, "A characterization run is already in progress")
+    if state.recording or state.record_draining:
+        raise HTTPException(409, "A recording is already active; stop it first")
+    if get_latest_frame() is None:
+        raise HTTPException(503, "No camera frame available")
+    root_s = str(data.get("root") or "").strip()
+    if not root_s:
+        raise HTTPException(400, "Select an output directory first")
+    root = Path(root_s).expanduser()
+    points = data.get("points") or []
+    if not points:
+        raise HTTPException(400, "Generate the sample points first")
+    name = str(data.get("tracker") or "")
+    tracker = _tracker_engine.get_tracker(name)
+    if tracker is None or tracker.type != "array":
+        raise HTTPException(400, "Select an array tracker")
+    try:
+        duration = float(data.get("duration_s"))
+        settle = float(data.get("settle_s", 0))
+        fps = max(1, int(data.get("fps") or 30))
+        water, oil = int(data.get("water_channel", 0)), int(data.get("oil_channel", 1))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Record time, settle time, FPS and channels must be numbers")
+    if duration <= 0 or settle < 0:
+        raise HTTPException(400, "Record time must be > 0 and settle time >= 0")
+    if water == oil or min(water, oil) < 0:
+        raise HTTPException(400, "Water and oil must be two different pump channels")
+    record = {"duration_s": duration, "settle_s": settle, "fps": fps,
+              "request": {k: data.get("record_request", {}).get(k)
+                          for k in ("bit_depth", "save_raw", "draw_roi", "encoder_settings",
+                                    "overlay_scale")
+                          if k in (data.get("record_request") or {})}}
+    tracker_info = {"name": name, "settings": tracker.as_dict()}
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if (root / lhs.CONFIG_NAME).is_file():
+            _, cfg = lhs.load_config(root)
+            if not lhs.same_plan(cfg, data.get("rows"), points):
+                raise HTTPException(409, "That folder already holds a different characterization run; "
+                                         "load its config or choose another folder")
+        else:
+            design = data.get("design") if data.get("design") in lhs.DESIGNS else "lhs"
+            gen = {"rows": lhs.validate_rows(data.get("rows")),
+                   "n": len(points), "seed": data.get("seed"), "design": design,
+                   "method": lhs.CVT_METHOD if design == "cvt" else lhs.METHOD,
+                   "nn_min_mbar": data.get("nn_min_mbar"),
+                   "nn_mean_mbar": data.get("nn_mean_mbar"),
+                   "gap_max_mbar": data.get("gap_max_mbar"),
+                   "points": [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points]}
+            gen["polygon"] = lhs.polygon(gen["rows"])
+            cfg = lhs.new_config(root, gen, water_channel=water, oil_channel=oil,
+                                 record=record, tracker=tracker_info)
+        # A resume may change the record settings or the tracker; each session
+        # is logged, and every results.json carries the duration it used.
+        cfg["pumps"] = {"water_channel": water, "oil_channel": oil}
+        cfg["record"], cfg["tracker"] = record, tracker_info
+        cfg.setdefault("sessions", []).append(
+            {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
+             "tracker": name, "pumps": cfg["pumps"],
+             "done_at_start": sum(1 for p in cfg["points"] if p.get("done"))})
+        lhs.save_config(root, cfg)
+    except lhs.LhsError as exc:
+        raise HTTPException(400, str(exc))
+    except OSError as exc:
+        raise HTTPException(400, f"Cannot write to {root}: {exc}")
+    _lhs_runner.start(root, cfg, _lhs_hooks(cfg))
+    log_event("ONEOFFS", f"Characterization run started in {root} "
+                         f"({sum(1 for p in cfg['points'] if not p.get('done'))} points pending)")
+    return {"ok": True, "config": cfg, "status": _lhs_runner.status()}
+
+
+@app.post("/api/oneoffs/lhs/stop")
+async def lhs_stop():
+    await _lhs_runner.stop()
+    return _lhs_runner.status()
+
+
+@app.get("/api/oneoffs/lhs/status")
+async def lhs_status():
+    return _lhs_runner.status()
 
 
 def _clahe_active() -> bool:
@@ -2225,8 +2560,8 @@ async def websocket_endpoint(ws: WebSocket):
             await asyncio.sleep(0.1)
             try:
                 with state_lock:
-                    payload = state.to_json()
-                await ws.send_json(json.loads(payload))
+                    payload = state.to_json()      # strict JSON, see json_safe
+                await ws.send_text(payload)
             except Exception:
                 return
 
@@ -2412,11 +2747,12 @@ def _tracker_spec(t):
         # FRESH lists, not references: the tracker thread rebuilds/mutates its
         # contours while this spec is being pickled on the proc thread; a
         # reference would let it change mid-serialization. ~40 tuples/frame.
-        pts = [[(p[0], p[1]) for p in (c.get("points")
-                                       if isinstance(c, dict) else c)]
+        pts = [{"points": [(p[0], p[1]) for p in (c.get("points")
+                                                  if isinstance(c, dict) else c)],
+                "partial": bool(isinstance(c, dict) and c.get("partial"))}
                for c in kept]
         spec["contours"] = pts
-        drawable = sum(1 for p in pts if p and len(p) >= 3)
+        drawable = sum(1 for p in pts if p["points"] and len(p["points"]) >= 3)
         t.contours_drawn = len(kept) if len(cs) > len(kept) else drawable
     else:
         spec["gates"] = [_gate_spec(g)
@@ -2431,7 +2767,13 @@ def _overlay_spec():
     if engine is not None:
         trackers = [_tracker_spec(t) for t in engine.trackers.values()]
     roi = list(_histogram_roi) if _histogram_roi else None
-    return {"roi": roi, "trackers": trackers}
+    return {"roi": roi, "trackers": trackers, "scale": _overlay_scale}
+
+
+# Frame pixels per CSS pixel of the operator's view, [x, y], reported by the
+# browser at record start so processed.mkv's labels and lines come out the size
+# they are on screen. None: overlay.py assumes a 1560 px wide view.
+_overlay_scale = None
 
 
 def _compose_processed_bgr(gray):

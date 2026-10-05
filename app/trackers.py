@@ -68,6 +68,27 @@ def _edge_pairs(signal, threshold, inverted, length):
 
     Returns a list of dicts: {"fall", "rise", "width"} in profile columns.
     """
+    crossings = _crossings(signal, threshold, inverted, length)
+    # Each maximal on-the-droplet-side stretch is bounded by the crossing that
+    # entered it and the crossing that left it -- one pair per excursion.
+    pairs = []
+    for i in range(len(crossings) - 1):
+        (pos, entered), (npos, left) = crossings[i], crossings[i + 1]
+        if not entered or left: continue    # not a full entry->exit excursion
+        width = npos - pos
+        if not _is_droplet_span(width, length): continue
+        pairs.append({"fall": round(float(pos), 2), "rise": round(float(npos), 2),
+                      "width": round(float(width), 2)})
+    return pairs
+
+
+def _crossings(signal, threshold, inverted, length):
+    """Every threshold crossing of the profile as (position, entered).
+
+    `entered` is True where the trace moves ONTO the droplet side (a droplet's
+    leading edge, "fall") and False where it leaves it (trailing edge, "rise").
+    Sub-pixel, by linear interpolation between the straddling samples.
+    """
     if signal is None or length <= 1: return []
     sig = np.asarray(signal, dtype=np.float32)
     if sig.size != length: return []
@@ -94,17 +115,28 @@ def _edge_pairs(signal, threshold, inverted, length):
         lo = sig[idx]
         frac = 0.0 if hi == lo else (th - lo) / (hi - lo)
         crossings.append((idx + float(np.clip(frac, 0.0, 1.0)), bool(padded[idx + 1])))
-    # Each maximal on-the-droplet-side stretch is bounded by the crossing that
-    # entered it and the crossing that left it -- one pair per excursion.
-    pairs = []
-    for i in range(len(crossings) - 1):
-        (pos, entered), (npos, left) = crossings[i], crossings[i + 1]
-        if not entered or left: continue    # not a full entry->exit excursion
-        width = npos - pos
-        if not _is_droplet_span(width, length): continue
-        pairs.append({"fall": round(float(pos), 2), "rise": round(float(npos), 2),
-                      "width": round(float(width), 2)})
-    return pairs
+    return crossings
+
+
+def _open_spans(crossings, length):
+    """Droplets that run off an end of the array: one edge in view, not two.
+
+    Partial-detection mode only. A trace that starts on the droplet side has a
+    droplet hanging off the START (its first crossing is a trailing edge); one
+    that ends on it has a droplet hanging off the END (last crossing a leading
+    edge). They are drawn so the operator can see the plug, but never measured
+    as a width: the edge that would bound them is outside the array.
+    """
+    out = []
+    if not crossings:
+        return out
+    pos, entered = crossings[0]
+    if not entered and pos >= MIN_DROPLET_FRACTION * length:
+        out.append({"fall": None, "rise": round(float(pos), 2), "partial": True})
+    pos, entered = crossings[-1]
+    if entered and (length - 1 - pos) >= MIN_DROPLET_FRACTION * length:
+        out.append({"fall": round(float(pos), 2), "rise": None, "partial": True})
+    return out
 
 
 # ── Channel wall detection (from main-contour.ipynb cell 0) ──────────────
@@ -288,7 +320,7 @@ def _wall_span_at(walls, point, flow):
     return float(np.hypot(first[0] - second[0], first[1] - second[1]))
 
 
-def _detect_walls(gray, start_mid, end_mid, max_width=None):
+def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False):
     """The two channel walls, as (point, unit-direction) lines, plus the flow axis.
 
     Notebook-faithful: one band along the centreline, min-area-rect long sides,
@@ -309,13 +341,42 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None):
     So the binarisation is back, but only where it is needed and only over the
     corridor. That is the part the old code got wrong: it thresholded all
     2.35 Mpixel to analyse a strip ~87 kpixel wide.
+
+    `inverted` is the tracker's polarity. Walls are found as the edges of a
+    BRIGHT run, which is right for dark droplets in a bright flow. A dark flow
+    is ambiguous, so an inverted tracker runs both polarities and keeps the
+    NARROWER detection:
+
+      * dark channel between bright walls: the normal polarity takes in the
+        bright surroundings (measured 39 px for a 20 px channel); the negated
+        one is the channel itself (21 px).
+      * a flow as dark as its surroundings (a thresholded frame, black except
+        bright plugs): the channel is invisible, and the negated polarity finds
+        the halo around the plugs (29 px, and up to 2x the plug height on a
+        moving clip, which diluted the plug's mean grey below the threshold so
+        nothing was ever detected); the normal one hugs the plug (25 px).
+
+    The wrong polarity always encloses extra structure, so it is always the
+    wider one. A non-inverted tracker is unchanged.
     """
-    thresholded = _threshold_corridor(gray, start_mid, end_mid)
-    return _walls_from_thresholded(
-        thresholded, start_mid, end_mid, max_width)
+    found = []
+    for negate in ((False, True) if inverted else (False,)):
+        thresholded = _threshold_corridor(gray, start_mid, end_mid, negate=negate)
+        walls = _walls_from_thresholded(
+            thresholded, start_mid, end_mid, max_width)
+        if walls is not None:
+            found.append(walls)
+    if len(found) < 2:
+        return found[0] if found else None
+    mid = (np.asarray(start_mid, float) + np.asarray(end_mid, float)) / 2
+
+    def width(walls):
+        span = _wall_span_at({"first": walls[0], "second": walls[1]}, mid, walls[2])
+        return float("inf") if span is None else span
+    return min(found, key=width)
 
 
-def _threshold_corridor(gray, start_mid, end_mid):
+def _threshold_corridor(gray, start_mid, end_mid, negate=False):
     """Binarise ONLY the strip of frame the walls are looked for in.
 
     Everything outside the corridor is left black, which is also what makes the
@@ -341,6 +402,10 @@ def _threshold_corridor(gray, start_mid, end_mid):
         # same 0..4095 range everything else in the app uses.
         strip = np.clip(strip.astype(np.float32) * (255.0 / 4095.0),
                         0, 255).astype(np.uint8)
+    if negate:
+        # Dark-flow channel (inverted tracker): make the channel the bright
+        # side, which is what the threshold and the run walk below look for.
+        strip = cv2.bitwise_not(strip)
     out[y0:y1, x0:x1] = cv2.adaptiveThreshold(
         cv2.GaussianBlur(strip, (WALL_BLUR, WALL_BLUR), 0), 255,
         cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY,
@@ -583,6 +648,14 @@ class ChannelTracker:
     enabled: bool = True; start_gate: LineGate | None = None; end_gate: LineGate | None = None
     threshold: float = 128.0; inverted: bool = False
     length_tolerance: float = 0.03
+    # Partial-detection mode, for droplets/plugs LONGER than the array. A plug
+    # that never has both edges inside the array is never a complete pair, so
+    # it is never counted. With this on, counting moves to the START gate: a
+    # falling edge (leading) followed by a rising edge (trailing) is one
+    # detection, and a falling followed by another falling discards the first.
+    # Speed comes from single edges moving along the array, and size from
+    # speed x the time the plug took to pass the gate.
+    allow_partial: bool = False
     _intensity_history: deque = field(default_factory=lambda: deque(maxlen=500), repr=False)
     _edge_history: deque = field(default_factory=lambda: deque(maxlen=500), repr=False)
     _profile: list[float] = field(default_factory=list, repr=False)
@@ -626,6 +699,32 @@ class ChannelTracker:
     _prev_active: bool = field(default=False, repr=False)
     _last_result: TrackerResult | None = field(default=None, repr=False)
     _sample_total: int = field(default=0, repr=False)
+    # Per-RUN samples, cleared by reset_state(). `_width` and `_speed` above are
+    # the LATEST droplet only; a characterisation run needs the mean over every
+    # droplet since the reset, so each counted width and each measured advance
+    # is kept here. Bounded so a tracker left running for days cannot grow
+    # without limit; at a few hundred droplets/s that is still minutes of data.
+    _run_widths: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    _run_speeds: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    # The run's time window, from the tracker's own frame timestamps, and the
+    # droplets that ARRIVED inside it. Droplets already in the channel on the
+    # first frame after a reset are counted at once (they complete on that
+    # frame), so dividing the total count by the window overstates the rate by
+    # however many the channel holds. `_run_arrivals` leaves them out.
+    _run_t0: float | None = field(default=None, repr=False)
+    _run_t_last: float | None = field(default=None, repr=False)
+    _run_arrivals: int = field(default=0, repr=False)
+    # Partial mode: the open leading edge at the start gate (its timestamp and
+    # how many speed samples existed then), edges thrown away by the pairing
+    # rule, the per-detection size estimates, and last frame's crossings for
+    # single-edge speed.
+    _pend_fall: tuple | None = field(default=None, repr=False)
+    _partial_discards: int = field(default=0, repr=False)
+    _run_est_sizes: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    # When each arrival happened, for the inter-arrival frequency.
+    _run_arrival_ts: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    _prev_crossings: list = field(default_factory=list, repr=False)
+    _live_partials: list = field(default_factory=list, repr=False)
 
     def __post_init__(self):
         if self.type == "array":
@@ -742,8 +841,12 @@ class ChannelTracker:
         PUT /api/trackers, which made the overlay jump each time.) An explicit
         Recalibrate clears it; see _invalidate_walls.
         """
+        # Polarity is part of the key: an inverted tracker detects walls
+        # differently (see _detect_walls), so toggling Inverted re-detects
+        # once. Threshold, edge and save changes still leave the cache alone.
         key = (round(float(start_mid[0]), 2), round(float(start_mid[1]), 2),
-               round(float(end_mid[0]), 2), round(float(end_mid[1]), 2))
+               round(float(end_mid[0]), 2), round(float(end_mid[1]), 2),
+               bool(self.inverted))
         if self._wall_cache_key == key:
             return self._wall_cache
         if gray is not None and getattr(gray, "size", 0):
@@ -753,7 +856,8 @@ class ChannelTracker:
             # only appears occasionally is precisely the one worth seeing.
             t_w = time.perf_counter()
             detected = _detect_walls(gray, start_mid, end_mid,
-                                     self._max_channel_width())
+                                     self._max_channel_width(),
+                                     inverted=self.inverted)
             timings.record("Tracking", "wall_detect", (time.perf_counter() - t_w) * 1000.0)
             self._wall_detections += 1
             if detected is not None:
@@ -883,7 +987,7 @@ class ChannelTracker:
         reach = max(200.0, float(np.linalg.norm(b - a)) * 4)
         start_mid = mid - axis * reach
         end_mid = mid + axis * reach
-        walls = _detect_walls(gray, start_mid, end_mid)
+        walls = _detect_walls(gray, start_mid, end_mid, inverted=gate.inverted)
         if walls is None: return False
         # _detect_walls returns (first, second, flow) lines, not the dict the
         # cached _channel_walls path builds. Keep the two shapes straight here.
@@ -992,7 +1096,7 @@ class ChannelTracker:
         channel's height. The notebook uses the whole width (tl/tr to bl/br),
         and so does this.
         """
-        if not geometry or not self._live_pairs: return []
+        if not geometry or not (self._live_pairs or self._live_partials): return []
         corners, width, length = geometry
         try:
             inverse = cv2.getPerspectiveTransform(self._dest_rect(width, length), corners)
@@ -1000,12 +1104,16 @@ class ChannelTracker:
             return []
         rows = max(1, width - 1)          # full height of the rectified strip
         out = []
-        pairs = self._live_pairs[:50]
+        # Open spans (partial mode) run to the array's end; they are drawn so
+        # the plug is visible, and flagged so the canvas can dash them.
+        pairs = (self._live_pairs + self._live_partials)[:50]
         valid_pairs = []
         quads = []
         for pair in pairs:
-            start = float(np.clip(pair["fall"], 0, length - 1))
-            stop = float(np.clip(pair["rise"], 0, length - 1))
+            fall = 0.0 if pair["fall"] is None else pair["fall"]
+            rise = length - 1 if pair["rise"] is None else pair["rise"]
+            start = float(np.clip(fall, 0, length - 1))
+            stop = float(np.clip(rise, 0, length - 1))
             if stop - start < 1: continue
             valid_pairs.append((pair, start, stop))
             quads.append([[start, 0.0], [start, float(rows)], [stop, float(rows)], [stop, 0.0]])
@@ -1015,6 +1123,7 @@ class ChannelTracker:
         trans = cv2.perspectiveTransform(pts_arr, inverse).reshape(-1, 4, 2)
         for (pair, start, stop), points in zip(valid_pairs, trans):
             out.append({"id": pair.get("id", 0),
+                        "partial": bool(pair.get("partial")),
                         "frac": round((stop - start) / max(1, length), 4),
                         "points": [[round(float(x), 1), round(float(y), 1)] for x, y in points]})
         return out
@@ -1027,11 +1136,13 @@ class ChannelTracker:
         inferring it from a box. `frac` is along the channel; `y` is the
         threshold value, which is where the dot belongs on the trace.
         """
-        if not geometry or not self._live_pairs: return []
+        if not geometry or not (self._live_pairs or self._live_partials): return []
         length = max(1, geometry[2])
         out = []
-        for pair in self._live_pairs:
+        for pair in self._live_pairs + self._live_partials:
             for kind in ("fall", "rise"):
+                if pair[kind] is None:      # the edge outside the array
+                    continue
                 out.append({"id": pair.get("id", 0), "kind": kind,
                             "frac": round(float(pair[kind]) / length, 4),
                             "y": round(float(self.threshold), 1)})
@@ -1131,7 +1242,20 @@ class ChannelTracker:
         if raw_profile is None or not raw_profile.size:
             return TrackerResult(self.name, timestamp, frame_idx, count=self._count)
         length = geometry[2]
+        crossings = _crossings(raw_profile, self.threshold, self.inverted, length)
         pairs = _edge_pairs(raw_profile, self.threshold, self.inverted, length)
+        if self._run_t0 is None:
+            self._run_t0 = timestamp
+        self._run_t_last = timestamp
+        if self.allow_partial:
+            # Speed from single edges, so a plug longer than the array (which
+            # is never a pair) still has one. Replaces the pair-based speed
+            # below in this mode rather than adding to it, so a frame is never
+            # sampled twice.
+            self._single_edge_speed(crossings, timestamp, length)
+            self._live_partials = _open_spans(crossings, length)
+        else:
+            self._live_partials = []
 
         # Speed needs to know where the pair was LAST frame, so pairs are still
         # matched across frames. That is the only history kept: a `counted` flag
@@ -1165,8 +1289,9 @@ class ChannelTracker:
                 item = dict(pair, counted=before.get("counted", False), timestamp=timestamp)
                 if dt > 0 and pair["width"] > 0:
                     advance = (pair["fall"] + pair["rise"]) / 2 - (before["fall"] + before["rise"]) / 2
-                    if advance > 0:
+                    if advance > 0 and not self.allow_partial:
                         self._speed = advance / dt
+                        self._run_speeds.append(self._speed)
             # Count on COMPLETION. A pair only exists once both of its edges are
             # inside the channel, so this fires once per droplet and the width
             # here is exact -- no clipping, no averaging, and no need to detect
@@ -1179,8 +1304,16 @@ class ChannelTracker:
             # already counted. See _COAST_FRAMES.
             if not item["counted"]:
                 item["counted"] = True
-                self._count += 1
-                self._width = pair["width"]
+                self._run_widths.append(pair["width"])
+                # In partial mode the start gate does the counting (see
+                # _partial_gate_edge); a completed pair still gets an id, a box
+                # and its exact width, but is not counted a second time.
+                if not self.allow_partial:
+                    self._count += 1
+                    self._width = pair["width"]
+                    if timestamp > self._run_t0:
+                        self._run_arrivals += 1
+                        self._run_arrival_ts.append(timestamp)
                 item["id"] = self._next_droplet_id
                 self._next_droplet_id += 1
             else:
@@ -1221,6 +1354,8 @@ class ChannelTracker:
         start_active = self.start_gate.is_active(start_intensity)
         end_active = self.end_gate.is_active(end_intensity)
         start_edge, end_edge = self.start_gate.detect_edge(start_active), self.end_gate.detect_edge(end_active)
+        if self.allow_partial and start_edge:
+            self._partial_gate_edge(start_edge, timestamp)
         edge, droplet_id = self._action_edge(start_edge, "start", self._live_pairs, length)
         gate_tag = "start" if edge else None
         if not edge:
@@ -1256,6 +1391,113 @@ class ChannelTracker:
             # operator is looking at.
             return self._evaluate_array(gray, frame_idx, timestamp)
         return self._evaluate_gate(gray, frame_idx, timestamp)
+
+    def _single_edge_speed(self, crossings, timestamp, length):
+        """Speed from each edge's advance since last frame.
+
+        Every crossing is matched to the nearest previous crossing of the SAME
+        kind behind it (a leading edge to a leading edge), no further back than
+        half the array. One edge is enough, which is the point: a plug longer
+        than the array shows only one of its edges at a time. The frame's
+        speed is the median advance, so one mismatched edge cannot skew it.
+        """
+        prev, prev_t = self._prev_crossings, self._prev_pair_time
+        self._prev_crossings = list(crossings)
+        if not prev or not prev_t or timestamp <= prev_t:
+            return
+        reach = 0.5 * length
+        advances = []
+        for pos, entered in crossings:
+            behind = [pos - p for p, e in prev if e == entered and 0 < pos - p <= reach]
+            if behind:
+                advances.append(min(behind))
+        if advances:
+            self._speed = float(np.median(advances)) / (timestamp - prev_t)
+            self._run_speeds.append(self._speed)
+
+    def _partial_gate_edge(self, edge, timestamp):
+        """Pair edges at the start gate: falling (leading) then rising (trailing).
+
+        The edge immediately after a falling edge must be its counterpart. A
+        second falling edge means the first had no trailing edge -- noise, or
+        a droplet too fast to see both -- so the first is discarded and the new
+        one is held instead. A rising edge with nothing held is discarded too:
+        that is a droplet already over the gate when tracking started.
+        """
+        if edge == "falling":
+            if self._pend_fall is not None:
+                self._partial_discards += 1
+            self._pend_fall = (timestamp, len(self._run_speeds))
+            return
+        if edge != "rising":
+            return
+        if self._pend_fall is None:
+            self._partial_discards += 1
+            return
+        t_fall, n_speeds = self._pend_fall
+        self._pend_fall = None
+        duration = timestamp - t_fall
+        self._count += 1
+        self._run_arrivals += 1
+        self._run_arrival_ts.append(timestamp)
+        # Speed while THIS plug crossed the gate, else the latest one.
+        during = list(self._run_speeds)[n_speeds:] if n_speeds <= len(self._run_speeds) else []
+        speed = float(np.mean(during)) if during else self._speed
+        if speed > 0 and duration > 0:
+            self._width = speed * duration
+            self._run_est_sizes.append(self._width)
+
+    def run_stats(self, duration_s: float | None = None) -> dict:
+        """Summary of everything counted since the last reset_state().
+
+        `droplet_count` is every droplet measured, including those already in
+        the channel when the window opened. Sizes are the per-droplet widths at
+        completion and the velocity is the mean of every measured frame-to-frame
+        advance, both in rectified profile pixels (the tracker has no px->um
+        calibration).
+
+        `frequency_hz` is ARRIVALS per second: droplets that entered after the
+        first frame, over the span of frames the tracker actually evaluated.
+        The droplets the channel already held are excluded, or a 400 px channel
+        holding four droplets would add four to every window and overstate a
+        short window's rate badly. `duration_s` is the fallback span when the
+        tracker evaluated fewer than two frames.
+        """
+        widths, speeds = list(self._run_widths), list(self._run_speeds)
+        estimated = list(self._run_est_sizes)
+        count = int(self._count)
+        span = (self._run_t_last - self._run_t0
+                if self._run_t0 is not None and self._run_t_last is not None else 0.0)
+        if span <= 0:
+            span = duration_s or 0.0
+        # Frequency from the arrivals' own spacing when there are enough of
+        # them: (n - 1) intervals over the time from first to last. Arrivals /
+        # window is biased by where the window happens to cut the train --
+        # measured 0.50 Hz for a true 0.64 Hz with 900 px plugs in a 4 s
+        # window -- and long plugs make that worst, because few fit.
+        ts = list(self._run_arrival_ts)
+        if len(ts) >= 3 and ts[-1] > ts[0]:
+            freq, freq_method = (len(ts) - 1) / (ts[-1] - ts[0]), "inter-arrival"
+        elif span > 0:
+            freq, freq_method = self._run_arrivals / span, "arrivals / window"
+        else:
+            freq, freq_method = None, None
+        if self.allow_partial:
+            # Partial mode: every detection's size is speed x gate time, so
+            # long plugs and short droplets are measured the same way. Exact
+            # pair widths, where a droplet fitted, are reported beside it.
+            sizes, source = estimated, "speed x gate time"
+        else:
+            sizes, source = widths, "pair width"
+        return {"droplet_count": count,
+                "arrivals": int(self._run_arrivals),
+                "avg_size_px": round(float(np.mean(sizes)), 3) if sizes else None,
+                "size_source": source,
+                "avg_pair_size_px": round(float(np.mean(widths)), 3) if widths else None,
+                "partial_discards": int(self._partial_discards) if self.allow_partial else None,
+                "avg_velocity_px_s": round(float(np.mean(speeds)), 3) if speeds else None,
+                "frequency_hz": None if freq is None else round(freq, 4),
+                "frequency_method": freq_method}
 
     def _append_sample(self, intensity, edge):
         """Append one observation and advance the monotonic sample counter.
@@ -1322,6 +1564,8 @@ class ChannelTracker:
             # so a check can assert the expensive part is NOT running per frame
             # and NOT re-running on a settings save , both of which happened.
             data["wall_detections"] = self._wall_detections
+            data["allow_partial"] = self.allow_partial
+            data["partial_discards"] = self._partial_discards
         return data
 
     def as_dict(self):
@@ -1333,7 +1577,8 @@ class ChannelTracker:
             data.update({"start_gate": self.start_gate.as_dict(), "end_gate": self.end_gate.as_dict(),
                          "threshold": self.threshold, "inverted": self.inverted,
                          "roi": [list(m) for m in self._roi] if self._roi else None,
-                         "length_tolerance": self.length_tolerance})
+                         "length_tolerance": self.length_tolerance,
+                         "allow_partial": self.allow_partial})
         else: data["gates"] = [gate.as_dict() for gate in self.gates]
         return data
 
@@ -1348,7 +1593,8 @@ class ChannelTracker:
                        end_gate=LineGate.from_dict(data.get("end_gate", {})),
                        threshold=float(data.get("threshold", 128)),
                        inverted=bool(data.get("inverted", False)),
-                       length_tolerance=float(data.get("length_tolerance", 0.03)))
+                       length_tolerance=float(data.get("length_tolerance", 0.03)),
+                       allow_partial=bool(data.get("allow_partial", False)))
             roi = data.get("roi")
             if roi and len(roi) == 2:
                 # The gates are now the DETECTED channel edges, so they change
@@ -1374,6 +1620,13 @@ class ChannelTracker:
         # are accumulated until the next reset.
         self._count = 0
         self._speed = self._width = 0.0
+        self._run_widths.clear(); self._run_speeds.clear()
+        self._run_t0 = self._run_t_last = None
+        self._run_arrivals = 0
+        self._pend_fall = None; self._partial_discards = 0
+        self._run_est_sizes.clear(); self._prev_crossings = []
+        self._run_arrival_ts.clear()
+        self._live_partials = []
         # Rewind the sample counter too: connected clients hold a cursor that now
         # exceeds our total, which makes telemetry() emit a fresh seed so their
         # plot clears instead of keeping the pre-reset window.

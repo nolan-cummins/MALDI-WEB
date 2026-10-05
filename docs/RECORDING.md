@@ -23,6 +23,27 @@ does not count frames that never reached the feed, because they were already
 dropped upstream by a live pool. The three counters are independent and do not
 sum to `csv_rows`; treat them as three separate figures, not a reconciliation.
 
+**When the chosen encoder cannot run.** NVENC's options differ between ffmpeg
+builds (older ones accept only `-spatial-aq`, not `-spatial_aq`, and predate
+the `p1`..`p7` presets, `-tune` and `-multipass`). The NVENC arguments are
+built from what `ffmpeg -h encoder=<name>` lists, so an option the build lacks
+is left at its default instead of rejected. Before a session starts, the exact
+`processed.mkv` command line runs a two-frame test encode (cached per binary
+and settings). If that fails, or the encoder still dies at start,
+`processed.mkv` switches to libx264. `raw.mkv` is never stopped because of the
+processed encoder. The swap is logged once and recorded in the manifest as
+`encoder_fallback` with the reason.
+
+**The overlay matches the live view.** `processed.mkv`'s overlay is drawn by
+`app/overlay.py` as a line-for-line transcription of the canvas's
+`redrawCanvas` (app.js). The canvas sizes everything in CSS pixels of the view
+(12 px text, 2 px lines, `[6, 4]` dashes), so at record start the browser sends
+`overlay_scale`, the frame pixels per CSS pixel of the fitted view. The
+recording then draws everything at the size it has on screen. Without it, a
+1560 px wide view is assumed. The manifest records the value used. Labels use the
+browser's own monospace font, pre-rendered into `app/assets/overlay_font.png`
+by `tools/build_overlay_font.py`.
+
 ## What each file is
 
 | File | Contents |

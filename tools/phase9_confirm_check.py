@@ -77,7 +77,9 @@ def main():
         if "confirm-dialog" in m.group(1):
             backdrop_css += m.group(2)
 
-    backup = (REPO / "trackers.json").read_text()
+    # Trackers are per server session now (no trackers.json): back up the live set.
+    with urllib.request.urlopen(BASE + "/api/trackers", timeout=15) as r:
+        backup = json.dumps(json.loads(r.read())["trackers"])
     try:
         with sync_playwright() as pw:
             br = pw.chromium.launch(executable_path="/usr/bin/chromium",
@@ -184,12 +186,9 @@ def main():
             check("no page errors", not errs, str(errs))
             br.close()
     finally:
-        # Restore what the run started with — and push it through the API as
-        # well. Rewriting trackers.json alone leaves the server holding the
-        # deleted set in memory, so the next run finds an empty list.
-        (REPO / "trackers.json").write_text(backup)
+        # Restore what the run started with.
         put_trackers(json.loads(backup))
-        print(f"restored trackers.json ({len(json.loads(backup))} tracker(s))")
+        print(f"restored trackers ({len(json.loads(backup))} tracker(s))")
 
     print(f"\n{_checks} checks passed")
 

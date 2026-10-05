@@ -155,6 +155,7 @@
           <button class="mini-tab" data-pane="pumps">Pumps</button>
           <button class="mini-tab" data-pane="stage">Stage</button>
           <button class="mini-tab" data-pane="recording">Recording</button>
+          <button class="mini-tab" data-pane="oneoffs">One-Offs</button>
         </div>
         <div id="mini-panes">
         <div class="mini-pane active" data-pane="camera">
@@ -283,6 +284,7 @@
               <div class="gate-grid">
                 Threshold <input id="trk-thresh" type="number" value="128" />
                 <label><input type="checkbox" id="trk-inv" /> Inverted</label>
+                <label id="trk-partial-wrap" title="For droplets or plugs longer than the array. Counts at the start gate: a falling (leading) edge followed by a rising (trailing) edge is one detection, and a falling edge followed by another falling edge discards the first. Size is speed x the time the plug takes to pass the gate; speed comes from single edges moving along the array."><input type="checkbox" id="trk-partial" /> Allow partial detections</label>
               </div>
               <h3>Edge Action</h3>
               <div class="gate-grid">
@@ -398,6 +400,81 @@
             <p class="hint subtle" id="tim-stale"></p>
           </fieldset>
           </div><!-- /recording pane -->
+
+          <!-- One-Offs: hard-coded programs too involved for a JSON script.
+               Each program is one groupbox, so the collapsible pass in app.js
+               turns it into its own dropdown. Logic: app/oneoffs/. -->
+          <div class="mini-pane" data-pane="oneoffs">
+          <fieldset class="groupbox" id="lhs-box">
+            <legend>Spontaneous Characterization</legend>
+            <p class="hint subtle">Map the dripping corridor by hand: at 4 water pressures, the lowest and highest oil pressure that still drips. Then fill it with sample points and record each one.</p>
+            <div class="lhs-row">
+              <label for="lhs-water">Water pump</label><select id="lhs-water"></select>
+              <label for="lhs-oil">Oil pump</label><select id="lhs-oil"></select>
+            </div>
+            <table class="lhs-table">
+              <thead><tr><th></th><th>P<sub>w</sub> (mBar)</th><th>P<sub>o</sub> low</th><th>P<sub>o</sub> high</th></tr></thead>
+              <tbody>
+                <tr><th>1</th>
+                  <td><input type="number" step="any" class="lhs-v" data-row="0" data-key="P_w" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="0" data-key="P_o_low" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="0" data-key="P_o_high" /></td></tr>
+                <tr><th>2</th>
+                  <td><input type="number" step="any" class="lhs-v" data-row="1" data-key="P_w" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="1" data-key="P_o_low" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="1" data-key="P_o_high" /></td></tr>
+                <tr><th>3</th>
+                  <td><input type="number" step="any" class="lhs-v" data-row="2" data-key="P_w" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="2" data-key="P_o_low" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="2" data-key="P_o_high" /></td></tr>
+                <tr><th>4</th>
+                  <td><input type="number" step="any" class="lhs-v" data-row="3" data-key="P_w" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="3" data-key="P_o_low" /></td>
+                  <td><input type="number" step="any" class="lhs-v" data-row="3" data-key="P_o_high" /></td></tr>
+              </tbody>
+            </table>
+            <div class="lhs-row">
+              <label for="lhs-design">Design</label>
+              <select id="lhs-design" title="Space-filling (CVT): near-uniform spacing with no clumps or holes, the better choice for a 2-D response surface. Latin hypercube: each axis stratified, but random jointly, so it clumps in 2-D.">
+                <option value="cvt">Space-filling (CVT)</option>
+                <option value="lhs">Latin hypercube</option>
+              </select>
+            </div>
+            <div class="lhs-row">
+              <label for="lhs-n">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
+              <label for="lhs-seed">Seed</label><input id="lhs-seed" type="number" placeholder="random" />
+              <button id="btn-lhs-generate" class="btn btn-sm" disabled title="Fill in all 12 vertex values first">Generate</button>
+            </div>
+            <span id="lhs-gen-info" class="subtle"></span>
+            <canvas id="lhs-plot" width="380" height="300" aria-label="P_water vs P_oil sampling plot"></canvas>
+            <div class="lhs-legend subtle">
+              <span><i class="dot dot-blue"></i>vertex</span>
+              <span><i class="dot dot-red"></i>pending</span>
+              <span><i class="dot dot-green"></i>recorded</span>
+              <span><i class="dot dot-amber"></i>current</span>
+            </div>
+            <div class="lhs-row">
+              <label for="lhs-tracker">Tracker</label><select id="lhs-tracker"></select>
+            </div>
+            <div class="lhs-row">
+              <label for="lhs-dir">Folder</label>
+              <input id="lhs-dir" placeholder="output directory on the server" />
+              <button id="btn-lhs-dir" class="btn btn-sm" title="Select the output directory">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg></button>
+            </div>
+            <div class="lhs-row">
+              <label for="lhs-duration">Record (s)</label><input id="lhs-duration" type="number" min="0.1" step="any" value="10" />
+              <label for="lhs-settle">Settle (s)</label><input id="lhs-settle" type="number" min="0" step="any" value="5" />
+              <label for="lhs-fps">FPS</label><input id="lhs-fps" type="number" min="1" max="120" value="30" />
+            </div>
+            <span id="lhs-status" class="msg"></span>
+            <div class="lhs-buttons">
+              <button id="btn-lhs-load" class="btn">Load config</button>
+              <button id="btn-lhs-record" class="btn btn-go" disabled>Record</button>
+              <button id="btn-lhs-stop" class="btn btn-stop" disabled>Stop</button>
+            </div>
+          </fieldset>
+          </div><!-- /oneoffs pane -->
 
           <div class="mini-pane" data-pane="stage">
             <fieldset class="groupbox">

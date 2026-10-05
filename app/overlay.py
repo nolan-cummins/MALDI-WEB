@@ -32,14 +32,13 @@ _OV_CONTOUR_FILL = (92, 214, 255)  # BGR for #ffd65c: the droplet fill
 
 _OV_DISABLED = (128, 128, 128)  # BGR, grey: a tracker the operator switched off
 
-_OV_LINE_W = 2                   # ctx.lineWidth = 2
-_OV_QUAD_W = 2                   # the canvas uses 1.5; 2 is the nearest integer
+# All sizes below are CSS pixels, exactly as redrawCanvas writes them; _scale()
+# turns them into frame pixels.
 _OV_ROI_DASH = 6                 # ctx.setLineDash([6, 4]) for the ROI
 _OV_QUAD_DASH = 7                # ctx.setLineDash([7, 4]) for the quad
 _OV_NAME_DY = 8                  # the tracker name sits this far above its gate
 _OV_TAG_DY = 15                  # the gate tag sits this far below it
 _OV_NAME_DX = 4                  # and the name this far right of the endpoint
-_OV_REF_H = 442.0                # frame height the font sizes were tuned at
 _OV_FONT_PX = 12.0               # "12px monospace" on the canvas
 _OV_TAG_FONT_PX = 11.0           # "11px monospace" on the canvas
 
@@ -83,271 +82,301 @@ def gate_is_lit(flash_at, flash_gate, tag):
     # here is cheaper than a rename rippling through the trackers and the CSV.
     return flash_gate.strip().lower() == str(tag).strip().lower()
 
-def _ov_text(img, text, org, colour, px, h):
-    """One label, positioned the way the canvas positions it.
-
-    app.js uses ctx.fillText with textAlign left or center. cv2.putText only
-    centres (and has a Hershey font, not a browser's), so alignment is emulated
-    by shifting the origin. The dot the canvas appends to a flashing tracker's
-    name has no Hershey equivalent, so it is drawn as a filled circle, which is
-    what it reads as on screen anyway.
-    """
-    scale = _ov_font(px, h) / 12.0
-    thickness = max(1, int(round(scale)))
-    (tw, th), _ = cv2.getTextSize(str(text), cv2.FONT_HERSHEY_SIMPLEX,
-                                  scale, thickness)
-    x, y = int(round(org[0])), int(round(org[1]))
-    cv2.putText(img, str(text), (x, y), cv2.FONT_HERSHEY_SIMPLEX,
-                scale, colour, thickness, cv2.LINE_AA)
-    return tw, th
 
 
-def _ov_text_centred(img, text, centre_x, y, colour, px, h):
-    scale = _ov_font(px, h) / 12.0
-    thickness = max(1, int(round(scale)))
-    (tw, _), _ = cv2.getTextSize(str(text), cv2.FONT_HERSHEY_SIMPLEX,
-                                 scale, thickness)
-    _ov_text(img, text, (centre_x - tw / 2.0, y), colour, px, h)
+# ── Scale: the canvas draws in CSS pixels ────────────────────────────────────
+# Every size in redrawCanvas (12px text, lineWidth 2, setLineDash([6, 4]), the
+# 8 px name offset...) is in CSS pixels of the VIEW, drawn over a frame that is
+# scaled to fit it. The recording has no view, so it needs "frame pixels per
+# CSS pixel". The browser reports it at record start (spec["scale"], from the
+# operator's actual view); without that, a 1560 px wide view is assumed.
+#
+# This used to scale by frame HEIGHT against 442 px (the old cropped ROI), so a
+# full 1936x1216 frame drew 2.75x everything: 33 px Hershey text, 6 px lines,
+# and dashes so short they read as solid.
+_REF_VIEW_W = 1560.0
 
 
-def _ov_dashed_rect(img, x1, y1, x2, y2, colour, on, off, weight):
-    """A dashed rectangle, matching ctx.setLineDash + strokeRect.
-
-    Every dash used to be its own cv2.line call -- 600+ calls per frame for a
-    full-height ROI, each a separate GIL acquisition while the capture thread
-    is trying to make its 1.77 ms turn. Live, that showed up as fps_measured
-    dropping to ~356 the moment recording started.
-
-    The dash positions are generated vectorized, and the generated geometry is
-    CACHED: the ROI does not move between frames (it is a user-set rectangle),
-    so regenerating ~600 segments every frame is pure waste. Cache key is the
-    full rectangle + dash pattern; an ROI edit simply misses and regenerates.
-    """
-    x1, x2 = min(x1, x2), max(x1, x2)
-    y1, y2 = min(y1, y2), max(y1, y2)
-    period = on + off
-    key = (x1, y1, x2, y2, on, off)
-    lines = _DASH_CACHE.get(key)
-    if lines is None:
-        lines = []
-
-        def edge(ax, ay, bx, by):
-            length = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
-            if length < 1e-6:
-                return
-            ux, uy = (bx - ax) / length, (by - ay) / length
-            n = int(np.ceil(length / period))
-            pos = np.arange(n, dtype=np.float64) * period
-            end = np.minimum(pos + on, length)
-            keep = pos < length
-            pos, end = pos[keep], end[keep]
-            segs = np.empty((pos.size, 2, 2), dtype=np.int32)
-            segs[:, 0, 0] = np.round(ax + ux * pos)
-            segs[:, 0, 1] = np.round(ay + uy * pos)
-            segs[:, 1, 0] = np.round(ax + ux * end)
-            segs[:, 1, 1] = np.round(ay + uy * end)
-            lines.append(segs.reshape(-1, 1, 2))
-
-        edge(x1, y1, x2, y1)
-        edge(x2, y1, x2, y2)
-        edge(x2, y2, x1, y2)
-        edge(x1, y2, x1, y1)
-        if not lines:
-            return
-        if len(_DASH_CACHE) > 8:
-            _DASH_CACHE.clear()
-        _DASH_CACHE[key] = lines
-    # polylines wants (N,1,2) int32; each open polyline is drawn as its own
-    # entry, so the dashes stay separate strokes exactly as cv2.line drew them.
-    # NO anti-aliasing on purpose: LINE_AA on ~300 separate 2px strokes costs
-    # 1.12 ms/frame vs 0.17 ms plain -- 6.5x for a sub-pixel softening the
-    # operator cannot see on a dashed guide. Everything else stays LINE_AA.
-    cv2.polylines(img, lines, False, colour, weight)
+def _scale(spec, w):
+    s = spec.get("scale")
+    try:
+        sx, sy = float(s[0]), float(s[1])
+        if 0.1 <= sx <= 20 and 0.1 <= sy <= 20:
+            return sx, sy
+    except (TypeError, ValueError, IndexError):
+        pass
+    k = max(1.0, w / _REF_VIEW_W)
+    return k, k
 
 
+def _thick(lw, s):
+    """A canvas lineWidth in CSS px -> an integer cv2 thickness."""
+    return max(1, int(round(lw * s)))
+
+
+# ── Text: the canvas's own font ──────────────────────────────────────────────
+# tools/build_overlay_font.py renders "monospace" in Chromium into a glyph
+# atlas; labels are assembled from it at the atlas size and scaled down, so the
+# recording shows the same face as the screen instead of a Hershey stroke font.
+_FONT = {"loaded": False}
+_LABELS: dict = {}
+
+
+def _font():
+    if not _FONT["loaded"]:
+        _FONT["loaded"] = True
+        import json
+        from pathlib import Path
+        base = Path(__file__).resolve().parent / "assets"
+        try:
+            meta = json.loads((base / "overlay_font.json").read_text(encoding="utf-8"))
+            atlas = cv2.imread(str(base / "overlay_font.png"), cv2.IMREAD_GRAYSCALE)
+            if atlas is not None:
+                meta["atlas"] = atlas
+                meta["index"] = {c: i for i, c in enumerate(meta["chars"])}
+                _FONT["meta"] = meta
+        except Exception:
+            pass
+    return _FONT.get("meta")
+
+
+def _label(text, px):
+    """(alpha mask 0..1, ascent, advance width) for `text` at `px` frame
+    pixels, or None when the atlas is unavailable. Cached: the same few labels
+    are drawn on every frame."""
+    key = (text, round(px, 2))
+    hit = _LABELS.get(key)
+    if hit is not None:
+        return hit
+    f = _font()
+    if f is None:
+        return None
+    cw, ch = f["cell_w"], f["cell_h"]
+    idx = [f["index"].get(c, f["index"]["?"]) for c in text]
+    total = sum(f["advance"][i] for i in idx)
+    big = np.zeros((ch, int(np.ceil(total)) + cw), np.uint8)
+    x = 0.0
+    for i in idx:
+        xi = int(round(x))
+        np.maximum(big[:, xi:xi + cw], f["atlas"][:, i * cw:(i + 1) * cw],
+                   out=big[:, xi:xi + cw])
+        x += f["advance"][i]
+    k = px / float(f["px"])
+    out_w = max(1, int(round(big.shape[1] * k)))
+    out_h = max(1, int(round(ch * k)))
+    small = cv2.resize(big, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    hit = (small.astype(np.float32) / 255.0, f["ascent"] * k, total * k)
+    if len(_LABELS) > 256:
+        _LABELS.clear()
+    _LABELS[key] = hit
+    return hit
+
+
+def _ov_text(img, text, x, y, colour, px, align="left"):
+    """ctx.fillText(text, x, y) with textBaseline "alphabetic": `y` is the
+    baseline, `x` the left edge or (align="center") the middle."""
+    text = str(text)
+    lab = _label(text, px)
+    if lab is None:
+        # No atlas: fall back to Hershey at the same size rather than no label.
+        scale = px / 22.0
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+        x0 = x - tw / 2.0 if align == "center" else x
+        cv2.putText(img, text.replace("●", "*"), (int(round(x0)), int(round(y))),
+                    cv2.FONT_HERSHEY_SIMPLEX, scale, colour, 1, cv2.LINE_AA)
+        return
+    mask, ascent, width = lab
+    x0 = int(round(x - width / 2.0 if align == "center" else x))
+    y0 = int(round(y - ascent))
+    h, w = img.shape[:2]
+    mh, mw = mask.shape
+    ax0, ay0 = max(0, x0), max(0, y0)
+    ax1, ay1 = min(w, x0 + mw), min(h, y0 + mh)
+    if ax1 <= ax0 or ay1 <= ay0:
+        return
+    m = mask[ay0 - y0:ay1 - y0, ax0 - x0:ax1 - x0, None]
+    roi = img[ay0:ay1, ax0:ax1].astype(np.float32)
+    roi += (np.array(colour, np.float32) - roi) * m
+    img[ay0:ay1, ax0:ax1] = np.clip(roi + 0.5, 0, 255).astype(np.uint8)
+
+
+# ── Strokes ──────────────────────────────────────────────────────────────────
 _DASH_CACHE = {}
 
 
-def _ov_font(px, h):
-    """Scale a canvas font size to this frame's height."""
-    return max(0.35, px * (h / _OV_REF_H))
+def _dashes(points, closed, on, off):
+    """ctx.setLineDash([on, off]) along a path, as 2-point segments.
 
-
-def _draw_gate(img, g, colour):
-    """One gate as a line through its two points.
-
-    PHASE 2: the endpoint circles this used to draw are GONE. The canvas draws
-    a bare line, so the recording had a mark on it the operator never saw live.
-    `g` is a spec gate dict: {"name", "a", "b"} with plain [x, y] lists.
+    The dash phase runs on around corners, as the canvas's does, rather than
+    restarting at each edge. Cached by geometry: the ROI and the channel quad
+    are the same from frame to frame.
     """
-    if g is None:
-        return
-    a, b = g.get("a"), g.get("b")
-    if not a or not b:
-        return
-    p1 = (int(round(a[0])), int(round(a[1])))
-    p2 = (int(round(b[0])), int(round(b[1])))
-    cv2.line(img, p1, p2, colour, _OV_LINE_W, cv2.LINE_AA)
+    key = (tuple((round(p[0], 1), round(p[1], 1)) for p in points), closed,
+           round(on, 2), round(off, 2))
+    segs = _DASH_CACHE.get(key)
+    if segs is not None:
+        return segs
+    pts = [np.array(p, np.float64) for p in points]
+    if closed:
+        pts.append(pts[0])
+    period = on + off
+    phase = 0.0
+    out = []
+    for a, b in zip(pts[:-1], pts[1:]):
+        d = b - a
+        length = float(np.hypot(d[0], d[1]))
+        if length < 1e-6:
+            continue
+        u = d / length
+        starts = np.arange(-phase, length, period)
+        s0 = np.maximum(starts, 0.0)
+        s1 = np.minimum(starts + on, length)
+        keep = s1 > s0
+        s0, s1 = s0[keep], s1[keep]
+        seg = np.empty((s0.size, 2, 2), np.float64)
+        seg[:, 0] = a + u * s0[:, None]
+        seg[:, 1] = a + u * s1[:, None]
+        out.append(np.round(seg).astype(np.int32))
+        phase = (phase + length) % period
+    segs = [s.reshape(2, 1, 2) for arr in out for s in arr]
+    if len(_DASH_CACHE) > 16:
+        _DASH_CACHE.clear()
+    _DASH_CACHE[key] = segs
+    return segs
 
 
-def _ov_blend_masked(img, mask, colour, alpha, bbox=None):
-    """Composite a flat colour through a mask, proportional to the FILLED
-    pixels, not to the bounding box.
+def _stroke(img, points, colour, lw, s, closed=False, dash=None, alpha=1.0,
+            aa=True):
+    """ctx.stroke() of a polyline: `lw` and `dash` in CSS px, scaled by `s`.
 
-    History: the naive version cost three passes over every pixel (8.4 ms
-    against a 2.30 ms budget at 434 fps). Cropping to the mask's bounding box
-    fixed that for tight clusters -- but a NOISY channel scatters contours
-    across the whole frame, the bbox becomes the whole frame, and the blend
-    was back to 2.5 ms/frame on the real scene (worker compose measured
-    4.35 ms with spread contours vs 1.41 ms clustered). So: find the filled
-    pixels with one nonzero pass, gather them flat, blend the flat array,
-    scatter back. Cost is now proportional to what is actually drawn, whatever
-    its shape (~0.5 ms worst case).
-
-    `bbox` is accepted for compatibility and ignored: the gather/scatter path
-    beats bbox-cropping at both extremes.
-
-    The blended pixels are exactly those where mask != 0, computed the same
-    way as the old np.where path (addWeighted with the same alpha), so the
-    output bytes are identical to every previous version.
+    A translucent stroke (the quad is rgba(...,.75)) is drawn into a mask over
+    its own bounding box and composited, since cv2 has no alpha on BGR.
     """
-    ys, xs = np.nonzero(mask)
-    if xs.size == 0:
+    if len(points) < 2:
         return
-    flat = img.reshape(-1, 3)
-    idx = ys * img.shape[1] + xs
-    px = flat[idx]
-    flat[idx] = cv2.addWeighted(
-        px, 1.0 - alpha, np.full_like(px, colour), alpha, 0.0)
+    th = _thick(lw, s)
+    if dash:
+        polys = _dashes(points, closed, dash[0] * s, dash[1] * s)
+        is_closed = False
+    else:
+        polys = [np.array([[int(round(p[0])), int(round(p[1]))] for p in points],
+                          np.int32).reshape(-1, 1, 2)]
+        is_closed = closed
+    if not polys:
+        return
+    line = cv2.LINE_AA if aa else cv2.LINE_8
+    if alpha >= 0.999:
+        cv2.polylines(img, polys, is_closed, colour, th, line)
+        return
+    h, w = img.shape[:2]
+    allp = np.concatenate([p.reshape(-1, 2) for p in polys])
+    x0 = max(0, int(allp[:, 0].min()) - th - 1)
+    y0 = max(0, int(allp[:, 1].min()) - th - 1)
+    x1 = min(w, int(allp[:, 0].max()) + th + 2)
+    y1 = min(h, int(allp[:, 1].max()) + th + 2)
+    if x1 <= x0 or y1 <= y0:
+        return
+    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    shift = np.array([x0, y0], np.int32)
+    cv2.polylines(mask, [p - shift for p in polys], is_closed, 255, th, line)
+    m = (mask.astype(np.float32) * (alpha / 255.0))[:, :, None]
+    roi = img[y0:y1, x0:x1].astype(np.float32)
+    roi += (np.array(colour, np.float32) - roi) * m
+    img[y0:y1, x0:x1] = np.clip(roi + 0.5, 0, 255).astype(np.uint8)
 
-def _ov_array(img, t, h, w, colour):
-    """The array tracker: quad, contours, two gates, and both sets of labels.
+def _fill(img, poly, colour, alpha):
+    """ctx.fill() of one polygon at `alpha`, composited over the polygon's own
+    bounding box only. A full-frame mask cost a 2.3 MB memset and nonzero scan
+    per droplet at 1936x1216 (~7 ms each); the box is a few hundred pixels."""
+    h, w = img.shape[:2]
+    x0 = max(0, int(poly[:, :, 0].min()))
+    y0 = max(0, int(poly[:, :, 1].min()))
+    x1 = min(w, int(poly[:, :, 0].max()) + 1)
+    y1 = min(h, int(poly[:, :, 1].max()) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillPoly(mask, [poly - np.array([x0, y0], np.int32)], 255)
+    m = (mask.astype(np.float32) * (alpha / 255.0))[:, :, None]
+    roi = img[y0:y1, x0:x1].astype(np.float32)
+    roi += (np.array(colour, np.float32) - roi) * m
+    img[y0:y1, x0:x1] = np.clip(roi + 0.5, 0, 255).astype(np.uint8)
 
-    This is the canvas's array branch (app.js `if (t.type === "array")` inside
-    the trackersCache.forEach) transcribed to cv2. `t` is a spec dict:
-    {"name", "start_gate", "end_gate", "quad", "contours", "flash_at",
-    "flash_gate"} with plain numbers/lists.
+
+class _Ctx:
+    """The two pieces of canvas state redrawCanvas lets leak between draws.
+
+    It sets lineWidth = 2 and "12px monospace" once, and later draws change
+    them without restoring: after an array's quad the width is 1.5, after a
+    droplet contour 1; after an array's tags the font is 11px. So the ROI
+    rectangle, drawn last, is 1 px on screen whenever a droplet is in view, and
+    a second tracker's gates are thinner than the first's. Mirroring that state
+    is what makes the recording look like the screen, not like the intent.
     """
+    __slots__ = ("lw", "font")
+
+    def __init__(self):
+        self.lw = 2.0
+        self.font = _OV_FONT_PX
+
+
+def _ov_array(img, t, s, colour, ctx):
+    """The canvas's array branch (app.js redrawCanvas) transcribed to cv2.
+
+    `t` is a spec dict: {"name", "start_gate", "end_gate", "quad", "contours",
+    "flash_at", "flash_gate"}; `s` = (sx, sy) frame px per CSS px.
+    """
+    sx, sy = s
+    sm = (sx + sy) / 2.0
     flash_at, flash_gate = t.get("flash_at", 0.0), t.get("flash_gate")
     lit_any = gate_is_lit(flash_at, flash_gate, None)
-    gates = [(t.get("start_gate"), "start"), (t.get("end_gate"), "end")]
-    for i, (g, fallback_tag) in enumerate(gates):
+    for i, (g, tag) in enumerate(((t.get("start_gate"), "start"),
+                                  (t.get("end_gate"), "end"))):
         if g is None or not g.get("a") or not g.get("b"):
             continue
-        # The canvas's tag is the literal "start"/"end"; the gate's own name is
-        # what `_last_edge_gate` carries, and it defaults to "Start"/"End".
-        # `gate_is_lit` compares case-insensitively for exactly this reason.
-        tag = g.get("name") or fallback_tag
-        lit = gate_is_lit(flash_at, flash_gate, tag)
+        # The label is the canvas's literal "start"/"end"; the flash is matched
+        # against the gate's own name, which is what `_last_edge_gate` carries.
+        lit = gate_is_lit(flash_at, flash_gate, g.get("name") or tag)
         c = colour or (_OV_LIT if lit else _OV_IDLE)
-        _draw_gate(img, g, c)
-        a = g["a"]
-        b = g["b"]
-        # Tag below the line, centred on the gate's midpoint (ctx.textAlign
-        # = "center" on the canvas).
-        _ov_text_centred(img, tag, (a[0] + b[0]) / 2.0, b[1] + _OV_TAG_DY,
-                         c, _OV_TAG_FONT_PX, h)
+        a, b = g["a"], g["b"]
+        _stroke(img, [a, b], c, ctx.lw, sm)
+        ctx.font = _OV_TAG_FONT_PX
+        _ov_text(img, tag, (a[0] + b[0]) / 2.0, b[1] + _OV_TAG_DY * sy, c,
+                 ctx.font * sy, align="center")
         if i == 0:
-            # The name goes above the FIRST gate only, and turns green with it.
-            nc = colour or (_OV_LIT if lit else _OV_IDLE)
-            _ov_text(img, t["name"], (a[0] + _OV_NAME_DX, a[1] - _OV_NAME_DY),
-                     nc, _OV_FONT_PX, h)
-            if lit and colour is None:
-                # The " ●" the canvas appends. cv2's Hershey font has no bullet,
-                # so it is a filled dot, which is what it reads as.
-                fscale = _ov_font(_OV_FONT_PX, h) / 12.0
-                fth = max(1, int(round(fscale)))
-                (tw, th), _ = cv2.getTextSize(t["name"], cv2.FONT_HERSHEY_SIMPLEX,
-                                              fscale, fth)
-                r = max(1, int(round(th * 0.18)))
-                cv2.circle(img, (int(a[0] + _OV_NAME_DX) + tw + 2 * r,
-                                 int(a[1] - _OV_NAME_DY) - int(th * 0.3)),
-                           r, _OV_LIT, -1, cv2.LINE_AA)
+            ctx.font = _OV_FONT_PX
+            _ov_text(img, t["name"] + (" ●" if lit and colour is None else ""),
+                     a[0] + _OV_NAME_DX * sx, a[1] - _OV_NAME_DY * sy, c,
+                     ctx.font * sy)
 
-    # Channel outline + per-droplet contours, in frame pixels, from the same
-    # perspective transform the profile is read through.
     quad = t.get("quad")
-    if quad and len(quad) >= 3:
-        pts = np.array([[int(round(p[0])), int(round(p[1]))] for p in quad],
-                       dtype=np.int32).reshape(-1, 1, 2)
-        qc = colour or (_OV_QUAD_LIT if lit_any else _OV_QUAD)
-        cv2.polylines(img, [pts], True, qc, _OV_QUAD_W, cv2.LINE_AA)
-    polys = []
-    # M1.5: the blend bbox is derived from the contour points themselves, so
-    # _ov_blend_masked needs no full-frame np.nonzero scan.
-    xs_min = ys_min = None
-    xs_max = ys_max = -1
-    # Bounded on purpose. Each contour costs a Python-level point conversion
-    # before any cv2 call, and an empty or noisy channel produces HUNDREDS of
-    # them -- Recording/proc_spool was measured at 38.9 ms/frame with the noise
-    # this instrument actually sees, against a 2.30 ms budget at 434 fps. The
-    # browser canvas draws them for free because canvas2d is on the GPU; here
-    # every contour is Python work.
-    #
-    # The cap bounds the worst case for ANY input, which a per-contour
-    # optimisation does not: a channel that finds 5000 spurious droplets would
-    # still cost 5000 conversions. Which contours are kept is the tracker's
-    # order, largest-first as it emits them, and the count is reported so a
-    # truncated overlay is visible rather than silently partial.
-    src = (t.get("contours") or [])[:_OV_MAX_CONTOURS]
-    for c_ in src:
-        pts = c_ if not isinstance(c_, dict) else c_.get("points")
+    contours = t.get("contours") or []
+    if quad and len(quad) == 4:
+        ctx.lw = 1.5
+        if colour is not None:
+            qc, qa = colour, 1.0
+        elif lit_any:
+            qc, qa = _OV_QUAD_LIT, 0.9        # rgba(60,220,90,.9)
+        else:
+            qc, qa = _OV_QUAD, 0.75           # rgba(120,200,255,.75)
+        _stroke(img, quad, qc, ctx.lw, sm, closed=True,
+                dash=(_OV_QUAD_DASH, 4), alpha=qa)
+    for c_ in contours[:_OV_MAX_CONTOURS]:
+        pts = c_.get("points") if isinstance(c_, dict) else c_
         if not pts or len(pts) < 3:
             continue
-        # Point-count guard: production contours are 4-point quads, but the cap
-        # must bound ANY producer -- a future contour source emitting hundreds
-        # of points would otherwise convert them Python-side per frame. List
-        # slicing is stride-cheap; the numeric conversion happens once, capped.
+        partial = bool(c_.get("partial")) if isinstance(c_, dict) else False
         if len(pts) > _OV_MAX_CONTOUR_PTS:
             step = len(pts) / _OV_MAX_CONTOUR_PTS
             pts = [pts[int(i * step)] for i in range(_OV_MAX_CONTOUR_PTS)]
-        arr = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
-        polys.append(arr)
-        x0_, x1_ = int(arr[:, :, 0].min()), int(arr[:, :, 0].max()) + 1
-        y0_, y1_ = int(arr[:, :, 1].min()), int(arr[:, :, 1].max()) + 1
-        xs_min = x0_ if xs_min is None else min(xs_min, x0_)
-        ys_min = y0_ if ys_min is None else min(ys_min, y0_)
-        xs_max = max(xs_max, x1_)
-        ys_max = max(ys_max, y1_)
-    if polys:
-        # The canvas fills each droplet with rgba(255,214,92,.16) under a #46eb78
-        # outline, and cv2 has no alpha on a BGR image, so the fill is composited.
-        #
-        # The mask is FULL FRAME on purpose. An earlier version cropped to the
-        # contours' bounding box first, which required shifting every polygon
-        # into mask coordinates -- a Python-level numpy subtraction per contour.
-        # With a dozen contours that is free; with the several hundred a noisy
-        # channel produces it dominated the frame, and Recording/proc_spool
-        # measured 8.2 ms against a 2.30 ms budget. A uint8 mask is one memset,
-        # and cv2.fillPoly clips it to the frame, so the single C call does all
-        # the work with no per-contour Python at all. The expensive part -- the
-        # blend -- is still restricted to the mask's bounding box.
-        h_, w_ = img.shape[:2]
-        bbox = (max(0, xs_min), max(0, ys_min),
-                min(w_, xs_max), min(h_, ys_max))
-        mask = _mask_buf(h_, w_)
-        cv2.fillPoly(mask, polys, 255)
-        _ov_blend_masked(img, mask, _OV_CONTOUR_FILL, 0.16, bbox=bbox)
-        cv2.polylines(img, polys, True, _OV_CONTOUR, _OV_LINE_W, cv2.LINE_AA)
-
-# --PART5--
-
-_mask_buf_cache = {"key": None, "buf": None}
-
-
-def _mask_buf(h, w):
-    """A reusable uint8 mask buffer. One allocation per (h, w) instead of one
-    per frame; the caller's fillPoly overwrites every byte it needs, so no
-    memset-zero is required (fillPoly sets pixels to 255, and the blend reads
-    only the bbox, which fillPoly has written)."""
-    key = (h, w)
-    if _mask_buf_cache["key"] != key:
-        _mask_buf_cache["key"] = key
-        _mask_buf_cache["buf"] = np.zeros((h, w), np.uint8)
-    else:
-        buf = _mask_buf_cache["buf"]
-        buf[...] = 0
-    return _mask_buf_cache["buf"]
+        ctx.lw = 2.0
+        # Stroke, then fill over it, in the canvas's order. A plug running off
+        # an end of the array (partial mode) is dashed, as on screen.
+        _stroke(img, pts, _OV_CONTOUR, ctx.lw, sm, closed=True,
+                dash=(6, 4) if partial else None, alpha=0.95)
+        _fill(img, np.array(pts, dtype=np.float64).round().astype(np.int32)
+              .reshape(-1, 1, 2), _OV_CONTOUR_FILL, 0.16)
+        ctx.lw = 1.0
 
 
 def compose_bgr(gray, spec, dst=None):
@@ -375,13 +404,28 @@ def compose_bgr(gray, spec, dst=None):
         np.copyto(dst, img)
     img = dst if dst is not None else img
     h, w = img.shape[:2]
+    s = _scale(spec, w)
+    sm = (s[0] + s[1]) / 2.0
+    ctx = _Ctx()
 
-    # PHASE 2: everything below now draws WHAT THE CANVAS DRAWS, in the same
-    # order. The previous version of this function drew a cyan solid rectangle
-    # for the ROI (the canvas draws yellow and dashed) and nothing else that was
-    # not a bare gate line -- no channel quad, no droplet contours, no labels --
-    # plus endpoint circles the canvas does not have. An operator comparing the
-    # recording to the screen saw two different pictures.
+    # Same order as redrawCanvas: every tracker, then the ROI on top.
+    for t in spec.get("trackers") or []:
+        colour = None if t.get("enabled", True) else _OV_DISABLED
+        if t.get("type") == "array":
+            _ov_array(img, t, s, colour, ctx)
+            continue
+        # A line tracker: the canvas draws its FIRST gate only, with the name
+        # above it in whatever font the previous tracker left set.
+        gates = t.get("gates") or []
+        g = gates[0] if gates else None
+        if not g or not g.get("a") or not g.get("b"):
+            continue
+        lit = gate_is_lit(t.get("flash_at", 0.0), t.get("flash_gate"), None)
+        c = colour or (_OV_LIT if lit else _OV_IDLE)
+        a = g["a"]
+        _stroke(img, [a, g["b"]], c, ctx.lw, sm)
+        _ov_text(img, t["name"] + (" ●" if lit and colour is None else ""),
+                 a[0] + _OV_NAME_DX * s[0], a[1] - 6 * s[1], c, ctx.font * s[1])
 
     roi = spec.get("roi")
     if roi:
@@ -389,30 +433,7 @@ def compose_bgr(gray, spec, dst=None):
         x1, x2 = sorted((max(0, min(w - 1, x1)), max(0, min(w - 1, x2))))
         y1, y2 = sorted((max(0, min(h - 1, y1)), max(0, min(h - 1, y2))))
         if x2 > x1 and y2 > y1:
-            _ov_dashed_rect(img, x1, y1, x2, y2, _OV_ROI,
-                            _OV_ROI_DASH, 4, _OV_LINE_W)
-
-    for t in spec.get("trackers") or []:
-        enabled = t.get("enabled", True)
-        colour = None if enabled else _OV_DISABLED
-        if t.get("type") == "array":
-            _ov_array(img, t, h, w, colour)
-        else:
-            for i, g in enumerate(t.get("gates") or []):
-                tag = (g.get("name") if g.get("name") else str(i))
-                lit = gate_is_lit(t.get("flash_at", 0.0),
-                                  t.get("flash_gate"), tag)
-                c = colour or (_OV_LIT if lit else _OV_IDLE)
-                _draw_gate(img, g, c)
-                a = g.get("a")
-                if a:
-                    # The canvas puts the name above the line and appends a dot
-                    # while it flashes, in the same colour as the line.
-                    _ov_text(img, t["name"] + (" ●" if lit else ""),
-                             (a[0] + _OV_NAME_DX, a[1] - 6),
-                             c, _OV_FONT_PX, h)
+            # Not anti-aliased: it is axis-aligned, so AA buys nothing visible.
+            _stroke(img, [(x1, y1), (x2, y1), (x2, y2), (x1, y2)], _OV_ROI,
+                    ctx.lw, sm, closed=True, dash=(_OV_ROI_DASH, 4), aa=False)
     return img
-
-
-
-
