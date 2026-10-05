@@ -545,6 +545,35 @@ def _scalar_kalman(value, state, covariance, q=1e-7, r=1e-5):
     return predicted + gain * (value-predicted), (1-gain)*covariance
 
 
+# 1 um^3 = 1e-15 L = 1e-6 nL, so um^3/s -> nL/min is x 60 x 1e-6.
+NL_MIN_PER_UM3_S = 60e-6
+
+
+def _positive(value):
+    """A finite number > 0 as a float, else None (blank, 0, NaN, junk)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) and v > 0 else None
+
+
+def flow_rate(speed_px_s, width_px, um_per_px, depth_um):
+    """Volumetric flow from a droplet velocity: velocity x width x depth.
+
+    Velocity is in px/s and the channel width in px, both measured on the
+    frame; `um_per_px` converts them and `depth_um` (which a camera cannot see,
+    so the operator supplies it) completes the cross-section. Returns None
+    unless all four are known, never a partial answer.
+    """
+    speed, width = _positive(speed_px_s), _positive(width_px)
+    scale, depth = _positive(um_per_px), _positive(depth_um)
+    if None in (speed, width, scale, depth):
+        return None
+    um3_s = (speed * scale) * (width * scale) * depth
+    return {"flow_rate_um3_s": um3_s, "flow_rate_nl_min": um3_s * NL_MIN_PER_UM3_S}
+
+
 @dataclass
 class TrackerAction:
     target: str = "script"; command: str = ""; params: dict = field(default_factory=dict)
@@ -656,6 +685,14 @@ class ChannelTracker:
     # Speed comes from single edges moving along the array, and size from
     # speed x the time the plug took to pass the gate.
     allow_partial: bool = False
+    # Channel depth in um. A camera sees width and length but not depth, so the
+    # operator provides it; it is saved with the tracker and with every
+    # recording. Together with the gate length (the channel width) and the
+    # objective's um/px it turns droplet velocity into a flow rate.
+    depth_um: float | None = None
+    # The objective's um/px, pushed in by TrackerEngine.set_um_per_px. A system
+    # setting, so it is deliberately not part of as_dict().
+    um_per_px: float | None = field(default=None, repr=False)
     _intensity_history: deque = field(default_factory=lambda: deque(maxlen=500), repr=False)
     _edge_history: deque = field(default_factory=lambda: deque(maxlen=500), repr=False)
     _profile: list[float] = field(default_factory=list, repr=False)
@@ -706,6 +743,10 @@ class ChannelTracker:
     # without limit; at a few hundred droplets/s that is still minutes of data.
     _run_widths: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
     _run_speeds: deque = field(default_factory=lambda: deque(maxlen=200_000), repr=False)
+    # Running mean of the same speeds for the live readout, which cannot afford
+    # to average 200k samples per frame.
+    _run_speed_sum: float = field(default=0.0, repr=False)
+    _run_speed_n: int = field(default=0, repr=False)
     # The run's time window, from the tracker's own frame timestamps, and the
     # droplets that ARRIVED inside it. Droplets already in the channel on the
     # first frame after a reset are counted at once (they complete on that
@@ -727,6 +768,7 @@ class ChannelTracker:
     _live_partials: list = field(default_factory=list, repr=False)
 
     def __post_init__(self):
+        self.depth_um = _positive(self.depth_um)
         if self.type == "array":
             if self.start_gate is None: self.start_gate = LineGate(name="Start", threshold=self.threshold, inverted=self.inverted)
             if self.end_gate is None: self.end_gate = LineGate(name="End", threshold=self.threshold, inverted=self.inverted)
@@ -1291,7 +1333,7 @@ class ChannelTracker:
                     advance = (pair["fall"] + pair["rise"]) / 2 - (before["fall"] + before["rise"]) / 2
                     if advance > 0 and not self.allow_partial:
                         self._speed = advance / dt
-                        self._run_speeds.append(self._speed)
+                        self._note_speed(self._speed)
             # Count on COMPLETION. A pair only exists once both of its edges are
             # inside the channel, so this fires once per droplet and the width
             # here is exact -- no clipping, no averaging, and no need to detect
@@ -1413,7 +1455,7 @@ class ChannelTracker:
                 advances.append(min(behind))
         if advances:
             self._speed = float(np.median(advances)) / (timestamp - prev_t)
-            self._run_speeds.append(self._speed)
+            self._note_speed(self._speed)
 
     def _partial_gate_edge(self, edge, timestamp):
         """Pair edges at the start gate: falling (leading) then rising (trailing).
@@ -1446,6 +1488,22 @@ class ChannelTracker:
         if speed > 0 and duration > 0:
             self._width = speed * duration
             self._run_est_sizes.append(self._width)
+
+    def _note_speed(self, speed: float) -> None:
+        self._run_speeds.append(speed)
+        self._run_speed_sum += speed
+        self._run_speed_n += 1
+
+    def channel_width_px(self) -> float | None:
+        """The channel's width in frame px: the mean length of the start and end
+        gates. The gates are re-cut to the detected walls, so this is the
+        measured channel, or the drawn gates' length where no walls were found.
+        None for anything but an array."""
+        if self.type != "array" or not (self.start_gate and self.end_gate):
+            return None
+        lengths = [float(np.hypot(g.point_b[0] - g.point_a[0], g.point_b[1] - g.point_a[1]))
+                   for g in (self.start_gate, self.end_gate)]
+        return float(np.mean(lengths))
 
     def run_stats(self, duration_s: float | None = None) -> dict:
         """Summary of everything counted since the last reset_state().
@@ -1489,15 +1547,32 @@ class ChannelTracker:
             sizes, source = estimated, "speed x gate time"
         else:
             sizes, source = widths, "pair width"
+        avg_size = float(np.mean(sizes)) if sizes else None
+        avg_pair = float(np.mean(widths)) if widths else None
+        avg_speed = float(np.mean(speeds)) if speeds else None
+        scale = _positive(self.um_per_px)
+        width_px = self.channel_width_px()
+        to_um = (lambda v: None if v is None or scale is None else round(v * scale, 3))
+        flow = flow_rate(avg_speed, width_px, scale, self.depth_um)
         return {"droplet_count": count,
                 "arrivals": int(self._run_arrivals),
-                "avg_size_px": round(float(np.mean(sizes)), 3) if sizes else None,
+                "avg_size_px": None if avg_size is None else round(avg_size, 3),
+                "avg_size_um": to_um(avg_size),
                 "size_source": source,
-                "avg_pair_size_px": round(float(np.mean(widths)), 3) if widths else None,
+                "avg_pair_size_px": None if avg_pair is None else round(avg_pair, 3),
+                "avg_pair_size_um": to_um(avg_pair),
                 "partial_discards": int(self._partial_discards) if self.allow_partial else None,
-                "avg_velocity_px_s": round(float(np.mean(speeds)), 3) if speeds else None,
+                "avg_velocity_px_s": None if avg_speed is None else round(avg_speed, 3),
+                "avg_velocity_um_s": to_um(avg_speed),
                 "frequency_hz": None if freq is None else round(freq, 4),
-                "frequency_method": freq_method}
+                "frequency_method": freq_method,
+                # Flow = mean droplet velocity x channel cross-section.
+                "um_per_px": scale,
+                "channel_width_px": None if width_px is None else round(width_px, 3),
+                "channel_width_um": to_um(width_px),
+                "depth_um": self.depth_um,
+                "flow_rate_um3_s": None if flow is None else round(flow["flow_rate_um3_s"], 3),
+                "flow_rate_nl_min": None if flow is None else round(flow["flow_rate_nl_min"], 4)}
 
     def _append_sample(self, intensity, edge):
         """Append one observation and advance the monotonic sample counter.
@@ -1566,6 +1641,16 @@ class ChannelTracker:
             data["wall_detections"] = self._wall_detections
             data["allow_partial"] = self.allow_partial
             data["partial_discards"] = self._partial_discards
+            # The readout is in um when the objective is calibrated. The
+            # per-frame values above stay in px; these are what converts them.
+            data["um_per_px"] = _positive(self.um_per_px)
+            data["depth_um"] = self.depth_um
+            width_px = self.channel_width_px()
+            data["channel_width_px"] = None if width_px is None else round(width_px, 2)
+            avg = self._run_speed_sum / self._run_speed_n if self._run_speed_n else None
+            data["avg_speed_px_s"] = None if avg is None else round(avg, 3)
+            flow = flow_rate(avg, width_px, self.um_per_px, self.depth_um)
+            data["flow_rate_nl_min"] = None if flow is None else round(flow["flow_rate_nl_min"], 4)
         return data
 
     def as_dict(self):
@@ -1578,7 +1663,8 @@ class ChannelTracker:
                          "threshold": self.threshold, "inverted": self.inverted,
                          "roi": [list(m) for m in self._roi] if self._roi else None,
                          "length_tolerance": self.length_tolerance,
-                         "allow_partial": self.allow_partial})
+                         "allow_partial": self.allow_partial,
+                         "depth_um": self.depth_um})
         else: data["gates"] = [gate.as_dict() for gate in self.gates]
         return data
 
@@ -1594,7 +1680,8 @@ class ChannelTracker:
                        threshold=float(data.get("threshold", 128)),
                        inverted=bool(data.get("inverted", False)),
                        length_tolerance=float(data.get("length_tolerance", 0.03)),
-                       allow_partial=bool(data.get("allow_partial", False)))
+                       allow_partial=bool(data.get("allow_partial", False)),
+                       depth_um=data.get("depth_um"))
             roi = data.get("roi")
             if roi and len(roi) == 2:
                 # The gates are now the DETECTED channel edges, so they change
@@ -1621,6 +1708,7 @@ class ChannelTracker:
         self._count = 0
         self._speed = self._width = 0.0
         self._run_widths.clear(); self._run_speeds.clear()
+        self._run_speed_sum = 0.0; self._run_speed_n = 0
         self._run_t0 = self._run_t_last = None
         self._run_arrivals = 0
         self._pend_fall = None; self._partial_discards = 0
@@ -1643,7 +1731,16 @@ class ChannelTracker:
 class TrackerEngine:
     def __init__(self):
         self.trackers = {}; self._lock = threading.RLock()
-    def add_tracker(self, tracker): self.trackers[tracker.name] = tracker; return True
+        self.um_per_px: float | None = None
+    def set_um_per_px(self, value):
+        """The objective's um/px, shared by every tracker (and by any added or
+        loaded later). It is a system setting, not part of a tracker's saved
+        state."""
+        with self._lock:
+            self.um_per_px = _positive(value)
+            for t in self.trackers.values():
+                t.um_per_px = self.um_per_px
+    def add_tracker(self, tracker): tracker.um_per_px = self.um_per_px; self.trackers[tracker.name] = tracker; return True
     def remove_tracker(self, name): return self.trackers.pop(name, None) is not None
     def get_tracker(self, name): return self.trackers.get(name)
     def has_active(self): return any(t.enabled for t in self.trackers.values())
@@ -1689,6 +1786,8 @@ class TrackerEngine:
             previous = self.trackers
             loaded = (ChannelTracker.from_dict(value) for value in data)
             fresh = {tracker.name: tracker for tracker in loaded}
+            for tracker in fresh.values():
+                tracker.um_per_px = self.um_per_px
             for name, tracker in fresh.items():
                 # Carry the wall cache across a reload. Every settings save goes
                 # through PUT /api/trackers -> here, and rebuilding the tracker

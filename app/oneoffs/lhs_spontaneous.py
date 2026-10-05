@@ -42,7 +42,9 @@ METHOD = ("area-uniform LHS: P_w = A^-1(u * A_total) over the corridor's "
 CSV_FIELDS = ["i", "P_w", "P_o", "done", "folder", "completed_at", "duration_s",
               "droplet_count", "arrivals", "avg_size_px", "avg_velocity_px_s", "frequency_hz",
               "P_w_read", "P_o_read", "size_source", "avg_pair_size_px", "partial_discards",
-              "frequency_method"]
+              "frequency_method", "avg_size_um", "avg_velocity_um_s", "avg_pair_size_um",
+              "um_per_px", "magnification", "channel_width_px", "channel_width_um", "depth_um",
+              "flow_rate_um3_s", "flow_rate_nl_min"]
 
 
 class LhsError(ValueError):
@@ -592,17 +594,34 @@ class LhsRunner:
                            "duration_s": round(elapsed, 3),
                            "droplet_count": stats.get("droplet_count"),
                            "arrivals": stats.get("arrivals"),
+                           # The measurements stay in px as the tracker saw them,
+                           # with the same values in um beside them at the um/px
+                           # used (null when that objective is uncalibrated).
                            "avg_size_px": stats.get("avg_size_px"),
+                           "avg_size_um": stats.get("avg_size_um"),
                            "avg_velocity_px_s": stats.get("avg_velocity_px_s"),
+                           "avg_velocity_um_s": stats.get("avg_velocity_um_s"),
                            "frequency_hz": stats.get("frequency_hz"),
                            "frequency_method": stats.get("frequency_method"),
                            "size_source": stats.get("size_source"),
                            "avg_pair_size_px": stats.get("avg_pair_size_px"),
+                           "avg_pair_size_um": stats.get("avg_pair_size_um"),
+                           "magnification": stats.get("magnification"),
+                           "um_per_px": stats.get("um_per_px"),
+                           "channel_width_px": stats.get("channel_width_px"),
+                           "channel_width_um": stats.get("channel_width_um"),
+                           "depth_um": stats.get("depth_um"),
+                           "flow_rate_um3_s": stats.get("flow_rate_um3_s"),
+                           "flow_rate_nl_min": stats.get("flow_rate_nl_min"),
                            "partial_discards": stats.get("partial_discards"),
                            "P_w_read": _mean_read(read_a, read_b, 0),
                            "P_o_read": _mean_read(read_a, read_b, 1),
-                           "units": {"pressure": "mBar", "size": "px",
-                                     "velocity": "px/s", "frequency": "Hz"},
+                           "units": {"pressure": "mBar", "size_px": "px",
+                                     "velocity_px_s": "px/s", "size_um": "um",
+                                     "velocity_um_s": "um/s", "frequency": "Hz",
+                                     "channel_width": "um", "depth": "um",
+                                     "flow_rate_um3_s": "um^3/s",
+                                     "flow_rate_nl_min": "nL/min"},
                            "tracker": cfg["tracker"].get("name")}
                 _atomic_write(folder / RESULTS_NAME, json.dumps(results, indent=2))
                 p.update(done=True, folder=folder.name, completed_at=_now_iso(),

@@ -18,6 +18,15 @@ every frame `processed.mkv` skipped is still in both. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for why the two feeds are fed from different
 threads.
 
+**Units.** Everything recorded is in px: `data.csv`'s tracker columns
+(`speed_px_s`, `width_px`) and the videos. To convert, `manifest.json` stores
+`magnification` and `um_per_px` as they were at record start (the camera pane's
+objective cannot be changed during a recording; `um_per_px` is `null` for an
+uncalibrated one), and `trackers`, every tracker as configured then: its gates
+(an array's channel width is their length), threshold, and for an array its
+`depth_um`, the channel depth needed to turn velocity into a flow rate. The
+`record_start` line in `data.events.jsonl` repeats the magnification and um/px.
+
 **Reading the manifest.** `feeds_refused` counts frames the feed *refused*. It
 does not count frames that never reached the feed, because they were already
 dropped upstream by a live pool. The three counters are independent and do not

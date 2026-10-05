@@ -213,6 +213,7 @@ async def startup():
     # Trackers are per server session: they are not loaded from (or saved to)
     # trackers.json any more. A characterization run brings its own back from
     # its config.json (see lhs_load). The histogram ROI is per session too.
+    _tracker_engine.set_um_per_px(_optics()["current_um_per_px"])
 
 def _on_device_state(name, new_state, message):
     with state_lock:
@@ -1236,6 +1237,17 @@ async def set_optics(data: dict):
             raise HTTPException(400, f"µm/px for {k} must be greater than 0")
         updates[k] = v
 
+    # A recording's manifest and a characterization's results state one um/px
+    # for the whole run, so the objective in use cannot change under it.
+    cur = await asyncio.to_thread(_optics)
+    in_use = mag or cur["magnification"]
+    changes_current = (in_use != cur["magnification"]
+                       or (cur["magnification"] in updates
+                           and updates[cur["magnification"]] != cur["um_per_px"][cur["magnification"]]))
+    if changes_current and (_record_session is not None or _lhs_runner.running):
+        raise HTTPException(409, "The magnification or its um/px cannot change while "
+                                 "recording or while a characterization is running")
+
     def write():
         cur = _optics()
         cfg = _load_config()
@@ -1243,7 +1255,9 @@ async def set_optics(data: dict):
                          "um_per_px": {**cur["um_per_px"], **updates}}
         _save_config(cfg)
         return _optics()
-    return await asyncio.to_thread(write)
+    result = await asyncio.to_thread(write)
+    _tracker_engine.set_um_per_px(result["current_um_per_px"])
+    return result
 
 # ── Scripts ─────────────────────────────────────────────────────
 SCRIPTS_DIR = ROOT / "scripts"
@@ -1708,6 +1722,11 @@ async def _start_recording(data: dict, session: Path) -> dict:
                     "encoder_fallback": encoder_fallback,
                     "overlay_scale": _overlay_scale,
                     "optics": _optics(),
+                    # Every tracker as configured when recording started: gates
+                    # (the channel width), threshold, polarity and the depth the
+                    # operator entered, which the flow rate needs and a video
+                    # cannot supply.
+                    "trackers": _tracker_engine.as_dict(),
                     # P7H: pool drops at the moment recording started, so the
                     # stop can report the DELTA. raw.mkv and data.csv are fed
                     # straight from the capture thread and are therefore
@@ -1722,7 +1741,10 @@ async def _start_recording(data: dict, session: Path) -> dict:
                         "raw": state.pool_drops_raw,
                         "filtered": state.pool_drops_filtered,
                     }}
+    _optics_now = _record_meta["optics"]
     _datalogger.on_command({"type": "record_start", "session": str(session), "fps": fps,
+                            "magnification": _optics_now["magnification"],
+                            "um_per_px": _optics_now["current_um_per_px"],
                             "measured_fps": state.fps_measured, "bit_depth": bit_depth,
                             "raw_encoder": "ffv1",
                             "processed_encoder": settings["encoder"]})
@@ -1988,6 +2010,9 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
         # when that magnification has not been calibrated.
         "magnification": ((meta or {}).get("optics") or {}).get("magnification"),
         "um_per_px": ((meta or {}).get("optics") or {}).get("current_um_per_px"),
+        # data.csv and the videos are in px; um/px converts them. Depth is per
+        # tracker, and the channel width is its gates' length.
+        "trackers": (meta or {}).get("trackers"),
         "outputs": stats,
         "csv_rows": rows,
         # P7H: the recorder's own feed health. A non-zero *_full means the
@@ -2330,7 +2355,11 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
     def tracker_stats(duration_s: float):
         with _tracker_engine._lock:
             tracker = _tracker_engine.get_tracker(name)
-            return tracker.run_stats(duration_s) if tracker else None
+            if tracker is None:
+                return None
+            stats = tracker.run_stats(duration_s)
+            stats["magnification"] = _optics()["magnification"]
+            return stats
 
     async def start_recording(folder: Path) -> dict:
         return await _start_recording(dict(request), folder)

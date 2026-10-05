@@ -270,6 +270,10 @@
                 // droplet contours stay live without re-fetching the tracker.
                 current.count = nt.count; current.width_px = nt.width_px; current.speed_px_s = nt.speed_px_s;
                 if (nt.partial_discards != null) current.partial_discards = nt.partial_discards;
+                // Array readout inputs: the objective's um/px, the channel width
+                // and the run's mean speed, from which the flow rate is derived.
+                current.um_per_px = nt.um_per_px ?? null;
+                current.flow_rate_nl_min = nt.flow_rate_nl_min ?? null;
                 if (nt.quad) current.quad = nt.quad;
                 if (nt.contours) current.contours = nt.contours;
                 // The two threshold crossings that bounded the last counted
@@ -1661,6 +1665,7 @@ function scheduleCameraInfoRefresh() {
       $("trk-thresh").value = g.threshold != null ? g.threshold : Math.round(fullScale / 2);
       $("trk-inv").checked = !!(t.inverted ?? g.inverted);
       $("trk-partial").checked = !!t.allow_partial;
+      $("trk-depth").value = t.depth_um == null ? "" : t.depth_um;
     } else {
       const g = (t.gates && t.gates[0]) || {};
       $("trk-ax").value = (g.point_a || [0, 0])[0];
@@ -1784,6 +1789,7 @@ function scheduleCameraInfoRefresh() {
         roi: t.roi || [gateMid(t.start_gate), gateMid(t.end_gate)],
         threshold: +$("trk-thresh").value, inverted: $("trk-inv").checked,
         allow_partial: $("trk-partial").checked,
+        depth_um: +$("trk-depth").value > 0 ? +$("trk-depth").value : null,
         length_tolerance: t.length_tolerance };
     }
     return { ...base, type: t.type || "gate",
@@ -1808,7 +1814,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // Tracker settings apply live (Qt parity). Threshold persistence goes through
   // the shared rule so array trackers (tracker + both gates) stay in sync.
-  for (const id of ["trk-inv", "trk-thresh", "trk-partial"]) {
+  for (const id of ["trk-inv", "trk-thresh", "trk-partial", "trk-depth"]) {
     $(id).addEventListener("change", async () => {
       if (!selectedTracker) return;
       const t = trackersCache.find(t => t.name === selectedTracker);
@@ -1825,6 +1831,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (t.type === "array") {
         t.inverted = $("trk-inv").checked;
         t.allow_partial = $("trk-partial").checked;
+        t.depth_um = +$("trk-depth").value > 0 ? +$("trk-depth").value : null;
       }
       if (!InteractionState.applyThreshold(t, $("trk-thresh").value)) return;
       t.enabled = $("trk-enabled").checked;
@@ -2012,8 +2019,13 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function arrayCounters(t) {
     // Partial mode says how many edges its pairing rule threw away, so a
     // noisy threshold shows up as discards rather than as a silent undercount.
-    return `Droplets ${t.count ?? 0} · Size ${Number(t.width_px || 0).toFixed(1)} px` +
-           ` · Speed ${Number(t.speed_px_s || 0).toFixed(0)} px/s` +
+    // In um and um/s once the objective is calibrated; otherwise the raw px the
+    // tracker measures in.
+    const k = t.um_per_px > 0 ? t.um_per_px : null;
+    const size = Number(t.width_px || 0) * (k || 1), speed = Number(t.speed_px_s || 0) * (k || 1);
+    const flow = t.flow_rate_nl_min != null ? ` · Flow ${Number(t.flow_rate_nl_min).toFixed(2)} nL/min` : "";
+    return `Droplets ${t.count ?? 0} · Size ${size.toFixed(1)} ${k ? "µm" : "px"}` +
+           ` · Speed ${speed.toFixed(0)} ${k ? "µm/s" : "px/s"}${flow}` +
            (t.allow_partial ? ` · discarded ${t.partial_discards ?? 0}` : "");
   }
 

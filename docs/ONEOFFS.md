@@ -86,8 +86,11 @@ headless box), type the path into the Folder field. *Load config* then reads
   Pw424.1_Po400.9_20261005-142233/
     raw.mkv  processed.mkv  data.csv  manifest.json  ...   (see RECORDING.md)
     results.json         P_w, P_o, duration_s, droplet_count, arrivals,
-                         avg_size_px (+ size_source), avg_pair_size_px,
-                         avg_velocity_px_s, frequency_hz (+ frequency_method),
+                         avg_size_px / avg_size_um (+ size_source),
+                         avg_pair_size_px / _um, avg_velocity_px_s /
+                         avg_velocity_um_s, frequency_hz (+ frequency_method),
+                         magnification, um_per_px, channel_width_px / _um,
+                         depth_um, flow_rate_um3_s, flow_rate_nl_min,
                          partial_discards, P_w_read, P_o_read
                          (pump read-back, null without hardware)
 ```
@@ -110,6 +113,16 @@ start of the point. They are not recomputed from `raw.mkv`.
   widths, where any droplet fitted inside the array.
 - `avg_velocity_px_s` is the mean frame-to-frame advance of the tracked
   droplets.
+- **Units.** Every size and velocity is given twice: in px as the tracker
+  measured it, and in µm and µm/s (`avg_size_um`, `avg_velocity_um_s`) at the
+  `um_per_px` of the objective in use (`magnification`), both stated in the
+  file. The µm values are `null` if that objective has no µm/px. The recording's
+  `data.csv` keeps the raw px values, so you can reconvert at another
+  calibration. The objective cannot be changed while a run is going.
+- `flow_rate_um3_s` and `flow_rate_nl_min` are the mean velocity × the channel
+  width (`channel_width_um`, the gate length) × the array tracker's
+  **Channel depth** (`depth_um`), see [TRACKERS.md](TRACKERS.md#units-and-flow-rate).
+  They are `null` unless the objective is calibrated and a depth is set.
 - `frequency_hz` counts **arrivals** only: droplets that entered after the
   first frame. Droplets already in the channel are excluded; otherwise a
   channel holding four droplets would add four to every window. With 3 or more

@@ -144,7 +144,11 @@ class FakeTracker:
     def __init__(self): self.resets = 0
     def stats(self, d): return {"droplet_count": 5, "avg_size_px": 12.0,
                                 "avg_velocity_px_s": 300.0, "frequency_hz": 5 / d,
-                                "arrivals": 5}
+                                "arrivals": 5, "avg_size_um": 6.0,
+                                "avg_velocity_um_s": 150.0, "um_per_px": 0.5,
+                                "magnification": "20x", "depth_um": 50.0,
+                                "channel_width_um": 20.0, "flow_rate_um3_s": 150000.0,
+                                "flow_rate_nl_min": 9.0}
 
 
 def run_points(root, cfg, stop_after=None):
@@ -196,6 +200,12 @@ with tempfile.TemporaryDirectory() as tmp:
     res = json.loads((root / first["folder"] / "results.json").read_text())
     check("results.json fields", all(k in res for k in (
         "droplet_count", "arrivals", "avg_size_px", "avg_velocity_px_s", "frequency_hz")), res)
+    check("results.json carries px, um, the um/px used and the flow", (
+        res["avg_size_px"], res["avg_size_um"], res["avg_velocity_px_s"],
+        res["avg_velocity_um_s"], res["um_per_px"], res["magnification"],
+        res["depth_um"], res["flow_rate_nl_min"]) == (12.0, 6.0, 300.0, 150.0, 0.5, "20x", 50.0, 9.0), res)
+    check("csv holds the um columns", "avg_velocity_um_s" in (root / "lhs_points.csv").read_text().splitlines()[0]
+          and "flow_rate_nl_min" in (root / "lhs_points.csv").read_text().splitlines()[0])
     check("folder named Pw_Po_time", first["folder"].startswith(
         f"Pw{first['P_w']:.1f}_Po{first['P_o']:.1f}_"), first["folder"])
     check("pressures set per point", calls["pressures"][0] == (first["P_w"], first["P_o"]))
@@ -262,6 +272,60 @@ for inverted in (False, True):
     t.reset_state()
     check(f"{tag}: reset clears run stats", t.run_stats(1.0)["droplet_count"] == 0
           and t.run_stats(1.0)["avg_size_px"] is None)
+
+# ── um conversion and flow rate ──
+from app.trackers import TrackerEngine, flow_rate
+t = tracker(False)
+ts = 0.0
+for start in (40, 120):
+    for k in range(6):
+        ts += 0.01
+        t.evaluate(frame(start + 4 * k, False), timestamp=ts)
+    ts += 0.01
+    t.evaluate(frame(None, False), timestamp=ts)
+raw = t.run_stats(1.0)
+check("uncalibrated: um values and flow are null, px kept",
+      raw["avg_size_um"] is None and raw["avg_velocity_um_s"] is None
+      and raw["flow_rate_nl_min"] is None and raw["avg_size_px"] is not None, raw)
+# The gates are re-cut to the detected walls on evaluation (the 20 px channel
+# reads as 21 px wall to wall), so the width is whatever the gates are now.
+gate_len = [float(np.hypot(g.point_b[0] - g.point_a[0], g.point_b[1] - g.point_a[1]))
+            for g in (t.start_gate, t.end_gate)]
+WIDTH_PX = t.channel_width_px()
+check("channel width is the mean gate length", abs(WIDTH_PX - sum(gate_len) / 2) < 1e-9
+      and 19 <= WIDTH_PX <= 23, (WIDTH_PX, gate_len))
+t.um_per_px = 0.5
+cal = t.run_stats(1.0)
+check("calibrated, no depth: um filled, flow null",
+      cal["avg_velocity_um_s"] == round(raw["avg_velocity_px_s"] * 0.5, 3)
+      and cal["avg_size_um"] == round(raw["avg_size_px"] * 0.5, 3)
+      and cal["flow_rate_nl_min"] is None and cal["depth_um"] is None, cal)
+t.depth_um = 50
+full = t.run_stats(1.0)
+want_um3_s = (raw["avg_velocity_px_s"] * 0.5) * (WIDTH_PX * 0.5) * 50
+check("flow = velocity x width x depth", abs(full["flow_rate_um3_s"] - want_um3_s) < 0.01
+      and abs(full["flow_rate_nl_min"] - want_um3_s * 60e-6) < 1e-3, (full, want_um3_s))
+check("px values unchanged by calibration", full["avg_velocity_px_s"] == raw["avg_velocity_px_s"]
+      and full["avg_size_px"] == raw["avg_size_px"])
+check("flow unit math", abs(flow_rate(100, 40, 1.0, 25)["flow_rate_nl_min"] - 100 * 40 * 25 * 60e-6) < 1e-9)
+check("flow needs all four inputs", all(flow_rate(*a) is None for a in
+      [(None, 40, 1, 25), (100, None, 1, 25), (100, 40, None, 25), (100, 40, 1, None), (100, 40, 1, 0)]))
+tel = t.telemetry()
+check("telemetry carries um/px, depth, width and flow", tel["um_per_px"] == 0.5 and tel["depth_um"] == 50
+      and abs(tel["channel_width_px"] - WIDTH_PX) < 0.01 and tel["flow_rate_nl_min"] is not None, tel)
+check("depth persists in as_dict, um/px does not", t.as_dict()["depth_um"] == 50 and "um_per_px" not in t.as_dict())
+back = ChannelTracker.from_dict(t.as_dict())
+check("depth survives from_dict", back.depth_um == 50)
+check("bad depth is dropped", ChannelTracker.from_dict({**t.as_dict(), "depth_um": -3}).depth_um is None
+      and ChannelTracker.from_dict({**t.as_dict(), "depth_um": "abc"}).depth_um is None)
+eng = TrackerEngine()
+eng.set_um_per_px(0.4)
+eng.load_dict([t.as_dict()])
+check("engine pushes um/px into loaded trackers", eng.get_tracker("A").um_per_px == 0.4)
+eng.set_um_per_px(0.3)
+check("engine updates trackers when the objective changes", eng.get_tracker("A").um_per_px == 0.3)
+t.reset_state()
+check("reset clears the live mean speed", t.telemetry()["avg_speed_px_s"] is None)
 
 # A dark-flow channel: a dark stripe in a bright field. Narrow on purpose: the
 # adaptive threshold marks pixels brighter than their 21 px neighbourhood, so
