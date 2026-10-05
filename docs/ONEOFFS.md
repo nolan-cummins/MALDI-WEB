@@ -22,7 +22,8 @@ on the P_w x P_o plane.
    the 8 blue vertices on the plot.
 2. **Pick the pumps.** The water and oil channels default to Push 1 and Push 2.
 3. **Generate.** Pick a design (default *Space-filling (CVT)*, see
-   [Sampling](#sampling)), then enter N (default 1000) and an optional seed. A
+   [Sampling](#sampling)) and whether to *Include boundary* (on by default),
+   then enter N (default 1000) and an optional seed. A
    blank seed picks a random one, which is shown and saved. The readout gives
    the minimum and mean spacing between points and the largest gap, all in
    mBar. The pending points are drawn red.
@@ -50,7 +51,12 @@ pressures themselves.
 pending. Pressures stay at the last setpoint and are never zeroed, so stopping
 cannot cause a backflow transient.
 
-### Resume
+### Save and resume
+
+**Save config** writes the plan's `config.json` (and `lhs_points.csv`) into
+the Folder without recording anything; with no folder set it asks for one
+first. Saving into a folder that already holds the same plan updates its
+settings and keeps every point's done flag; a different plan there is refused.
 
 **Load config** opens a file dialog on the server and fills every field and
 the plot. Then **Record** carries on with the pending points. Starting into a
@@ -124,6 +130,16 @@ and uniform over its area, and both are reproducible from the seed.
   iteration (k-means, via OpenCV) on a dense uniform sample of the corridor,
   starting from an LHS. The spacing is close to hexagonal, with no clumps and
   no holes. It takes a few seconds for N = 1000 and accepts N up to 5000.
+
+  **Include boundary** (on by default). A plain CVT keeps every point about
+  half a spacing inside the corridor, so the measured edges, often where the
+  response changes fastest, are never sampled. With the option on, points are
+  first spaced along the outline at the interior's spacing, every one of the 8
+  vertices included, and held fixed as Voronoi generators. Lloyd's iteration
+  then moves only the interior points, so they arrange themselves around the
+  boundary row. On the check corridor at N = 1000, about 15 % of the points
+  land on the outline and the largest gap drops from 13.7 to 11.8 mBar. Below
+  the N an interior needs (single digits), it falls back to the plain CVT.
 - **Latin hypercube** stratifies each axis separately. In 2-D, though, the
   joint placement is random, so it clumps. LHS earns its keep in higher
   dimensions, where some factors may turn out inactive and a design that

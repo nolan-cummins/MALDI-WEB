@@ -439,6 +439,8 @@
                 <option value="cvt">Space-filling (CVT)</option>
                 <option value="lhs">Latin hypercube</option>
               </select>
+              <label class="lhs-check" title="Space-filling only: also place points along the corridor outline (the measured edges and every vertex) at the same spacing, instead of keeping every point half a spacing inside it.">
+                <input id="lhs-boundary" type="checkbox" checked /> Include boundary</label>
             </div>
             <div class="lhs-row">
               <label for="lhs-n">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
@@ -469,6 +471,7 @@
             </div>
             <span id="lhs-status" class="msg"></span>
             <div class="lhs-buttons">
+              <button id="btn-lhs-save" class="btn" disabled title="Write config.json to the folder without recording, so Load config can bring this plan back">Save config</button>
               <button id="btn-lhs-load" class="btn">Load config</button>
               <button id="btn-lhs-record" class="btn btn-go" disabled>Record</button>
               <button id="btn-lhs-stop" class="btn btn-stop" disabled>Stop</button>

@@ -32,6 +32,22 @@ ROWS = [{"P_w": 120, "P_o_low": 90, "P_o_high": 160},
         {"P_w": 400, "P_o_low": 300, "P_o_high": 470},
         {"P_w": 700, "P_o_low": 520, "P_o_high": 760}]
 
+def edge_dist(p, poly):
+    """Distance from p to the corridor outline."""
+    poly = np.asarray(poly, float)
+    best = np.inf
+    for a, b in zip(poly, np.roll(poly, -1, axis=0)):
+        t = np.clip(np.dot(p - a, b - a) / max(np.dot(b - a, b - a), 1e-12), 0, 1)
+        best = min(best, float(np.hypot(*(p - (a + t * (b - a))))))
+    return best
+
+
+def inside_or_on(p, poly, tol=0.011):
+    """Points are rounded to 0.01 mBar, so one on the outline may sit a hair
+    either side of it; ray casting alone is not reliable there."""
+    return lhs.point_in_polygon(p, poly) or edge_dist(p, poly) <= tol
+
+
 # ── sampling ──
 g = lhs.generate(ROWS, 1000, seed=7, design="lhs")
 pts = np.array(g["points"])
@@ -78,8 +94,8 @@ c = lhs.generate(ROWS, 1000, seed=7)
 cpts = np.array(c["points"])
 check("CVT is the default design", c["design"] == "cvt", c["design"])
 check("CVT: exactly N points", len(cpts) == 1000, len(cpts))
-check("CVT: every point inside the corridor",
-      all(lhs.point_in_polygon(p, c["polygon"]) for p in cpts))
+check("CVT: every point inside the corridor or on its outline",
+      all(inside_or_on(p, c["polygon"]) for p in cpts))
 check("CVT: same seed, same points", lhs.generate(ROWS, 1000, seed=7)["points"] == c["points"])
 check("CVT: no clumps (min spacing > half the mean)",
       c["nn_min_mbar"] > 0.5 * c["nn_mean_mbar"], c)
@@ -89,6 +105,24 @@ print(f"   LHS  spacing min {g['nn_min_mbar']} mean {g['nn_mean_mbar']} gap {g['
 print(f"   CVT  spacing min {c['nn_min_mbar']} mean {c['nn_mean_mbar']} gap {c['gap_max_mbar']}")
 order_w = np.corrcoef(np.arange(len(cpts)), cpts[:, 0])[0, 1]
 check("CVT: run order is shuffled, not swept", abs(order_w) < 0.15, order_w)
+# ── CVT with the boundary (the default) vs without ──
+on_edge = np.array([edge_dist(p, c["polygon"]) <= 0.011 for p in cpts])
+check("CVT includes the boundary by default", c["boundary"] is True, c.get("boundary"))
+check("CVT boundary: every vertex is a design point",
+      all(np.hypot(*(cpts - v).T).min() <= 0.011 for v in np.array(c["polygon"])))
+check("CVT boundary: a row of points along the outline", 0.05 < on_edge.mean() < 0.3, on_edge.mean())
+cb = lhs.generate(ROWS, 1000, seed=7, boundary=False)
+cbp = np.array(cb["points"])
+check("CVT without boundary: no point on the outline, all strictly inside",
+      cb["boundary"] is False and all(lhs.point_in_polygon(p, cb["polygon"]) for p in cbp)
+      and min(edge_dist(p, cb["polygon"]) for p in cbp) > 0.2 * cb["nn_mean_mbar"])
+check("CVT boundary: no larger gap than without", c["gap_max_mbar"] <= cb["gap_max_mbar"] * 1.05,
+      (c["gap_max_mbar"], cb["gap_max_mbar"]))
+print(f"   CVT without boundary: spacing min {cb['nn_min_mbar']} mean {cb['nn_mean_mbar']} "
+      f"gap {cb['gap_max_mbar']}")
+tiny = lhs.generate(ROWS, 5, seed=7)
+check("CVT boundary: too few points for an interior falls back to plain CVT",
+      tiny["boundary"] is False and len(tiny["points"]) == 5, tiny.get("boundary"))
 try:
     lhs.generate(ROWS, lhs.CVT_MAX_POINTS + 1, seed=1)
     check("CVT: N above its cap is refused", False)

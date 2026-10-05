@@ -191,6 +191,9 @@
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/ws`);
+    // A reconnect means the server may have restarted, which ends the MJPEG
+    // response too; the <img> would keep its last frame forever.
+    ws.onopen = () => { if (connect.opened) reattachStream(); connect.opened = true; };
     ws.onclose = () => { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 2000); };
     ws.onmessage = (ev) => {
       if (ev.data instanceof Blob) return;
@@ -287,6 +290,11 @@
   }
 
   function updateUI(st) {
+    // A new source (camera <-> video, or another file) gets a fresh stream
+    // connection, so nothing a dead or finished one left on screen survives it.
+    const srcKey = st.source ? `${st.source.type}|${st.source.path}` : "";
+    if (updateUI.srcKey !== undefined && srcKey !== updateUI.srcKey) reattachStream();
+    updateUI.srcKey = srcKey;
     frameDims.w = st.frame_w || 0;
     frameDims.h = st.frame_h || 0;
     if (frameDims.w && frameDims.h) {
@@ -2154,6 +2162,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
   const frameDims = { w: 0, h: 0 };
   const canvas = els.drawCanvas;
 
+  // Re-open /stream.mjpeg. Only after the first open (deferred to window load,
+  // see below); the query string makes it a new request, not a cached one.
+  function reattachStream() {
+    const img = $("stream");
+    if (!img.getAttribute("src")) return;
+    img.src = `/stream.mjpeg?t=${Date.now()}`;
+  }
+
   function streamDims() {
     const img = $("stream");
     return { w: frameDims.w || img.naturalWidth || 1,
@@ -3907,6 +3923,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("stream").src = "/stream.mjpeg";
     loadFilters();
   });
+  // A broken stream retries on its own rather than leaving a frozen picture.
+  $("stream").addEventListener("error", () => {
+    clearTimeout(reattachStream.retry);
+    reattachStream.retry = setTimeout(reattachStream, 1500);
+  });
   $("stream").addEventListener("load", () => { syncCanvasSize(); redrawCanvas(); });
 
   // ── v3: zoom/pan, gate-bar drag, keyboard jog, hist line drag, buttons ──
@@ -4228,7 +4249,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // (app/oneoffs/lhs_spontaneous.py). The run itself lives on the server, so
   // this panel only edits the plan and polls GET /api/oneoffs/lhs/status; a
   // page reload mid-run re-attaches to it instead of losing it.
-  const lhs = { polygon: null, points: [], seed: null, cov: null, design: "cvt", n: 0,
+  const lhs = { polygon: null, points: [], seed: null, cov: null, design: "cvt", boundary: true, n: 0,
                 done: new Set(), current: null, running: false, phase: "idle" };
   const lhsInputs = () => [...document.querySelectorAll("#lhs-box .lhs-v")];
 
@@ -4257,6 +4278,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("btn-lhs-record").disabled = lhs.running || !lhs.points.length
       || !$("lhs-dir").value.trim() || !$("lhs-tracker").value;
     $("btn-lhs-stop").disabled = !lhs.running;
+    $("btn-lhs-save").disabled = lhs.running || !lhs.points.length;
+    // The boundary option only exists for the space-filling design.
+    $("lhs-boundary").disabled = lhs.running || $("lhs-design").value !== "cvt";
     // Nothing that defines the run may change while it is being recorded.
     for (const el of [...lhsInputs(), $("lhs-n"), $("lhs-seed"), $("lhs-design"), $("lhs-water"), $("lhs-oil"),
                       $("lhs-tracker"), $("lhs-dir"), $("btn-lhs-dir"), $("lhs-duration"),
@@ -4274,7 +4298,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const cov = c.nn_mean_mbar != null
       ? ` · spacing min ${f(c.nn_min_mbar)} / mean ${f(c.nn_mean_mbar)} · largest gap ${f(c.gap_max_mbar)} mBar` : "";
     $("lhs-gen-info").textContent =
-      `${lhs.points.length} points (${lhs.design === "cvt" ? "CVT" : "LHS"})${cov} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
+      `${lhs.points.length} points (${lhs.design === "cvt" ? (lhs.boundary ? "CVT + boundary" : "CVT") : "LHS"})${cov} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
   }
 
   // Round numbers for axis ticks: 1, 2 or 5 x 10^k.
@@ -4392,7 +4416,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     lhs.done = new Set((cfg.points || []).filter(p => p.done).map(p => p.i));
     lhs.seed = cfg.lhs?.seed ?? null; lhs.cov = cfg.lhs || null;
     lhs.design = cfg.lhs?.design || "lhs";      // configs older than CVT were LHS
+    lhs.boundary = !!cfg.lhs?.boundary;          // ...and older than this, CVT had none
     $("lhs-design").value = lhs.design;
+    $("lhs-boundary").checked = lhs.design !== "cvt" || lhs.boundary;
     $("lhs-n").value = lhs.points.length;
     $("lhs-seed").value = lhs.seed ?? "";
     $("lhs-dir").value = cfg.root || "";
@@ -4467,6 +4493,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     }
     for (const id of ["lhs-dir", "lhs-tracker"]) $(id).addEventListener("input", lhsUpdateButtons);
     $("lhs-tracker").addEventListener("change", lhsUpdateButtons);
+    $("lhs-design").addEventListener("change", lhsUpdateButtons);
 
     $("btn-lhs-generate").addEventListener("click", async () => {
       const rows = lhsRows();
@@ -4477,10 +4504,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
         const seed = $("lhs-seed").value.trim();
         const g = await api("POST", "/api/oneoffs/lhs/generate",
           { rows, n: +$("lhs-n").value || 1000, seed: seed === "" ? null : +seed,
-            design: $("lhs-design").value });
+            design: $("lhs-design").value, boundary: $("lhs-boundary").checked });
         lhsClearPoints();
         lhs.polygon = g.polygon; lhs.points = g.points; lhs.seed = g.seed;
-        lhs.cov = g; lhs.design = g.design;
+        lhs.cov = g; lhs.design = g.design; lhs.boundary = !!g.boundary;
         $("lhs-seed").value = g.seed;
       } catch (e) { toast(`Generate: ${e.message}`, "err"); }
       btn.textContent = "Generate";
@@ -4510,10 +4537,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
       } catch (e) { toast(`Load config: ${e.message}`, "err"); }
     });
 
-    $("btn-lhs-record").addEventListener("click", async () => {
-      const body = {
+    // Everything that defines the run, as Record and Save config both send it.
+    const lhsRequest = () => ({
         root: $("lhs-dir").value.trim(),
         rows: lhsRows(), points: lhs.points, seed: lhs.seed, design: lhs.design,
+        boundary: lhs.boundary,
         nn_min_mbar: lhs.cov?.nn_min_mbar, nn_mean_mbar: lhs.cov?.nn_mean_mbar,
         gap_max_mbar: lhs.cov?.gap_max_mbar,
         tracker: $("lhs-tracker").value,
@@ -4528,9 +4556,27 @@ $("btn-tracker-save").addEventListener("click", async () => {
           draw_roi: $("rec-draw-roi") ? $("rec-draw-roi").checked : true,
           overlay_scale: overlayScale(),
           encoder_settings: encoderSettings() },
-      };
+    });
+
+    $("btn-lhs-save").addEventListener("click", async () => {
+      // No folder yet: ask for one first, as the folder button would.
+      if (!$("lhs-dir").value.trim()) {
+        try {
+          const r = await api("POST", "/api/oneoffs/pick-dir");
+          if (r.path) $("lhs-dir").value = r.path;
+        } catch (e) { $("lhs-dir").focus(); return toast("Enter the output folder first", "err"); }
+        if (!$("lhs-dir").value.trim()) return;
+      }
       try {
-        const r = await api("POST", "/api/oneoffs/lhs/start", body);
+        const r = await api("POST", "/api/oneoffs/lhs/save", lhsRequest());
+        await lhsApplyConfig(r.config);
+        toast(`Saved ${r.path}`, "ok");
+      } catch (e) { toast(`Save config: ${e.message}`, "err"); }
+    });
+
+    $("btn-lhs-record").addEventListener("click", async () => {
+      try {
+        const r = await api("POST", "/api/oneoffs/lhs/start", lhsRequest());
         lhsApplyConfig(r.config);
         lhs.running = true;
         lhsShowStatus(r.status); lhsUpdateButtons();

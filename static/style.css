@@ -982,6 +982,8 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .lhs-row label { font-size: 0.85rem; color: #bbb; }
 .lhs-row input, .lhs-row select { min-width: 0; flex: 1 1 60px; }
 .lhs-row #lhs-dir { flex: 1 1 180px; }
+.lhs-row .lhs-check { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.lhs-row .lhs-check input { flex: 0 0 auto; }
 .lhs-table { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 0.85rem; }
 .lhs-table th { color: #bbb; font-weight: 500; text-align: left; padding: 2px 4px; }
 .lhs-table td { padding: 2px 4px; }

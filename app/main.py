@@ -2226,7 +2226,8 @@ async def lhs_generate(data: dict):
     try:
         # CVT is a few seconds of k-means; keep it off the event loop.
         return await asyncio.to_thread(lhs.generate, data.get("rows"), data.get("n", 1000),
-                                       data.get("seed"), data.get("design") or "cvt")
+                                       data.get("seed"), data.get("design") or "cvt",
+                                       data.get("boundary", True) is not False)
     except lhs.LhsError as exc:
         raise HTTPException(400, str(exc))
 
@@ -2301,20 +2302,15 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
                            start_recording, stop_recording, log)
 
 
-@app.post("/api/oneoffs/lhs/start")
-async def lhs_start(data: dict):
-    """Start a new run in `root`, or resume the one already saved there.
+def _lhs_write_config(data: dict, *, require_tracker: bool, session: bool) -> tuple[Path, dict]:
+    """Validate a Spontaneous Characterization request and write its config.json.
 
-    A folder that already holds a config.json resumes it, but only if the
-    request describes the same corridor and the same points: anything else
-    would mix two experiments in one folder, so it is refused.
+    Shared by Record (which then runs it) and Save config (which only writes
+    it). A folder that already holds a config.json is updated in place, keeping
+    every point's done flag, but only if the request describes the same
+    corridor and the same points: anything else would mix two experiments in
+    one folder, so it is refused.
     """
-    if _lhs_runner.running:
-        raise HTTPException(409, "A characterization run is already in progress")
-    if state.recording or state.record_draining:
-        raise HTTPException(409, "A recording is already active; stop it first")
-    if get_latest_frame() is None:
-        raise HTTPException(503, "No camera frame available")
     root_s = str(data.get("root") or "").strip()
     if not root_s:
         raise HTTPException(400, "Select an output directory first")
@@ -2323,8 +2319,8 @@ async def lhs_start(data: dict):
     if not points:
         raise HTTPException(400, "Generate the sample points first")
     name = str(data.get("tracker") or "")
-    tracker = _tracker_engine.get_tracker(name)
-    if tracker is None or tracker.type != "array":
+    tracker = _tracker_engine.get_tracker(name) if name else None
+    if (require_tracker or name) and (tracker is None or tracker.type != "array"):
         raise HTTPException(400, "Select an array tracker")
     try:
         duration = float(data.get("duration_s"))
@@ -2342,7 +2338,7 @@ async def lhs_start(data: dict):
                           for k in ("bit_depth", "save_raw", "draw_roi", "encoder_settings",
                                     "overlay_scale")
                           if k in (data.get("record_request") or {})}}
-    tracker_info = {"name": name, "settings": tracker.as_dict()}
+    tracker_info = {"name": name, "settings": tracker.as_dict()} if tracker else None
     try:
         root.mkdir(parents=True, exist_ok=True)
         if (root / lhs.CONFIG_NAME).is_file():
@@ -2352,29 +2348,59 @@ async def lhs_start(data: dict):
                                          "load its config or choose another folder")
         else:
             design = data.get("design") if data.get("design") in lhs.DESIGNS else "lhs"
+            boundary = bool(data.get("boundary")) and design == "cvt"
             gen = {"rows": lhs.validate_rows(data.get("rows")),
                    "n": len(points), "seed": data.get("seed"), "design": design,
-                   "method": lhs.CVT_METHOD if design == "cvt" else lhs.METHOD,
+                   "boundary": boundary,
+                   "method": (lhs.CVT_BOUNDARY_METHOD if boundary else lhs.CVT_METHOD)
+                             if design == "cvt" else lhs.METHOD,
                    "nn_min_mbar": data.get("nn_min_mbar"),
                    "nn_mean_mbar": data.get("nn_mean_mbar"),
                    "gap_max_mbar": data.get("gap_max_mbar"),
                    "points": [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points]}
             gen["polygon"] = lhs.polygon(gen["rows"])
             cfg = lhs.new_config(root, gen, water_channel=water, oil_channel=oil,
-                                 record=record, tracker=tracker_info)
+                                 record=record, tracker=tracker_info or {})
         # A resume may change the record settings or the tracker; each session
         # is logged, and every results.json carries the duration it used.
         cfg["pumps"] = {"water_channel": water, "oil_channel": oil}
-        cfg["record"], cfg["tracker"] = record, tracker_info
-        cfg.setdefault("sessions", []).append(
-            {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
-             "tracker": name, "pumps": cfg["pumps"],
-             "done_at_start": sum(1 for p in cfg["points"] if p.get("done"))})
+        cfg["record"] = record
+        if tracker_info:
+            cfg["tracker"] = tracker_info
+        if session:
+            cfg.setdefault("sessions", []).append(
+                {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
+                 "tracker": name, "pumps": cfg["pumps"],
+                 "done_at_start": sum(1 for p in cfg["points"] if p.get("done"))})
         lhs.save_config(root, cfg)
     except lhs.LhsError as exc:
         raise HTTPException(400, str(exc))
     except OSError as exc:
         raise HTTPException(400, f"Cannot write to {root}: {exc}")
+    return root, cfg
+
+
+@app.post("/api/oneoffs/lhs/save")
+async def lhs_save(data: dict):
+    """Write the plan's config.json without recording anything. Load config
+    reads it back later; Record into the same folder carries it on."""
+    if _lhs_runner.running:
+        raise HTTPException(409, "A characterization run is in progress")
+    root, cfg = _lhs_write_config(data, require_tracker=False, session=False)
+    log_event("ONEOFFS", f"Characterization config saved to {root / lhs.CONFIG_NAME}")
+    return {"ok": True, "path": str(root / lhs.CONFIG_NAME), "config": cfg}
+
+
+@app.post("/api/oneoffs/lhs/start")
+async def lhs_start(data: dict):
+    """Start a new run in `root`, or resume the one already saved there."""
+    if _lhs_runner.running:
+        raise HTTPException(409, "A characterization run is already in progress")
+    if state.recording or state.record_draining:
+        raise HTTPException(409, "A recording is already active; stop it first")
+    if get_latest_frame() is None:
+        raise HTTPException(503, "No camera frame available")
+    root, cfg = _lhs_write_config(data, require_tracker=True, session=True)
     _lhs_runner.start(root, cfg, _lhs_hooks(cfg))
     log_event("ONEOFFS", f"Characterization run started in {root} "
                          f"({sum(1 for p in cfg['points'] if not p.get('done'))} points pending)")
@@ -2492,33 +2518,31 @@ async def stream_mjpeg():
         # Register/unregister inside the generator: a finally around the
         # StreamingResponse *return* runs before the response is consumed.
         bus.on("display_tick", forward)
-        stale = 0
         try:
             while True:
                 try:
                     jpg = await asyncio.wait_for(q.get(), timeout=5.0)
-                    stale = 0
                 except asyncio.TimeoutError:
                     if _source_is_idle() and retained[0]:
                         # Paused video: keep the last good frame on screen. A
                         # heartbeat re-send keeps the still image alive in the
                         # browser and keeps the connection open.
                         jpg = retained[0]
-                        stale = 0
                     else:
                         with state_lock:
                             live = state.source_type == "video"
-                        if live:
-                            # Running but starved: resend what we have rather
-                            # than claiming the camera is gone.
-                            jpg = retained[0] or _make_placeholder()
-                            stale += 1
-                        else:
-                            # Genuinely unavailable/stopped source.
-                            jpg = _make_placeholder()
-                            stale += 1
-                        if stale > 12:
-                            break
+                        # Running but starved: resend what we have rather than
+                        # claiming the camera is gone. Otherwise the source is
+                        # genuinely unavailable: show the placeholder.
+                        #
+                        # Never END the response here. This used to give up after
+                        # 12 heartbeats (60 s without a camera), and the page
+                        # never re-opens a finished stream: the last placeholder
+                        # stayed frozen on screen while a video loaded later
+                        # played underneath it (histogram and frame counter
+                        # live, picture a dog). A client that leaves is noticed
+                        # by Starlette, which cancels this generator.
+                        jpg = (retained[0] or _make_placeholder()) if live else _make_placeholder()
                 yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
         finally:
             bus.off("display_tick", forward)

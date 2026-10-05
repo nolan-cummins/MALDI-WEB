@@ -111,6 +111,9 @@ DESIGNS = ("cvt", "lhs")
 CVT_MAX_POINTS = 5000
 CVT_METHOD = ("space-filling CVT: Lloyd / k-means centroids of a dense uniform "
               "sample of the corridor, initialised from an area-uniform LHS")
+CVT_BOUNDARY_METHOD = ("space-filling CVT with the boundary: points spaced along the "
+                       "corridor outline (every vertex included) are fixed generators, "
+                       "and Lloyd's iteration places the rest around them")
 
 
 def _corridor(rows):
@@ -174,6 +177,119 @@ def _cvt(to_corridor, rng, n, seed, poly):
     return centres[rng.permutation(n)]
 
 
+def _boundary_points(poly, n):
+    """Points along the corridor outline at the spacing an n-point CVT has.
+
+    A boundary generator owns about half a cell, so with hexagonal cells of
+    area (sqrt(3)/2) h^2 the corridor area A = (sqrt(3)/2) h^2 (n - P/(2h)) for
+    perimeter P; that quadratic gives the spacing h. Every vertex is kept, so
+    the measured corners are always sampled, and each edge is split evenly.
+    Returns (points, h), or (None, h) when the outline alone would use up n.
+    """
+    poly = np.asarray(poly, dtype=np.float64)
+    nxt = np.roll(poly, -1, axis=0)
+    lengths = np.hypot(*(nxt - poly).T)
+    x, y = poly[:, 0], poly[:, 1]
+    area = abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / 2
+    perim = float(lengths.sum())
+    r3 = np.sqrt(3.0)
+    h = ((r3 / 4) * perim + np.sqrt((3 / 16) * perim ** 2 + 2 * r3 * n * area)) / (r3 * n)
+    pts = []
+    for a, b, length in zip(poly, nxt, lengths):
+        if length < 1e-9:
+            continue
+        k = max(1, int(round(length / h)))
+        pts.extend(a + (b - a) * (j / k) for j in range(k))
+    if len(pts) >= n:
+        return None, h
+    return np.array(pts), h
+
+
+def _nearest(sample, gens, sample_sq):
+    """Index of the nearest generator for every sample (exact, chunked)."""
+    g = gens.astype(np.float32)
+    g_sq = (g ** 2).sum(axis=1)
+    out = np.empty(len(sample), np.int64)
+    step = max(1024, 16_000_000 // max(1, len(g)))
+    for s0 in range(0, len(sample), step):
+        blk = sample[s0:s0 + step]
+        d = sample_sq[s0:s0 + step, None] - 2.0 * (blk @ g.T) + g_sq[None, :]
+        out[s0:s0 + step] = d.argmin(axis=1)
+    return out
+
+
+def _cvt_boundary(to_corridor, rng, n, seed, poly, iters: int = 12):
+    """A CVT that includes the corridor's outline.
+
+    A plain CVT keeps every point about half a spacing inside the boundary, so
+    the measured edges of the dripping regime -- often where the response
+    changes fastest -- are never sampled. Here points are spaced along the
+    outline first and held FIXED as Voronoi generators; Lloyd's iteration then
+    moves only the interior points, each to the centroid of the region nearest
+    it. The interior arranges itself around the boundary row at the same
+    spacing, so the whole set is near-hexagonal right up to the edge.
+
+    Warm start: OpenCV k-means on the corridor minus a strip of the width the
+    boundary cells take (sqrt(3)/4 h), which is nearly the answer already; the
+    exact fixed-boundary iterations then settle the rows next to the edge.
+    Returns None when n is too small to have an interior.
+    """
+    import cv2
+    bnd, h = _boundary_points(poly, n)
+    if bnd is None:
+        return None
+    n_in = n - len(bnd)
+    m = max(40_000, 40 * n)
+    sample = to_corridor(rng.random(m), rng.random(m))
+    # Centre the coordinates: the distance expansion below is in float32, and
+    # raw mBar values in the hundreds would cost it precision.
+    origin = sample.mean(axis=0)
+    sample = (sample - origin).astype(np.float32)
+    bnd_c = bnd - origin
+    sample_sq = (sample ** 2).sum(axis=1)
+    near_b = np.full(m, np.inf)
+    b32 = bnd_c.astype(np.float32)
+    for s0 in range(0, m, 8192):
+        d = ((sample[s0:s0 + 8192, None, :] - b32[None, :, :]) ** 2).sum(axis=2)
+        near_b[s0:s0 + 8192] = np.sqrt(d.min(axis=1))
+    inner = sample[near_b > (np.sqrt(3.0) / 4) * h]
+    if len(inner) < n_in:
+        return None
+    cv2.setRNGSeed(int(seed) % (2 ** 31))
+    init = (to_corridor(*_lhs_unit(rng, n_in)) - origin).astype(np.float32)
+    labels = _nearest(inner, init, (inner ** 2).sum(axis=1)).astype(np.int32).reshape(-1, 1)
+    crit = (cv2.TERM_CRITERIA_MAX_ITER + cv2.TERM_CRITERIA_EPS, 40, 1e-3)
+    if n_in > 1:
+        _, _, centres = cv2.kmeans(inner, n_in, labels, crit, 1, cv2.KMEANS_USE_INITIAL_LABELS)
+    else:
+        centres = inner.mean(axis=0, keepdims=True)
+    interior = centres.astype(np.float64)
+    nb = len(bnd_c)
+    for _ in range(iters):
+        lab = _nearest(sample, np.vstack([bnd_c, interior]), sample_sq) - nb
+        own = lab >= 0
+        counts = np.bincount(lab[own], minlength=n_in)
+        sx = np.bincount(lab[own], weights=sample[own, 0], minlength=n_in)
+        sy = np.bincount(lab[own], weights=sample[own, 1], minlength=n_in)
+        has = counts > 0
+        moved = np.column_stack([sx[has] / counts[has], sy[has] / counts[has]])
+        shift = np.abs(moved - interior[has]).max() if has.any() else 0.0
+        interior[has] = moved
+        if shift < 1e-3 * h:
+            break
+    interior += origin
+    # The same snap as _cvt: a centroid on a concave stretch can fall outside.
+    sample_abs = sample.astype(np.float64) + origin
+    lab = _nearest(sample, np.vstack([bnd_c, interior - origin]), sample_sq) - nb
+    for k in range(n_in):
+        if not point_in_polygon(interior[k], poly):
+            members = sample_abs[lab == k]
+            if len(members):
+                interior[k] = members[int(((members - interior[k]) ** 2).sum(axis=1).argmin())]
+    pts = np.vstack([bnd, interior])
+    return pts[rng.permutation(n)]
+
+
 def coverage(points, rows, samples: int = 20_000) -> dict:
     """How well the points cover the corridor, in mBar.
 
@@ -202,7 +318,8 @@ def coverage(points, rows, samples: int = 20_000) -> dict:
             "gap_max_mbar": round(gap, 3)}
 
 
-def generate(rows, n: int, seed: int | None = None, design: str = "cvt") -> dict:
+def generate(rows, n: int, seed: int | None = None, design: str = "cvt",
+             boundary: bool = True) -> dict:
     """N points, every one inside the corridor.
 
     `design`:
@@ -215,6 +332,11 @@ def generate(rows, n: int, seed: int | None = None, design: str = "cvt") -> dict
             placement is random, so it clumps; its strength (non-collapsing
             projections when some factors turn out inactive) matters more in
             higher dimensions.
+
+    `boundary` (CVT only, default on): also sample the corridor's outline --
+    the measured edges and every vertex -- at the same spacing, instead of
+    keeping every point half a spacing inside it. Ignored when N is too small
+    to leave any interior points.
 
     Both map the unit square onto the corridor through its cumulative area
     rather than rejection-sampling the bounding box, so the result is exactly
@@ -240,15 +362,19 @@ def generate(rows, n: int, seed: int | None = None, design: str = "cvt") -> dict
     rng = np.random.default_rng(seed)
     to_corridor = _corridor(rows)
     poly = polygon(rows)
+    with_boundary = False
     if design == "cvt" and n >= 2:
-        pts = _cvt(to_corridor, rng, n, seed, poly)
-        method = CVT_METHOD
+        pts = _cvt_boundary(to_corridor, rng, n, seed, poly) if boundary else None
+        with_boundary = pts is not None
+        if pts is None:
+            pts = _cvt(to_corridor, rng, n, seed, poly)
+        method = CVT_BOUNDARY_METHOD if with_boundary else CVT_METHOD
     else:
         pts = to_corridor(*_lhs_unit(rng, n))
         method = METHOD
     pts = np.round(pts, 2)
     return {"rows": rows, "polygon": poly, "seed": seed, "n": n,
-            "design": design, "method": method,
+            "design": design, "method": method, "boundary": with_boundary,
             "points": pts.tolist(), **coverage(pts, rows)}
 
 
@@ -274,6 +400,7 @@ def new_config(root: Path, gen: dict, *, water_channel: int, oil_channel: int,
         "rows": gen["rows"], "polygon": gen["polygon"],
         "lhs": {"n": gen["n"], "seed": gen["seed"],
                 "design": gen.get("design", "lhs"), "method": gen.get("method", METHOD),
+                "boundary": bool(gen.get("boundary", False)),
                 "nn_min_mbar": gen.get("nn_min_mbar"),
                 "nn_mean_mbar": gen.get("nn_mean_mbar"),
                 "gap_max_mbar": gen.get("gap_max_mbar")},
