@@ -310,22 +310,38 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False):
     corridor. That is the part the old code got wrong: it thresholded all
     2.35 Mpixel to analyse a strip ~87 kpixel wide.
 
-    `inverted` is the tracker's polarity. The walls are found as the edges of a
-    BRIGHT channel, which is right for dark droplets in a bright flow but not
-    for bright droplets in a dark flow: there the channel interior is the dark
-    side and the bright-run walk finds nothing. An inverted tracker therefore
-    looks at the negated corridor first, and falls back to the normal polarity
-    if that misses, so a channel that is bright either way still fits. A
-    non-inverted tracker is unchanged.
+    `inverted` is the tracker's polarity. Walls are found as the edges of a
+    BRIGHT run, which is right for dark droplets in a bright flow. A dark flow
+    is ambiguous, so an inverted tracker runs both polarities and keeps the
+    NARROWER detection:
+
+      * dark channel between bright walls: the normal polarity takes in the
+        bright surroundings (measured 39 px for a 20 px channel); the negated
+        one is the channel itself (21 px).
+      * a flow as dark as its surroundings (a thresholded frame, black except
+        bright plugs): the channel is invisible, and the negated polarity finds
+        the halo around the plugs (29 px, and up to 2x the plug height on a
+        moving clip, which diluted the plug's mean grey below the threshold so
+        nothing was ever detected); the normal one hugs the plug (25 px).
+
+    The wrong polarity always encloses extra structure, so it is always the
+    wider one. A non-inverted tracker is unchanged.
     """
-    polarities = (True, False) if inverted else (False,)
-    for negate in polarities:
+    found = []
+    for negate in ((False, True) if inverted else (False,)):
         thresholded = _threshold_corridor(gray, start_mid, end_mid, negate=negate)
         walls = _walls_from_thresholded(
             thresholded, start_mid, end_mid, max_width)
         if walls is not None:
-            return walls
-    return None
+            found.append(walls)
+    if len(found) < 2:
+        return found[0] if found else None
+    mid = (np.asarray(start_mid, float) + np.asarray(end_mid, float)) / 2
+
+    def width(walls):
+        span = _wall_span_at({"first": walls[0], "second": walls[1]}, mid, walls[2])
+        return float("inf") if span is None else span
+    return min(found, key=width)
 
 
 def _threshold_corridor(gray, start_mid, end_mid, negate=False):
@@ -774,8 +790,12 @@ class ChannelTracker:
         PUT /api/trackers, which made the overlay jump each time.) An explicit
         Recalibrate clears it; see _invalidate_walls.
         """
+        # Polarity is part of the key: an inverted tracker detects walls
+        # differently (see _detect_walls), so toggling Inverted re-detects
+        # once. Threshold, edge and save changes still leave the cache alone.
         key = (round(float(start_mid[0]), 2), round(float(start_mid[1]), 2),
-               round(float(end_mid[0]), 2), round(float(end_mid[1]), 2))
+               round(float(end_mid[0]), 2), round(float(end_mid[1]), 2),
+               bool(self.inverted))
         if self._wall_cache_key == key:
             return self._wall_cache
         if gray is not None and getattr(gray, "size", 0):

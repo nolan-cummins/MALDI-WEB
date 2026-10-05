@@ -224,5 +224,31 @@ if ref is not None and inv is not None:
 check("inverted tracker still finds a bright channel (fallback)",
       _detect_walls(bright, *mids, inverted=True) is not None)
 
+# Bright plugs in a flow as dark as its surroundings (a thresholded frame:
+# black except the plugs). The channel itself is invisible, so the walls must
+# come from the plugs' own edges. Negated-first detection found the halo around
+# them instead, a quad ~2x the plug height that diluted the mean below the
+# threshold: 0 detections where the same geometry in normal polarity gave 2.
+def plugs(inv, plug=650, gap=200, frames=200):
+    t = ChannelTracker(name="P", type="array", threshold=127, inverted=inv,
+                       start_gate=LineGate(point_a=(67.0, 18.0), point_b=(67.0, 42.0), name="Start"),
+                       end_gate=LineGate(point_a=(862.0, 18.0), point_b=(862.0, 42.0), name="End"))
+    boxed = 0
+    for k in range(frames):
+        img = np.zeros((60, 1000), np.uint8)
+        flow, drop = (0, 230) if inv else (230, 0)
+        img[18:42, :] = flow
+        for start in range(-2 * (plug + gap), 1000 + plug + gap, plug + gap):
+            x = start + (k * 7) % (plug + gap)
+            img[18:42, max(0, x):max(0, min(1000, x + plug))] = drop
+        t.evaluate(img, timestamp=k * 0.01)
+        boxed += bool(t._contours)
+    return t._count, boxed
+normal, inverted_ = plugs(False), plugs(True)
+check("bright plugs in a dark flow: inverted detects them like normal", inverted_ == normal and normal[0] > 0,
+      f"normal {normal}, inverted {inverted_}")
+long_ = plugs(True, plug=900)
+check("a plug longer than the array is never a complete pair", long_ == (0, 0), long_)
+
 print("\nFAILED: " + ", ".join(fails) if fails else "\nall checks passed")
 sys.exit(1 if fails else 0)

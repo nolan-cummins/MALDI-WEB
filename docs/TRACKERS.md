@@ -32,8 +32,13 @@ actually drawn.
 
 Set `inverted` for a channel where droplets are bright against a dark
 background. It flips which side of the threshold is a droplet, and it also
-flips wall detection: an inverted tracker looks for a *dark* channel first,
-then falls back to a bright one.
+extends wall detection: if no bright run is found (a plug's own edges are
+the walls when one is in view), an inverted tracker also looks for a *dark*
+channel.
+
+A droplet is only detected once **both** of its edges are inside the array,
+so the array must be longer than the longest droplet or plug. A plug longer
+than the array is never boxed or counted, in either polarity.
 
 On the array plot, each threshold crossing gets a dot. The crossing the Edge
 Action fires on is green and the opposite one is red: `rising` is a droplet's

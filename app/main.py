@@ -1510,6 +1510,22 @@ async def _start_recording(data: dict, session: Path) -> dict:
     save_raw = bool(data.get("save_raw", True))
     draw_roi = bool(data.get("draw_roi", True))
     settings = _validate(data.get("encoder_settings") or {})
+    # processed.mkv is the operator view, so an encoder this ffmpeg does not
+    # have is replaced rather than allowed to kill the session: an NVENC
+    # request on a machine without NVENC used to produce "Unrecognized option
+    # 'spatial_aq'" and no video. The swap is logged and the manifest's
+    # per-output `encoder` reports what was actually used.
+    encoder_fallback = None
+    if settings["encoder"].endswith("_nvenc") and \
+            settings["encoder"] not in await asyncio.to_thread(_nvenc_probe):
+        encoder_fallback = {"requested": settings["encoder"], "used": "libx264"}
+        settings["encoder"] = "libx264"
+        # Once per encoder, not per session: an LHS run starts a thousand.
+        if encoder_fallback["requested"] not in _FALLBACK_WARNED:
+            _FALLBACK_WARNED.add(encoder_fallback["requested"])
+            log_event("RECORD", f"{encoder_fallback['requested']} cannot run with this "
+                                f"ffmpeg; processed.mkv uses libx264 (see the manifest's "
+                                f"encoder_fallback)", level="WARN")
     raw_settings = dict(settings)
     # The raw file is the reference: lossless and never affected by whichever
     # encoder the operator chose for the processed one.
@@ -1644,6 +1660,7 @@ async def _start_recording(data: dict, session: Path) -> dict:
                     "draw_roi": draw_roi, "settings": settings,
                     "raw_settings": raw_settings, "size": [w, h],
                     "started": time.time(), "spool_limit_bytes": spool_limit,
+                    "encoder_fallback": encoder_fallback,
                     # P7H: pool drops at the moment recording started, so the
                     # stop can report the DELTA. raw.mkv and data.csv are fed
                     # straight from the capture thread and are therefore
@@ -1967,6 +1984,10 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
     for name, st in stats.items():
         key = "raw_settings" if name == "raw" else "settings"
         manifest.setdefault("requested", {})[name] = (meta or {}).get(key)
+    if (meta or {}).get("encoder_fallback"):
+        # The operator asked for an encoder this ffmpeg lacks; say so here, not
+        # only in the console, since `requested` above already holds the swap.
+        manifest["encoder_fallback"] = meta["encoder_fallback"]
     path = session / "manifest.json"
     try:
         path.write_text(json.dumps(manifest, indent=2, default=str))
@@ -2016,6 +2037,11 @@ def _nvenc_probe() -> list:
     exe = ffmpeg_exe()
     if not exe:
         return []
+    # One probe per binary: a recording start asks this every time (an LHS run
+    # does it a thousand times), and the answer cannot change under a running
+    # server unless the binary itself does.
+    if exe in _NVENC_CACHE:
+        return _NVENC_CACHE[exe]
     try:
         r = _sp.run([exe, "-hide_banner", "-encoders"], capture_output=True,
                     text=True, timeout=15)
@@ -2024,23 +2050,30 @@ def _nvenc_probe() -> list:
         out = r.stdout
     except Exception:
         return []
-    return _re.findall(r"^\s*\S+\s+(\S+_nvenc)\b", out, _re.MULTILINE)
+    listed = _re.findall(r"^\s*\S+\s+(\S+_nvenc)\b", out, _re.MULTILINE)
+    # Listed is not runnable. A build compiled with NVENC still lists it on a
+    # machine with no NVIDIA GPU or driver, and then dies at launch. So each
+    # encoder the UI can choose gets a one-frame test encode; only those that
+    # actually run are reported.
+    found = []
+    for enc in listed:
+        if enc not in ENCODERS:
+            continue
+        try:
+            r = _sp.run([exe, "-hide_banner", "-loglevel", "error",
+                         "-f", "lavfi", "-i", "color=c=gray:s=256x256:d=0.1",
+                         "-frames:v", "1", "-c:v", enc, "-f", "null", "-"],
+                        capture_output=True, timeout=20)
+            if r.returncode == 0:
+                found.append(enc)
+        except Exception:
+            pass
+    _NVENC_CACHE[exe] = found
+    return found
 
 
-def _nvenc_probe() -> list:
-    """Which nvenc encoders this machine can actually run.
-
-    The old code started nvenc, waited 0.6s, and silently fell back to x264 if
-    the process had died , so a recording could be many times larger than asked
-    for with nothing on screen saying so. This reports the truth up front.
-    """
-    import subprocess as _sp, re as _re
-    try:
-        out = _sp.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
-                      text=True, timeout=10).stdout
-    except Exception:
-        return []
-    return _re.findall(r"^\s*\S+\s+(\S+_nvenc)\b", out, __import__("re").MULTILINE)
+_NVENC_CACHE: dict = {}
+_FALLBACK_WARNED: set = set()
 
 
 @app.post("/api/record/test-encode")

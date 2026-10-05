@@ -744,10 +744,14 @@ function scheduleCameraInfoRefresh() {
   // A recording is a folder with two videos. Stop is asynchronous on the server
   // (it drains the spool), so the Record button stays disabled until the drain
   // finishes , starting a second session mid-write is how files used to mix.
+  // Keys are the element ids, which are hyphenated. They used to be written
+  // with underscores (rec_enc), so $(id) found nothing, encoderSettings() sent
+  // only the two AQ flags, and the server's defaults (hevc_nvenc) silently
+  // replaced whatever the operator picked -- fatal on a machine without NVENC.
   const REC_FIELDS = {
-    rec_enc: "encoder", rec_preset: "preset", rec_tune: "tune",
-    rec_rc: "rate_control", rec_cq: "cq", rec_gop: "gop", rec_bf: "bframes",
-    rec_multipass: "multipass", rec_depth: "bit_depth",
+    "rec-enc": "encoder", "rec-preset": "preset", "rec-tune": "tune",
+    "rec-rc": "rate_control", "rec-cq": "cq", "rec-gop": "gop", "rec-bf": "bframes",
+    "rec-multipass": "multipass", "rec-depth": "bit_depth",
   };
   function encoderSettings() {
     const s = {};
@@ -780,6 +784,9 @@ function scheduleCameraInfoRefresh() {
           const el = $(id);
           if (el && d[key] !== undefined) el.value = d[key];
         }
+        // The default is NVENC; on a machine without it, start on the software
+        // encoder instead of a choice that cannot run.
+        if (!info.nvenc_available && /_nvenc$/.test(sel.value)) sel.value = "libx264";
       }
       if (!info.nvenc_available) {
         const n = $("rec-nvenc-note");
