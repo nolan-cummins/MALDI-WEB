@@ -38,7 +38,29 @@ channel.
 
 A droplet is only detected once **both** of its edges are inside the array,
 so the array must be longer than the longest droplet or plug. A plug longer
-than the array is never boxed or counted, in either polarity.
+than the array is never boxed or counted, in either polarity, unless partial
+detections are allowed.
+
+## Partial detections
+
+*Allow partial detections* (an array option) handles plugs longer than the
+array:
+
+- **Counting** moves to the start gate. A falling edge (a droplet's leading
+  edge) followed by a rising edge (its trailing edge) is one detection.
+  - If a falling edge is followed by another falling edge, the first is
+    discarded: it was noise, or the droplet was too fast to see both edges.
+  - A rising edge with no falling edge before it is also discarded; that is a
+    plug already on the gate when tracking started.
+  - The counter line shows how many edges were discarded. A climbing number
+    means the threshold is cutting through noise.
+- **Speed** comes from single edges moving along the array, so it doesn't
+  need both edges of one droplet in view.
+- **Size** is speed × the time the plug took to pass the gate, reported with
+  `size_source: speed x gate time`. Droplets that do fit still get their
+  exact width, reported separately as `avg_pair_size_px`.
+- **Display:** a plug running off either end of the array is drawn with a
+  dashed box, and only its visible edge gets a dot.
 
 On the array plot, each threshold crossing gets a dot. The crossing the Edge
 Action fires on is green and the opposite one is red: `rising` is a droplet's

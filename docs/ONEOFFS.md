@@ -20,9 +20,11 @@ on the P_w x P_o plane.
    water inlet). Enter them as 4 rows of `P_w, P_o low, P_o high`. That gives
    the 8 blue vertices on the plot.
 2. **Pick the pumps.** The water and oil channels default to Push 1 and Push 2.
-3. **Generate.** Enter N (default 1000) and an optional seed. A blank seed
-   picks a random one, which is shown and saved. The readout gives the mean
-   nearest-neighbour spacing in mBar. The pending points are drawn red.
+3. **Generate.** Pick a design (default *Space-filling (CVT)*, see
+   [Sampling](#sampling)), then enter N (default 1000) and an optional seed. A
+   blank seed picks a random one, which is shown and saved. The readout gives
+   the minimum and mean spacing between points and the largest gap, all in
+   mBar. The pending points are drawn red.
    Editing any vertex discards the points, so a stale sample can never be
    recorded.
 4. **Choose the array tracker, the folder, and the times.** *Record* is how
@@ -75,8 +77,10 @@ headless box), type the path into the Folder field. *Load config* then reads
   Pw424.1_Po400.9_20261005-142233/
     raw.mkv  processed.mkv  data.csv  manifest.json  ...   (see RECORDING.md)
     results.json         P_w, P_o, duration_s, droplet_count, arrivals,
-                         avg_size_px, avg_velocity_px_s, frequency_hz,
-                         P_w_read, P_o_read (pump read-back, null without hardware)
+                         avg_size_px (+ size_source), avg_pair_size_px,
+                         avg_velocity_px_s, frequency_hz (+ frequency_method),
+                         partial_discards, P_w_read, P_o_read
+                         (pump read-back, null without hardware)
 ```
 
 A point that was stopped mid-recording leaves a folder with no
@@ -88,30 +92,56 @@ re-recorded into a new folder.
 These come from the live array tracker, accumulated since the reset at the
 start of the point. They are not recomputed from `raw.mkv`.
 
-- `droplet_count` is every droplet measured in the window, including those
-  already in the channel when it opened.
-- `avg_size_px` is the mean droplet width at completion, in rectified-profile
-  pixels.
+- `droplet_count` is every droplet measured in the window. In the default
+  mode this includes droplets already in the channel when the window opened.
+- `avg_size_px` is the mean droplet size in rectified-profile pixels.
+  `size_source` says how it was measured. `pair width` is the exact distance
+  between both edges. `speed x gate time` is used in partial mode (see
+  [TRACKERS.md](TRACKERS.md)). `avg_pair_size_px` always holds the exact pair
+  widths, where any droplet fitted inside the array.
 - `avg_velocity_px_s` is the mean frame-to-frame advance of the tracked
   droplets.
-- `frequency_hz` is **arrivals** per second: droplets that entered after the
-  first frame, over the span of frames the tracker evaluated. Droplets already
-  in the channel are excluded. Otherwise a channel holding four droplets would
-  add four to every window and overstate a short window's rate.
+- `frequency_hz` counts **arrivals** only: droplets that entered after the
+  first frame. Droplets already in the channel are excluded; otherwise a
+  channel holding four droplets would add four to every window. With 3 or more
+  arrivals, the rate is (n − 1) intervals divided by the time from the first
+  arrival to the last (`frequency_method: inter-arrival`). That avoids the
+  bias from where the window happens to start and stop. With fewer, it falls
+  back to arrivals per window, which is coarse. For long, slow plugs, set the
+  record time so that at least 3 pass.
 
 ### Sampling
 
-Rejection sampling (LHS over the bounding box, discarding what falls outside)
-would break LHS stratification and return fewer than N points. Instead, the
-unit square is mapped onto the corridor:
+There are two designs. Both map the unit square onto the corridor through its
+cumulative **area**, so each gives exactly N points, all inside the corridor
+and uniform over its area, and both are reproducible from the seed.
 
-- `u` maps to P_w through the inverse of the corridor's cumulative **area**,
-  so point density is uniform over area rather than denser where the corridor
-  narrows.
-- `v` maps to P_o as a fraction of the corridor's height at that P_w.
+- **Space-filling (CVT)**, the default, is a centroidal Voronoi tessellation:
+  each point is the centroid of the region nearest to it. That is Lloyd's
+  iteration (k-means, via OpenCV) on a dense uniform sample of the corridor,
+  starting from an LHS. The spacing is close to hexagonal, with no clumps and
+  no holes. It takes a few seconds for N = 1000 and accepts N up to 5000.
+- **Latin hypercube** stratifies each axis separately. In 2-D, though, the
+  joint placement is random, so it clumps. LHS earns its keep in higher
+  dimensions, where some factors may turn out inactive and a design that
+  projects onto every axis without collapsing is worth having. Here both
+  pressures matter.
 
-`u` and `v` are each split into N strata. The result is exactly N points, all
-inside the corridor, and reproducible from the seed.
+The two designs on a real corridor at N = 1000 (mBar):
+
+| | min spacing | mean spacing | largest gap |
+|---|---|---|---|
+| plain random | 0.5 | 8.0 | 32.5 |
+| LHS | 0.9 | 8.3 | 35.5 |
+| maximin LHS (best of 300) | 1.3 | 8.1 | 41.9 |
+| **CVT** (as shipped) | **7.7** | **13.8** | **15.2** |
+
+Don't judge coverage by mean nearest-neighbour spacing alone: clumps
+*shorten* it, so a clumped design looks finer than it is. The largest gap is
+the figure that matters for a response surface. Spacing scales as 1/√N, so
+halving the spacing takes 4x the points.
+
+Points are recorded in a shuffled order, whichever design generated them.
 
 ### Checks
 

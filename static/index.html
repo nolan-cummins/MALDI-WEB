@@ -284,6 +284,7 @@
               <div class="gate-grid">
                 Threshold <input id="trk-thresh" type="number" value="128" />
                 <label><input type="checkbox" id="trk-inv" /> Inverted</label>
+                <label id="trk-partial-wrap" title="For droplets or plugs longer than the array. Counts at the start gate: a falling (leading) edge followed by a rising (trailing) edge is one detection, and a falling edge followed by another falling edge discards the first. Size is speed x the time the plug takes to pass the gate; speed comes from single edges moving along the array."><input type="checkbox" id="trk-partial" /> Allow partial detections</label>
               </div>
               <h3>Edge Action</h3>
               <div class="gate-grid">
@@ -406,7 +407,7 @@
           <div class="mini-pane" data-pane="oneoffs">
           <fieldset class="groupbox" id="lhs-box">
             <legend>LHS Spontaneous Characterization</legend>
-            <p class="hint subtle">Map the dripping corridor by hand: at 4 water pressures, the lowest and highest oil pressure that still drips. Then fill it with Latin Hypercube points and record each one.</p>
+            <p class="hint subtle">Map the dripping corridor by hand: at 4 water pressures, the lowest and highest oil pressure that still drips. Then fill it with sample points and record each one.</p>
             <div class="lhs-row">
               <label for="lhs-water">Water pump</label><select id="lhs-water"></select>
               <label for="lhs-oil">Oil pump</label><select id="lhs-oil"></select>
@@ -432,6 +433,13 @@
                   <td><input type="number" step="any" class="lhs-v" data-row="3" data-key="P_o_high" /></td></tr>
               </tbody>
             </table>
+            <div class="lhs-row">
+              <label for="lhs-design">Design</label>
+              <select id="lhs-design" title="Space-filling (CVT): near-uniform spacing with no clumps or holes, the better choice for a 2-D response surface. Latin hypercube: each axis stratified, but random jointly, so it clumps in 2-D.">
+                <option value="cvt">Space-filling (CVT)</option>
+                <option value="lhs">Latin hypercube</option>
+              </select>
+            </div>
             <div class="lhs-row">
               <label for="lhs-n">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
               <label for="lhs-seed">Seed</label><input id="lhs-seed" type="number" placeholder="random" />

@@ -33,7 +33,7 @@ ROWS = [{"P_w": 120, "P_o_low": 90, "P_o_high": 160},
         {"P_w": 700, "P_o_low": 520, "P_o_high": 760}]
 
 # ── sampling ──
-g = lhs.generate(ROWS, 1000, seed=7)
+g = lhs.generate(ROWS, 1000, seed=7, design="lhs")
 pts = np.array(g["points"])
 check("exactly N points", len(pts) == 1000, len(pts))
 check("8 vertices", len(g["polygon"]) == 8)
@@ -41,8 +41,8 @@ check("polygon is lower ascending then upper descending",
       [p[0] for p in g["polygon"]] == [120, 400, 700, 1000, 1000, 700, 400, 120])
 inside = [lhs.point_in_polygon(p, g["polygon"]) for p in pts]
 check("every point inside the corridor", all(inside), f"{inside.count(False)} outside")
-check("same seed, same points", lhs.generate(ROWS, 1000, seed=7)["points"] == g["points"])
-check("different seed, different points", lhs.generate(ROWS, 1000, seed=8)["points"] != g["points"])
+check("same seed, same points", lhs.generate(ROWS, 1000, seed=7, design="lhs")["points"] == g["points"])
+check("different seed, different points", lhs.generate(ROWS, 1000, seed=8, design="lhs")["points"] != g["points"])
 check("random seed is reported", isinstance(lhs.generate(ROWS, 10)["seed"], int))
 
 # Stratification: invert the mapping and confirm one point per stratum in u, v.
@@ -65,11 +65,35 @@ check("v stratified (~one per stratum)", (v_strata == 0).sum() <= 10, (v_strata 
 # Area-uniform: the left and right halves of the corridor area get ~half each.
 check("density uniform over area", abs((u < 0.5).mean() - 0.5) < 0.01, (u < 0.5).mean())
 nn = g["nn_mean_mbar"]
+check("coverage reports min spacing and largest gap",
+      g["nn_min_mbar"] is not None and g["gap_max_mbar"] is not None, g)
 expected = 0.5 / np.sqrt(1000 / (area_total := np.trapezoid(width, grid)
                                  if hasattr(np, "trapezoid") else np.trapz(width, grid)))
 check("NN distance reported and plausible", nn and 0.6 * expected < nn < 1.6 * expected,
       f"{nn} vs ~{expected:.2f}")
 print(f"   area {area_total:.0f} mBar^2, mean NN {nn} mBar")
+
+# ── CVT (the default) ──
+c = lhs.generate(ROWS, 1000, seed=7)
+cpts = np.array(c["points"])
+check("CVT is the default design", c["design"] == "cvt", c["design"])
+check("CVT: exactly N points", len(cpts) == 1000, len(cpts))
+check("CVT: every point inside the corridor",
+      all(lhs.point_in_polygon(p, c["polygon"]) for p in cpts))
+check("CVT: same seed, same points", lhs.generate(ROWS, 1000, seed=7)["points"] == c["points"])
+check("CVT: no clumps (min spacing > half the mean)",
+      c["nn_min_mbar"] > 0.5 * c["nn_mean_mbar"], c)
+check("CVT: largest gap well under the LHS's", c["gap_max_mbar"] < 0.6 * g["gap_max_mbar"],
+      (c["gap_max_mbar"], g["gap_max_mbar"]))
+print(f"   LHS  spacing min {g['nn_min_mbar']} mean {g['nn_mean_mbar']} gap {g['gap_max_mbar']}")
+print(f"   CVT  spacing min {c['nn_min_mbar']} mean {c['nn_mean_mbar']} gap {c['gap_max_mbar']}")
+order_w = np.corrcoef(np.arange(len(cpts)), cpts[:, 0])[0, 1]
+check("CVT: run order is shuffled, not swept", abs(order_w) < 0.15, order_w)
+try:
+    lhs.generate(ROWS, lhs.CVT_MAX_POINTS + 1, seed=1)
+    check("CVT: N above its cap is refused", False)
+except lhs.LhsError:
+    check("CVT: N above its cap is refused", True)
 
 for bad, why in [(ROWS[:3], "3 rows"),
                  ([dict(ROWS[0], P_o_low=200)] + ROWS[1:], "low >= high"),
@@ -122,7 +146,7 @@ def run_points(root, cfg, stop_after=None):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp) / "run"
     root.mkdir()
-    g5 = lhs.generate(ROWS, 5, seed=3)
+    g5 = lhs.generate(ROWS, 5, seed=3, design="lhs")
     cfg = lhs.new_config(root, g5, water_channel=0, oil_channel=1,
                          record={"duration_s": 0.05, "settle_s": 0.0, "fps": 30},
                          tracker={"name": "A"})
@@ -249,6 +273,62 @@ check("bright plugs in a dark flow: inverted detects them like normal", inverted
       f"normal {normal}, inverted {inverted_}")
 long_ = plugs(True, plug=900)
 check("a plug longer than the array is never a complete pair", long_ == (0, 0), long_)
+
+
+# ── partial detections ──
+def partial_run(plug, gap, inv, partial, frames=400, step=7):
+    t = ChannelTracker(name="P", type="array", threshold=127, inverted=inv, allow_partial=partial,
+                       start_gate=LineGate(point_a=(67.0, 18.0), point_b=(67.0, 42.0), name="Start"),
+                       end_gate=LineGate(point_a=(862.0, 18.0), point_b=(862.0, 42.0), name="End"))
+    period, dashed = plug + gap, 0
+    for k in range(frames):
+        img = np.zeros((60, 1000), np.uint8)
+        flow, drop = (0, 230) if inv else (230, 0)
+        img[18:42, :] = flow
+        for start in range(-3 * period, 1000 + period, period):
+            x = start + (k * step) % period
+            img[18:42, max(0, x):max(0, min(1000, x + plug))] = drop
+        t.evaluate(img, timestamp=k * 0.01)
+        dashed += any(c["partial"] for c in t._contours)
+    return t.run_stats(), dashed
+
+
+for inv in (False, True):
+    tag = "inverted" if inv else "normal"
+    off, _ = partial_run(900, 200, inv, False)
+    on, dashed = partial_run(900, 200, inv, True)
+    check(f"partial/{tag}: 900 px plug (> array) is never counted without it", off["droplet_count"] == 0, off)
+    check(f"partial/{tag}: counted with it", on["droplet_count"] == 2, on)
+    check(f"partial/{tag}: size = speed x gate time ~ 900 px",
+          on["avg_size_px"] and abs(on["avg_size_px"] - 900) < 20 and on["size_source"] == "speed x gate time", on)
+    check(f"partial/{tag}: speed from single edges ~ 700 px/s",
+          on["avg_velocity_px_s"] and abs(on["avg_velocity_px_s"] - 700) < 15, on)
+    check(f"partial/{tag}: open plug drawn as a partial box", dashed > 0, dashed)
+    short_on, _ = partial_run(300, 200, inv, True)
+    short_off, _ = partial_run(300, 200, inv, False)
+    check(f"partial/{tag}: short droplets sized the same either way",
+          abs(short_on["avg_size_px"] - short_off["avg_size_px"]) < 5, (short_on, short_off))
+    # True rate: 700 px/s over a 500 px period = 1.4 Hz.
+    check(f"partial/{tag}: inter-arrival frequency ~ 1.4 Hz",
+          short_on["frequency_method"] == "inter-arrival" and abs(short_on["frequency_hz"] - 1.4) < 0.05, short_on)
+
+# The pairing rule, edge by edge.
+t = ChannelTracker(name="R", type="array", allow_partial=True)
+t._speed = 100.0
+for edge, ts in (("rising", 0.0),            # nothing held: plug was already there -> discard
+                 ("falling", 1.0), ("falling", 2.0),   # second falling discards the first
+                 ("rising", 2.5),            # pairs with the 2.0 falling: 0.5 s
+                 ("falling", 3.0), ("rising", 3.2)):   # 0.2 s
+    t._partial_gate_edge(edge, ts)
+check("pairing: falling->rising counts, unmatched edges discard",
+      t._count == 2 and t._partial_discards == 2, (t._count, t._partial_discards))
+check("pairing: size = speed x duration of the matched pair",
+      [round(x, 3) for x in t._run_est_sizes] == [50.0, 20.0], list(t._run_est_sizes))
+t.reset_state()
+check("pairing: reset clears partial state", t._partial_discards == 0 and t._pend_fall is None
+      and not t._run_est_sizes)
+check("allow_partial persists through as_dict/from_dict",
+      ChannelTracker.from_dict(dict(tracker(False).as_dict(), allow_partial=True)).allow_partial)
 
 print("\nFAILED: " + ", ".join(fails) if fails else "\nall checks passed")
 sys.exit(1 if fails else 0)

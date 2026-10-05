@@ -2170,7 +2170,9 @@ async def oneoffs_pick_file():
 @app.post("/api/oneoffs/lhs/generate")
 async def lhs_generate(data: dict):
     try:
-        return lhs.generate(data.get("rows"), data.get("n", 1000), data.get("seed"))
+        # CVT is a few seconds of k-means; keep it off the event loop.
+        return await asyncio.to_thread(lhs.generate, data.get("rows"), data.get("n", 1000),
+                                       data.get("seed"), data.get("design") or "cvt")
     except lhs.LhsError as exc:
         raise HTTPException(400, str(exc))
 
@@ -2279,9 +2281,13 @@ async def lhs_start(data: dict):
                 raise HTTPException(409, "That folder already holds a different LHS run; "
                                          "load its config or choose another folder")
         else:
+            design = data.get("design") if data.get("design") in lhs.DESIGNS else "lhs"
             gen = {"rows": lhs.validate_rows(data.get("rows")),
-                   "n": len(points), "seed": data.get("seed"),
-                   "method": lhs.METHOD, "nn_mean_mbar": data.get("nn_mean_mbar"),
+                   "n": len(points), "seed": data.get("seed"), "design": design,
+                   "method": lhs.CVT_METHOD if design == "cvt" else lhs.METHOD,
+                   "nn_min_mbar": data.get("nn_min_mbar"),
+                   "nn_mean_mbar": data.get("nn_mean_mbar"),
+                   "gap_max_mbar": data.get("gap_max_mbar"),
                    "points": [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points]}
             gen["polygon"] = lhs.polygon(gen["rows"])
             cfg = lhs.new_config(root, gen, water_channel=water, oil_channel=oil,

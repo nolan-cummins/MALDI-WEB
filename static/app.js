@@ -257,6 +257,7 @@
                 // than on the REST config load, so the readout and the channel /
                 // droplet contours stay live without re-fetching the tracker.
                 current.count = nt.count; current.width_px = nt.width_px; current.speed_px_s = nt.speed_px_s;
+                if (nt.partial_discards != null) current.partial_discards = nt.partial_discards;
                 if (nt.quad) current.quad = nt.quad;
                 if (nt.contours) current.contours = nt.contours;
                 // The two threshold crossings that bounded the last counted
@@ -1551,6 +1552,9 @@ function scheduleCameraInfoRefresh() {
     $("btn-tracker-reset").textContent = isArray ? "Reset array state" : "Reset edge state";
     $("trk-line-fields").hidden = isArray;
     $("trk-array-fields").hidden = !isArray;
+    // Partial detection is an array mode: a line gate has no "both edges in
+    // view" requirement to relax.
+    $("trk-partial-wrap").hidden = !isArray;
     // Arrays redraw through the per-gate Redraw buttons, so the header button
     // is only meaningful for a single line gate.
     $("btn-tracker-edit-points").style.display = isArray ? "none" : "";
@@ -1570,7 +1574,8 @@ function scheduleCameraInfoRefresh() {
       // Fallback is half of the ACTIVE scale, not a literal 128, so a tracker
       // with no stored threshold opens at mid-grey at either depth.
       $("trk-thresh").value = g.threshold != null ? g.threshold : Math.round(fullScale / 2);
-      $("trk-inv").checked = !!g.inverted;
+      $("trk-inv").checked = !!(t.inverted ?? g.inverted);
+      $("trk-partial").checked = !!t.allow_partial;
     } else {
       const g = (t.gates && t.gates[0]) || {};
       $("trk-ax").value = (g.point_a || [0, 0])[0];
@@ -1693,6 +1698,7 @@ function scheduleCameraInfoRefresh() {
         // detection on the server-rewritten gates.
         roi: t.roi || [gateMid(t.start_gate), gateMid(t.end_gate)],
         threshold: +$("trk-thresh").value, inverted: $("trk-inv").checked,
+        allow_partial: $("trk-partial").checked,
         length_tolerance: t.length_tolerance };
     }
     return { ...base, type: t.type || "gate",
@@ -1717,7 +1723,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // Tracker settings apply live (Qt parity). Threshold persistence goes through
   // the shared rule so array trackers (tracker + both gates) stay in sync.
-  for (const id of ["trk-inv", "trk-thresh"]) {
+  for (const id of ["trk-inv", "trk-thresh", "trk-partial"]) {
     $(id).addEventListener("change", async () => {
       if (!selectedTracker) return;
       const t = trackersCache.find(t => t.name === selectedTracker);
@@ -1731,7 +1737,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       // over both gates (ChannelTracker.__post_init__). Writing only the gates
       // meant the stale top-level false overwrote them on every PUT, so the
       // checkbox appeared to do nothing.
-      if (t.type === "array") t.inverted = $("trk-inv").checked;
+      if (t.type === "array") {
+        t.inverted = $("trk-inv").checked;
+        t.allow_partial = $("trk-partial").checked;
+      }
       if (!InteractionState.applyThreshold(t, $("trk-thresh").value)) return;
       t.enabled = $("trk-enabled").checked;
       try { await api("PUT", "/api/trackers", { trackers: trackersCache }); }
@@ -1916,8 +1925,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // The array run counters, shared by the plotted and no-profile paths so the
   // two can never drift apart.
   function arrayCounters(t) {
+    // Partial mode says how many edges its pairing rule threw away, so a
+    // noisy threshold shows up as discards rather than as a silent undercount.
     return `Droplets ${t.count ?? 0} · Size ${Number(t.width_px || 0).toFixed(1)} px` +
-           ` · Speed ${Number(t.speed_px_s || 0).toFixed(0)} px/s`;
+           ` · Speed ${Number(t.speed_px_s || 0).toFixed(0)} px/s` +
+           (t.allow_partial ? ` · discarded ${t.partial_discards ?? 0}` : "");
   }
 
   // Array spatial plot: x = position along the channel (0 = start gate,
@@ -2369,6 +2381,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
           for (const c of (t.contours || [])) {
             if (!c.points || c.points.length < 3) continue;
             ctx.strokeStyle = "rgba(70,235,120,.95)"; ctx.lineWidth = 2;
+            // Partial mode: a plug running off an end of the array is drawn
+            // dashed, because the edge that would close it is not in view.
+            ctx.setLineDash(c.partial ? [6, 4] : []);
             ctx.beginPath();
             c.points.forEach(([cx, cy], i) => {
               const p = drawPoint(cx, cy);
@@ -2376,7 +2391,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
             });
             ctx.closePath(); ctx.stroke();
             ctx.fillStyle = "rgba(255,214,92,.16)"; ctx.fill();
-            ctx.lineWidth = 1;
+            ctx.lineWidth = 1; ctx.setLineDash([]);
           }
         }
       });
@@ -4168,7 +4183,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // (app/oneoffs/lhs_spontaneous.py). The run itself lives on the server, so
   // this panel only edits the plan and polls GET /api/oneoffs/lhs/status; a
   // page reload mid-run re-attaches to it instead of losing it.
-  const lhs = { polygon: null, points: [], seed: null, nn: null, n: 0,
+  const lhs = { polygon: null, points: [], seed: null, cov: null, design: "cvt", n: 0,
                 done: new Set(), current: null, running: false, phase: "idle" };
   const lhsInputs = () => [...document.querySelectorAll("#lhs-box .lhs-v")];
 
@@ -4198,7 +4213,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       || !$("lhs-dir").value.trim() || !$("lhs-tracker").value;
     $("btn-lhs-stop").disabled = !lhs.running;
     // Nothing that defines the run may change while it is being recorded.
-    for (const el of [...lhsInputs(), $("lhs-n"), $("lhs-seed"), $("lhs-water"), $("lhs-oil"),
+    for (const el of [...lhsInputs(), $("lhs-n"), $("lhs-seed"), $("lhs-design"), $("lhs-water"), $("lhs-oil"),
                       $("lhs-tracker"), $("lhs-dir"), $("btn-lhs-dir"), $("lhs-duration"),
                       $("lhs-settle"), $("lhs-fps"), $("btn-lhs-load")]) {
       if (el) el.disabled = lhs.running;
@@ -4207,9 +4222,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   function lhsInfo() {
     if (!lhs.points.length) { $("lhs-gen-info").textContent = ""; return; }
-    const nn = lhs.nn != null ? ` · mean NN ${Number(lhs.nn).toFixed(2)} mBar` : "";
+    // Spacing min / mean and the largest gap. The mean alone flatters a
+    // clumped design (clumps shorten it), so the gap is the coverage figure.
+    const c = lhs.cov || {};
+    const f = (v) => (v == null ? "?" : Number(v).toFixed(1));
+    const cov = c.nn_mean_mbar != null
+      ? ` · spacing min ${f(c.nn_min_mbar)} / mean ${f(c.nn_mean_mbar)} · largest gap ${f(c.gap_max_mbar)} mBar` : "";
     $("lhs-gen-info").textContent =
-      `${lhs.points.length} points${nn} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
+      `${lhs.points.length} points (${lhs.design === "cvt" ? "CVT" : "LHS"})${cov} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
   }
 
   // Round numbers for axis ticks: 1, 2 or 5 x 10^k.
@@ -4299,7 +4319,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   function lhsClearPoints() {
-    lhs.polygon = null; lhs.points = []; lhs.seed = null; lhs.nn = null;
+    lhs.polygon = null; lhs.points = []; lhs.seed = null; lhs.cov = null;
     lhs.done = new Set(); lhs.current = null;
   }
 
@@ -4322,7 +4342,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     lhs.polygon = cfg.polygon;
     lhs.points = (cfg.points || []).map(p => [p.P_w, p.P_o]);
     lhs.done = new Set((cfg.points || []).filter(p => p.done).map(p => p.i));
-    lhs.seed = cfg.lhs?.seed ?? null; lhs.nn = cfg.lhs?.nn_mean_mbar ?? null;
+    lhs.seed = cfg.lhs?.seed ?? null; lhs.cov = cfg.lhs || null;
+    lhs.design = cfg.lhs?.design || "lhs";      // configs older than CVT were LHS
+    $("lhs-design").value = lhs.design;
     $("lhs-n").value = lhs.points.length;
     $("lhs-seed").value = lhs.seed ?? "";
     $("lhs-dir").value = cfg.root || "";
@@ -4401,15 +4423,20 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("btn-lhs-generate").addEventListener("click", async () => {
       const rows = lhsRows();
       if (!rows) return;
+      const btn = $("btn-lhs-generate");
+      btn.disabled = true; btn.textContent = "Generating…";
       try {
         const seed = $("lhs-seed").value.trim();
         const g = await api("POST", "/api/oneoffs/lhs/generate",
-          { rows, n: +$("lhs-n").value || 1000, seed: seed === "" ? null : +seed });
+          { rows, n: +$("lhs-n").value || 1000, seed: seed === "" ? null : +seed,
+            design: $("lhs-design").value });
         lhsClearPoints();
-        lhs.polygon = g.polygon; lhs.points = g.points; lhs.seed = g.seed; lhs.nn = g.nn_mean_mbar;
+        lhs.polygon = g.polygon; lhs.points = g.points; lhs.seed = g.seed;
+        lhs.cov = g; lhs.design = g.design;
         $("lhs-seed").value = g.seed;
-        lhsInfo(); lhsDraw(); lhsUpdateButtons();
       } catch (e) { toast(`Generate: ${e.message}`, "err"); }
+      btn.textContent = "Generate";
+      lhsInfo(); lhsDraw(); lhsUpdateButtons();
     });
 
     $("btn-lhs-dir").addEventListener("click", async () => {
@@ -4438,7 +4465,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("btn-lhs-record").addEventListener("click", async () => {
       const body = {
         root: $("lhs-dir").value.trim(),
-        rows: lhsRows(), points: lhs.points, seed: lhs.seed, nn_mean_mbar: lhs.nn,
+        rows: lhsRows(), points: lhs.points, seed: lhs.seed, design: lhs.design,
+        nn_min_mbar: lhs.cov?.nn_min_mbar, nn_mean_mbar: lhs.cov?.nn_mean_mbar,
+        gap_max_mbar: lhs.cov?.gap_max_mbar,
         tracker: $("lhs-tracker").value,
         water_channel: +$("lhs-water").value, oil_channel: +$("lhs-oil").value,
         duration_s: +$("lhs-duration").value, settle_s: +$("lhs-settle").value,
