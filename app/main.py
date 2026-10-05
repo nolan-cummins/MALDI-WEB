@@ -1509,6 +1509,12 @@ async def _start_recording(data: dict, session: Path) -> dict:
     bit_depth = 12 if int(data.get("bit_depth") or 8) == 12 else 8
     save_raw = bool(data.get("save_raw", True))
     draw_roi = bool(data.get("draw_roi", True))
+    global _overlay_scale
+    try:
+        sc = data.get("overlay_scale")
+        _overlay_scale = [float(sc[0]), float(sc[1])] if sc else None
+    except (TypeError, ValueError, IndexError):
+        _overlay_scale = None
     settings = _validate(data.get("encoder_settings") or {})
     # processed.mkv is the operator view, so an encoder this ffmpeg cannot run
     # with these settings is replaced rather than allowed to kill the session.
@@ -1679,6 +1685,7 @@ async def _start_recording(data: dict, session: Path) -> dict:
                     "raw_settings": raw_settings, "size": [w, h],
                     "started": time.time(), "spool_limit_bytes": spool_limit,
                     "encoder_fallback": encoder_fallback,
+                    "overlay_scale": _overlay_scale,
                     # P7H: pool drops at the moment recording started, so the
                     # stop can report the DELTA. raw.mkv and data.csv are fed
                     # straight from the capture thread and are therefore
@@ -1952,6 +1959,9 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
         "camera_bit_depth": (meta or {}).get("camera_bit_depth"),
         "raw_16bit": (meta or {}).get("is16"),
         "roi_drawn_on_processed": (meta or {}).get("draw_roi"),
+        # Frame px per CSS px the overlay was drawn at (the operator's view at
+        # record start); null means the 1560 px default view was assumed.
+        "overlay_scale": (meta or {}).get("overlay_scale"),
         "outputs": stats,
         "csv_rows": rows,
         # P7H: the recorder's own feed health. A non-zero *_full means the
@@ -2331,7 +2341,8 @@ async def lhs_start(data: dict):
         raise HTTPException(400, "Water and oil must be two different pump channels")
     record = {"duration_s": duration, "settle_s": settle, "fps": fps,
               "request": {k: data.get("record_request", {}).get(k)
-                          for k in ("bit_depth", "save_raw", "draw_roi", "encoder_settings")
+                          for k in ("bit_depth", "save_raw", "draw_roi", "encoder_settings",
+                                    "overlay_scale")
                           if k in (data.get("record_request") or {})}}
     tracker_info = {"name": name, "settings": tracker.as_dict()}
     try:
@@ -2738,11 +2749,12 @@ def _tracker_spec(t):
         # FRESH lists, not references: the tracker thread rebuilds/mutates its
         # contours while this spec is being pickled on the proc thread; a
         # reference would let it change mid-serialization. ~40 tuples/frame.
-        pts = [[(p[0], p[1]) for p in (c.get("points")
-                                       if isinstance(c, dict) else c)]
+        pts = [{"points": [(p[0], p[1]) for p in (c.get("points")
+                                                  if isinstance(c, dict) else c)],
+                "partial": bool(isinstance(c, dict) and c.get("partial"))}
                for c in kept]
         spec["contours"] = pts
-        drawable = sum(1 for p in pts if p and len(p) >= 3)
+        drawable = sum(1 for p in pts if p["points"] and len(p["points"]) >= 3)
         t.contours_drawn = len(kept) if len(cs) > len(kept) else drawable
     else:
         spec["gates"] = [_gate_spec(g)
@@ -2757,7 +2769,13 @@ def _overlay_spec():
     if engine is not None:
         trackers = [_tracker_spec(t) for t in engine.trackers.values()]
     roi = list(_histogram_roi) if _histogram_roi else None
-    return {"roi": roi, "trackers": trackers}
+    return {"roi": roi, "trackers": trackers, "scale": _overlay_scale}
+
+
+# Frame pixels per CSS pixel of the operator's view, [x, y], reported by the
+# browser at record start so processed.mkv's labels and lines come out the size
+# they are on screen. None: overlay.py assumes a 1560 px wide view.
+_overlay_scale = None
 
 
 def _compose_processed_bgr(gray):

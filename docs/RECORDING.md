@@ -34,6 +34,16 @@ and settings). If that fails, or the encoder still dies at start,
 processed encoder. The swap is logged once and recorded in the manifest as
 `encoder_fallback` with the reason.
 
+**The overlay matches the live view.** `processed.mkv`'s overlay is drawn by
+`app/overlay.py` as a line-for-line transcription of the canvas's
+`redrawCanvas` (app.js). The canvas sizes everything in CSS pixels of the view
+(12 px text, 2 px lines, `[6, 4]` dashes), so at record start the browser sends
+`overlay_scale`, the frame pixels per CSS pixel of the fitted view. The
+recording then draws everything at the size it has on screen. Without it, a
+1560 px wide view is assumed. The manifest records the value used. Labels use the
+browser's own monospace font, pre-rendered into `app/assets/overlay_font.png`
+by `tools/build_overlay_font.py`.
+
 ## What each file is
 
 | File | Contents |

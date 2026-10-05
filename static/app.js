@@ -813,6 +813,7 @@ function scheduleCameraInfoRefresh() {
                      bit_depth: +($("cam-bitdepth").value || 8),
                      save_raw: $("rec-save-raw") ? $("rec-save-raw").checked : true,
                      draw_roi: $("rec-draw-roi") ? $("rec-draw-roi").checked : true,
+                     overlay_scale: overlayScale(),
                      encoder_settings: encoderSettings() };
       if (els.recLocation.value.trim()) body.save_location = els.recLocation.value.trim();
       const r = await api("POST", "/api/record/start", body);
@@ -2303,6 +2304,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
      dpr-scaled), so every scale factor here is the CSS size, not the backing
      store. On a 2x display the old code halved every gate position. */
   function viewSize() { return cssSize(canvas); }
+  /* Frame pixels per CSS pixel of the fitted (unzoomed) view, [x, y]. Sent
+     with every record start so processed.mkv draws its labels and lines at the
+     size this view shows them. Null before the first frame has a size. */
+  function overlayScale() {
+    const d = streamDims(), { W, H } = viewSize();
+    if (!W || !H || d.w <= 1 || d.h <= 1) return null;
+    return [d.w / W, d.h / H];
+  }
 
   function canvasToFrame(x, y) {
     const [imageX, imageY] = viewportToImage(x, y);
@@ -4478,6 +4487,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
           bit_depth: +($("cam-bitdepth").value || 8),
           save_raw: $("rec-save-raw") ? $("rec-save-raw").checked : true,
           draw_roi: $("rec-draw-roi") ? $("rec-draw-roi").checked : true,
+          overlay_scale: overlayScale(),
           encoder_settings: encoderSettings() },
       };
       try {

@@ -262,12 +262,12 @@ def main():
     check("droplet contours are drawn, which they were not before Phase 2",
           "contours" in inspect.getsource(OV._ov_array))
     check("the gate tag is drawn below the line, as the canvas does",
-          "_ov_text_centred" in inspect.getsource(OV._ov_array)
+          'align="center"' in inspect.getsource(OV._ov_array)
           and "_OV_TAG_DY" in inspect.getsource(OV._ov_array))
     check("the tracker name is drawn above the line, as the canvas does",
           "_OV_NAME_DY" in inspect.getsource(OV._ov_array))
     check("the endpoint circles the canvas does not draw are gone",
-          "cv2.circle(img, p," not in inspect.getsource(OV._draw_gate),
+          "cv2.circle(" not in inspect.getsource(OV),
           "the recording had gate endpoint dots the operator never saw live")
 
     # The strongest statement of parity: every literal colour the canvas draws
