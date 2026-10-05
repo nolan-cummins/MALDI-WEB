@@ -1,4 +1,4 @@
-"""LHS Spontaneous Characterization.
+"""Spontaneous Characterization (internal id: lhs_spontaneous).
 
 Maps the stable-dripping corridor of a pressure-driven T-junction (water main
 channel, oil injected at the junction) on the P_w x P_o plane:
@@ -319,7 +319,7 @@ def load_config(path) -> tuple[Path, dict]:
     except (OSError, ValueError) as exc:
         raise LhsError(f"cannot read {path}: {exc}")
     if cfg.get("program") != PROGRAM or not isinstance(cfg.get("points"), list):
-        raise LhsError(f"{path} is not an LHS Spontaneous Characterization config")
+        raise LhsError(f"{path} is not a Spontaneous Characterization config")
     root = path.parent
     cfg["root"] = str(root)
     for p in cfg["points"]:
@@ -402,7 +402,7 @@ class LhsRunner:
 
     def start(self, root: Path, cfg: dict, hooks: RunnerHooks) -> None:
         if self.running:
-            raise LhsError("an LHS run is already in progress")
+            raise LhsError("a characterization run is already in progress")
         self.root, self.cfg, self.error, self.last_result = root, cfg, None, None
         self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run(hooks))
@@ -456,7 +456,7 @@ class LhsRunner:
                 self.phase = "finalizing"
                 stop_resp = await hooks.stop_recording()
                 if not completed:
-                    hooks.log(f"LHS stopped during point {p['i']}; it stays pending")
+                    hooks.log(f"Characterization stopped during point {p['i']}; it stays pending")
                     break
                 if stop_resp and stop_resp.get("ok") is False:
                     raise LhsError(f"recording failed at point {p['i']}: "
@@ -485,13 +485,13 @@ class LhsRunner:
             else:
                 self.phase = "done"
                 self.current = None
-                hooks.log("LHS run complete")
+                hooks.log("Characterization run complete")
                 return
             self.phase = "stopped"
         except Exception as exc:
             self.phase = "error"
             self.error = str(getattr(exc, "detail", None) or exc)
-            hooks.log(f"LHS run failed: {self.error}", "ERROR")
+            hooks.log(f"Characterization run failed: {self.error}", "ERROR")
             # Never leave the recorder running after a failure.
             try:
                 await hooks.stop_recording()

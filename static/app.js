@@ -4397,7 +4397,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       lhs.current = s.running ? s.index : null;
     }
     if (s.running || wasRunning) lhsShowStatus(s);
-    if (wasRunning && !s.running) toast(`LHS run ${s.phase}`, s.phase === "error" ? "err" : "ok");
+    if (wasRunning && !s.running) toast(`Characterization run ${s.phase}`, s.phase === "error" ? "err" : "ok");
     lhsInfo(); lhsDraw(); lhsUpdateButtons();
   }
 
@@ -4485,7 +4485,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
         lhsApplyConfig(r.config);
         lhs.running = true;
         lhsShowStatus(r.status); lhsUpdateButtons();
-      } catch (e) { setMsg($("lhs-status"), e.message, "err"); toast(`LHS: ${e.message}`, "err"); }
+      } catch (e) { setMsg($("lhs-status"), e.message, "err"); toast(`Characterization: ${e.message}`, "err"); }
     });
 
     $("btn-lhs-stop").addEventListener("click", async () => {

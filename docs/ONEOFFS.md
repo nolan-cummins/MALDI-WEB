@@ -6,9 +6,10 @@ layout, and the ability to resume. Each program is one collapsible section.
 The logic lives in `app/oneoffs/`. `app/main.py` only wires a program to the
 pumps, the trackers and the recorder.
 
-## LHS Spontaneous Characterization
+## Spontaneous Characterization
 
-`app/oneoffs/lhs_spontaneous.py`. This maps the stable-dripping corridor of a
+`app/oneoffs/lhs_spontaneous.py` (the module and its `lhs_*` file names keep
+the original name so existing runs still load). This maps the stable-dripping corridor of a
 pressure-driven T-junction (water main channel, oil injected at the junction)
 on the P_w x P_o plane.
 

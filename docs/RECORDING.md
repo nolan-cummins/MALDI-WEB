@@ -23,6 +23,17 @@ does not count frames that never reached the feed, because they were already
 dropped upstream by a live pool. The three counters are independent and do not
 sum to `csv_rows`; treat them as three separate figures, not a reconciliation.
 
+**When the chosen encoder cannot run.** NVENC's options differ between ffmpeg
+builds (older ones accept only `-spatial-aq`, not `-spatial_aq`, and predate
+the `p1`..`p7` presets, `-tune` and `-multipass`). The NVENC arguments are
+built from what `ffmpeg -h encoder=<name>` lists, so an option the build lacks
+is left at its default instead of rejected. Before a session starts, the exact
+`processed.mkv` command line runs a two-frame test encode (cached per binary
+and settings). If that fails, or the encoder still dies at start,
+`processed.mkv` switches to libx264. `raw.mkv` is never stopped because of the
+processed encoder. The swap is logged once and recorded in the manifest as
+`encoder_fallback` with the reason.
+
 ## What each file is
 
 | File | Contents |

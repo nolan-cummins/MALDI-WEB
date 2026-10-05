@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-Offs: LHS Spontaneous Characterization, offline.
+"""One-Offs: Spontaneous Characterization, offline.
 
 No server. Locks down the sampling (exactly N points, every one inside the
 corridor, one per stratum, reproducible from the seed), the config round-trip

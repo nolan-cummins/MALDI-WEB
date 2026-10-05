@@ -1510,22 +1510,21 @@ async def _start_recording(data: dict, session: Path) -> dict:
     save_raw = bool(data.get("save_raw", True))
     draw_roi = bool(data.get("draw_roi", True))
     settings = _validate(data.get("encoder_settings") or {})
-    # processed.mkv is the operator view, so an encoder this ffmpeg does not
-    # have is replaced rather than allowed to kill the session: an NVENC
-    # request on a machine without NVENC used to produce "Unrecognized option
-    # 'spatial_aq'" and no video. The swap is logged and the manifest's
-    # per-output `encoder` reports what was actually used.
+    # processed.mkv is the operator view, so an encoder this ffmpeg cannot run
+    # with these settings is replaced rather than allowed to kill the session.
+    # The check is a real test encode of the same command line the recording
+    # will use: "hevc_nvenc is listed" and even "a bare hevc_nvenc encode runs"
+    # both passed on a build that then rejected the recording's own options
+    # ("Unrecognized option 'spatial_aq'"). The swap is logged once and the
+    # manifest's per-output `encoder` reports what was actually used.
     encoder_fallback = None
-    if settings["encoder"].endswith("_nvenc") and \
-            settings["encoder"] not in await asyncio.to_thread(_nvenc_probe):
-        encoder_fallback = {"requested": settings["encoder"], "used": "libx264"}
-        settings["encoder"] = "libx264"
-        # Once per encoder, not per session: an LHS run starts a thousand.
-        if encoder_fallback["requested"] not in _FALLBACK_WARNED:
-            _FALLBACK_WARNED.add(encoder_fallback["requested"])
-            log_event("RECORD", f"{encoder_fallback['requested']} cannot run with this "
-                                f"ffmpeg; processed.mkv uses libx264 (see the manifest's "
-                                f"encoder_fallback)", level="WARN")
+    if not ENCODERS[settings["encoder"]]["sw"]:
+        ok, why = await asyncio.to_thread(_encoder_runs, settings)
+        if not ok:
+            encoder_fallback = {"requested": settings["encoder"], "used": "libx264",
+                                "reason": why}
+            settings["encoder"] = "libx264"
+            _warn_fallback(encoder_fallback)
     raw_settings = dict(settings)
     # The raw file is the reference: lossless and never affected by whichever
     # encoder the operator chose for the processed one.
@@ -1602,11 +1601,30 @@ async def _start_recording(data: dict, session: Path) -> dict:
                              limit_bytes=spool_limit,
                              spool_backend=spool_backend):
         err = _proc_saver.error
-        if _raw_saver is not None:
-            await asyncio.to_thread(_raw_saver.stop)
-            _raw_saver = None
         _proc_saver = None
-        raise HTTPException(500, err or "processed encoder failed to start")
+        # Last line of defence behind the test encode: the raw file is the
+        # science copy, so a processed encoder that still will not start is
+        # swapped for libx264 instead of taking raw.mkv down with it.
+        if settings["encoder"] != "libx264":
+            encoder_fallback = {"requested": settings["encoder"], "used": "libx264",
+                                "reason": err}
+            settings["encoder"] = "libx264"
+            _warn_fallback(encoder_fallback)
+            _proc_saver = VideoSaver("processed")
+            _proc_saver.rec_mode = "bgr24"
+            _proc_saver.set_fps(proc_fps, proc_fps)
+            if not _proc_saver.start(session / "processed.mkv", fps=proc_fps, width=w,
+                                     height=h, is_16bit=False, settings=settings,
+                                     spool_dir=session / ".spool_processed",
+                                     limit_bytes=spool_limit,
+                                     spool_backend=spool_backend):
+                err = _proc_saver.error
+                _proc_saver = None
+        if _proc_saver is None:
+            if _raw_saver is not None:
+                await asyncio.to_thread(_raw_saver.stop)
+                _raw_saver = None
+            raise HTTPException(500, err or "processed encoder failed to start")
     started["processed"] = str(session / "processed.mkv")
 
     # P7H: clear the recorder feeds BEFORE any producer is switched on. The order
@@ -2023,7 +2041,8 @@ async def record_encoder_info():
             "ffmpeg_error": (None if exe else
                              "no ffmpeg on PATH could be executed; recordings would "
                              "produce no video"),
-            "nvenc_available": "hevc_nvenc" in _nvenc_probe()}
+            "nvenc_available": ("hevc_nvenc" in _nvenc_probe() and
+                                _encoder_runs(default_encoder_settings())[0])}
 
 
 def _nvenc_probe() -> list:
@@ -2037,7 +2056,7 @@ def _nvenc_probe() -> list:
     exe = ffmpeg_exe()
     if not exe:
         return []
-    # One probe per binary: a recording start asks this every time (an LHS run
+    # One probe per binary: a recording start asks this every time (a characterization run
     # does it a thousand times), and the answer cannot change under a running
     # server unless the binary itself does.
     if exe in _NVENC_CACHE:
@@ -2074,6 +2093,48 @@ def _nvenc_probe() -> list:
 
 _NVENC_CACHE: dict = {}
 _FALLBACK_WARNED: set = set()
+_ENCODE_OK: dict = {}
+
+
+def _encoder_runs(settings: dict) -> tuple:
+    """(ok, reason): whether processed.mkv's exact command line runs here.
+
+    Two frames through build_command() in the processed saver's own payload
+    mode, so every option the recording will pass is exercised. Cached per
+    binary and settings: a characterization run starts a thousand recordings with the same
+    ones, and the answer cannot change under a running server.
+    """
+    import tempfile, subprocess as _sp
+    key = (ffmpeg_exe(), tuple(sorted(settings.items())))
+    if key in _ENCODE_OK:
+        return _ENCODE_OK[key]
+    w, h = 256, 256
+    out_depth = 8   # the processed saver is fed 8-bit BGR
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "probe.mkv"
+            cmd = build_command(out, 30, w, h, False, out_depth, settings,
+                                rec_mode="bgr24")
+            r = _sp.run(cmd, input=bytes(w * h * 3) * 2, capture_output=True,
+                        timeout=30)
+            ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
+            tail = r.stderr.decode(errors="replace").strip().splitlines()[-3:]
+            why = "" if ok else ("; ".join(tail) or
+                                 f"ffmpeg exited with code {r.returncode}")
+    except Exception as e:
+        ok, why = False, str(e)
+    _ENCODE_OK[key] = (ok, why)
+    return ok, why
+
+
+def _warn_fallback(fb: dict) -> None:
+    # Once per encoder, not per session: a characterization run starts a thousand.
+    if fb["requested"] in _FALLBACK_WARNED:
+        return
+    _FALLBACK_WARNED.add(fb["requested"])
+    log_event("RECORD", f"{fb['requested']} cannot run with these settings in this "
+                        f"ffmpeg ({fb.get('reason') or 'unknown error'}); "
+                        f"processed.mkv uses libx264 instead", level="WARN")
 
 
 @app.post("/api/record/test-encode")
@@ -2138,8 +2199,8 @@ def _pick_path(kind: str) -> str:
             return filedialog.askdirectory(parent=root, title="Select output folder",
                                            mustexist=False) or ""
         return filedialog.askopenfilename(
-            parent=root, title="Load LHS config",
-            filetypes=[("LHS config", "config.json"), ("JSON", "*.json"),
+            parent=root, title="Load characterization config",
+            filetypes=[("Characterization config", "config.json"), ("JSON", "*.json"),
                        ("All files", "*.*")]) or ""
     finally:
         root.destroy()
@@ -2241,7 +2302,7 @@ async def lhs_start(data: dict):
     would mix two experiments in one folder, so it is refused.
     """
     if _lhs_runner.running:
-        raise HTTPException(409, "An LHS run is already in progress")
+        raise HTTPException(409, "A characterization run is already in progress")
     if state.recording or state.record_draining:
         raise HTTPException(409, "A recording is already active; stop it first")
     if get_latest_frame() is None:
@@ -2252,7 +2313,7 @@ async def lhs_start(data: dict):
     root = Path(root_s).expanduser()
     points = data.get("points") or []
     if not points:
-        raise HTTPException(400, "Generate the LHS points first")
+        raise HTTPException(400, "Generate the sample points first")
     name = str(data.get("tracker") or "")
     tracker = _tracker_engine.get_tracker(name)
     if tracker is None or tracker.type != "array":
@@ -2278,7 +2339,7 @@ async def lhs_start(data: dict):
         if (root / lhs.CONFIG_NAME).is_file():
             _, cfg = lhs.load_config(root)
             if not lhs.same_plan(cfg, data.get("rows"), points):
-                raise HTTPException(409, "That folder already holds a different LHS run; "
+                raise HTTPException(409, "That folder already holds a different characterization run; "
                                          "load its config or choose another folder")
         else:
             design = data.get("design") if data.get("design") in lhs.DESIGNS else "lhs"
@@ -2306,7 +2367,7 @@ async def lhs_start(data: dict):
     except OSError as exc:
         raise HTTPException(400, f"Cannot write to {root}: {exc}")
     _lhs_runner.start(root, cfg, _lhs_hooks(cfg))
-    log_event("ONEOFFS", f"LHS run started in {root} "
+    log_event("ONEOFFS", f"Characterization run started in {root} "
                          f"({sum(1 for p in cfg['points'] if not p.get('done'))} points pending)")
     return {"ok": True, "config": cfg, "status": _lhs_runner.status()}
 

@@ -60,7 +60,7 @@ doable via REST.
 | [docs/FILTERS.md](docs/FILTERS.md) | Filter registry, scope, adding a filter |
 | [docs/TRACKERS.md](docs/TRACKERS.md) | Gates, arrays, wall fitting, droplets |
 | [docs/CONSOLE.md](docs/CONSOLE.md) | Command language, mini console, warp |
-| [docs/ONEOFFS.md](docs/ONEOFFS.md) | One-off programs: LHS Spontaneous Characterization |
+| [docs/ONEOFFS.md](docs/ONEOFFS.md) | One-off programs: Spontaneous Characterization |
 | [docs/TESTING.md](docs/TESTING.md) | Running the check suites |
 | [docs/VENDORING.md](docs/VENDORING.md) | Vendored third-party code |
 

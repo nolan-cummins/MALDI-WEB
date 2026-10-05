@@ -975,7 +975,7 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
   transform: scale(1.1) rotate(15deg);
 }
 
-/* ── One-Offs: LHS Spontaneous Characterization ── */
+/* ── One-Offs: Spontaneous Characterization ── */
 .lhs-row {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0;
 }
