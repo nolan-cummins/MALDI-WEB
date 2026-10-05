@@ -52,7 +52,7 @@ COMMANDS: dict[str, dict] = {
         "speed": _p("number", minimum=1), "accel": _p("number", minimum=1),
         "stepsize": _p("number", minimum=1)},
         "example": {"set_stage": {"axis": "z", "speed": 1000, "accel": 500, "stepsize": 100}}},
-    "stage_zero": {"summary": "Zero one or all stage axes", "params": {
+    "stage_zero": {"summary": "Move one axis to 0, or with axis all re-origin every axis at its current position", "params": {
         "axis": _p("choice", choices=["x", "y", "z", "all"], default="all")},
         "example": {"stage_zero": {"axis": "z"}}},
 }

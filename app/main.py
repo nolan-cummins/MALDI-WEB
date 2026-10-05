@@ -759,11 +759,12 @@ async def stage_stop(axis: str = Query(None)):
     """
     value = axis or "all"
     if value not in ("x", "y", "z", "all"): raise HTTPException(400, "Axis must be x, y, z, or all")
-    axes = ["x", "y", "z"] if value == "all" else [value]
+    # The firmware stop ('S') has no axis argument: it halts every axis. Send it
+    # once and report that, rather than claiming a single-axis stop.
+    axes = ["x", "y", "z"]
     if _stage is not None:
-        for ax in axes:
-            try: _stage.jog_stop(ax)
-            except Exception as e: raise HTTPException(500, f"Stop failed: {e}")
+        try: _stage.jog_stop(value)
+        except Exception as e: raise HTTPException(500, f"Stop failed: {e}")
     return {"ok": True, "axis": value, "stopped": axes, "hardware_sent": _stage is not None}
 
 @app.post("/api/stage/settings")

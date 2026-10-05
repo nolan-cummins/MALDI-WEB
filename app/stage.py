@@ -41,6 +41,13 @@ class ArduinoController:
         self._rx_thread: threading.Thread | None = None
         self._running = False
         self._pos_lock = threading.Lock()
+        # axis -> (expected firmware setpoint, monotonic deadline); an expected
+        # setpoint of None means "equal to the actual position" (after a stop).
+        # See _parse_position.
+        self._pending: dict[str, tuple[int | None, float]] = {}
+
+    # How long a just-sent setpoint outranks telemetry that has not caught up.
+    SETPOINT_GRACE_S = 0.5
 
     def _list_ports(self):
         if not _HAVE_SERIAL:
@@ -108,18 +115,27 @@ class ArduinoController:
         responsive: the P: broadcasts fill the USB buffer, and a full buffer
         blocks the firmware's loop() -- motors stop, commands go unread.
         """
+        failing = False
         while self._running and self.ser is not None:
             try:
                 line = self.ser.readline()
-                if not line:
-                    continue
-                text = line.decode("utf-8", errors="ignore").strip()
-                if text.startswith("P:"):
-                    self._parse_position(text)
             except Exception as e:
-                if self._running:
+                # Keep draining after a transient error: the thread exiting would
+                # leave the firmware to fill its TX buffer and lock up, exactly
+                # what this loop exists to prevent. Log once per run of errors.
+                if not self._running:
+                    break
+                if not failing:
                     print(f"[Arduino] read error: {e}")
-                break
+                failing = True
+                time.sleep(0.5)
+                continue
+            failing = False
+            if not line:
+                continue
+            text = line.decode("utf-8", errors="ignore").strip()
+            if text.startswith("P:"):
+                self._parse_position(text)
 
     def _parse_position(self, text: str):
         # P:X:Y:Z:Xs:Ys:Zs:Xspd:Yspd:Zspd:Xacc:Yacc:Zacc:Timestamp
@@ -136,9 +152,28 @@ class ArduinoController:
             xs, ys, zs = int(parts[4]), int(parts[5]), int(parts[6])
         except ValueError:
             return
+        now = time.monotonic()
         with self._pos_lock:
             self.x, self.y, self.z = float(x), float(y), float(z)
-            self.target_x, self.target_y, self.target_z = float(xs), float(ys), float(zs)
+            for axis, pos, sp in (("x", x, xs), ("y", y, ys), ("z", z, zs)):
+                # A frame already in flight when we sent a move still carries the
+                # OLD setpoint. Taking it would undo the move host-side, and the
+                # next jog click would then step from the old target, so rapid
+                # clicks (or a held W/A/S/D key) would lose steps. Hold the
+                # commanded value until the firmware echoes it or the grace
+                # period runs out (the firmware may have refused or clamped it).
+                pending = self._pending.get(axis)
+                if pending is not None:
+                    expect = pos if pending[0] is None else pending[0]
+                    if sp != expect and now < pending[1]:
+                        continue
+                    del self._pending[axis]
+                setattr(self, f"target_{axis}", float(sp))
+
+    def _expect(self, axis: str, setpoint: int | None):
+        """Hold the host setpoint for `axis` until telemetry shows `setpoint`
+        (None: setpoint == actual). Caller holds _pos_lock."""
+        self._pending[axis] = (setpoint, time.monotonic() + self.SETPOINT_GRACE_S)
 
     def get_setpoints(self) -> tuple[float, float, float]:
         """The firmware's internal setpoints (its authoritative desired state)."""
@@ -169,15 +204,17 @@ class ArduinoController:
         it currently was. A: touches only the commanded axis and carries the
         axis's own speed/accel explicitly, so no firmware-default surprises.
         """
-        value = float(value)
+        # The firmware works in whole steps. Round (int() would truncate -0.6 to
+        # 0) and keep the value actually sent as the target, so the host's
+        # setpoint matches what the firmware will echo back.
+        value = int(round(float(value)))
         s = self.settings.get(axis, {})
         speed = int(s.get("speed", 1000))
         accel = int(s.get("accel", 500))
         with self._pos_lock:
-            self.target_x = value if axis == "x" else self.target_x
-            self.target_y = value if axis == "y" else self.target_y
-            self.target_z = value if axis == "z" else self.target_z
-        self._send(f"A:{self._FW_AXIS[axis]}:{int(value)}:{speed}:{accel}\n")
+            setattr(self, f"target_{axis}", float(value))
+            self._expect(axis, value)
+        self._send(f"A:{self._FW_AXIS[axis]}:{value}:{speed}:{accel}\n")
 
     def move_rel(self, axis: str, delta: float):
         """Relative move is relative to the firmware's setpoint, not the actual.
@@ -203,7 +240,9 @@ class ArduinoController:
         else:
             with self._pos_lock:
                 self.target_x = self.target_y = self.target_z = 0.0
-                self._send("Z\n")
+                for ax in ("x", "y", "z"):
+                    self._expect(ax, 0)
+            self._send("Z\n")
 
     def jog_start(self, axis: str, direction: str):
         """Start continuous jog using per-axis speed/accel settings."""
@@ -211,7 +250,7 @@ class ArduinoController:
         speed = int(s.get("speed", 1000))
         accel = int(s.get("accel", 500))
         val = speed if direction == "+" else -speed
-        self._send(f"A:{axis.upper()}:{val}:{speed}:{accel}\n")
+        self._send(f"A:{self._FW_AXIS[axis]}:{val}:{speed}:{accel}\n")
 
     def set_settings(self, axis: str, speed: float = None, accel: float = None, stepsize: float = None):
         """Update per-axis motion settings and push speed/accel to the firmware.
@@ -237,7 +276,16 @@ class ArduinoController:
         previous 'D:SPEED:0' did NOT stop anything -- it only changed the
         default speed, so every later C: move ran at speed 0 and the stage
         looked permanently dead until reboot.
+
+        S halts EVERY axis; the firmware has no per-axis stop, so `axis` is
+        ignored. The host setpoints snap to the actual position right away,
+        as the firmware's do: otherwise a jog sent before the next P: frame
+        would step from the target the stop just abandoned.
         """
+        with self._pos_lock:
+            self.target_x, self.target_y, self.target_z = self.x, self.y, self.z
+            for ax in ("x", "y", "z"):
+                self._expect(ax, None)
         self._send("S\n")
 
     def close(self):

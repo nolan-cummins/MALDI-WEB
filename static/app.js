@@ -669,7 +669,7 @@ function scheduleCameraInfoRefresh() {
     // axis at once.
     let html = `<div class="stage-global">
       <button class="btn btn-sm btn-stop" data-stage-stop-all title="Stop motion on all axes (firmware stop)">Stop</button>
-      <button class="btn btn-sm" data-stage-zero-all title="Zero all axes">Zero All</button>
+      <button class="btn btn-sm" data-stage-zero-all title="Make the current position 0 on every axis (re-origin, no motion)">Zero All</button>
       <span class="subtle stage-global-note">Stop uses the firmware stop; it is not "speed 0"</span>
     </div>`;
     for (const ax of ["x", "y", "z"]) {
@@ -702,7 +702,7 @@ function scheduleCameraInfoRefresh() {
               title="Move ${ax.toUpperCase()} to the setpoint and apply its speed and accel">Apply</button>
             <button class="btn btn-sm st-applyall" data-ax="${ax}"
               title="Copy ${ax.toUpperCase()} speed, accel and step to every axis">Apply to all</button>
-            <button class="btn btn-sm" data-ax="${ax}" data-zero="1" title="Zero ${ax.toUpperCase()}">Zero</button>
+            <button class="btn btn-sm" data-ax="${ax}" data-zero="1" title="Move ${ax.toUpperCase()} to 0 (this moves the stage; Zero All re-origins instead)">Zero</button>
           </div>
         </div>
       </div>`;
