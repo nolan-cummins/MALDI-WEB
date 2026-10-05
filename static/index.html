@@ -299,6 +299,10 @@
                     title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
                 </div>
                 <div class="array-gate-row">
+                  <label class="subtle" style="flex:1" title="Draw what the channel-wall detection saw on the stream, to tell whether a bad fit is the walls not being found or something else. Magenta: the outlines of the thresholded corridor. Orange: a method's wall lines (lime: the pair in use). Cyan dots: where the profile fit read the channel's edges (red: rejected as outliers). Yellow dots: where the contour method found the bright run."><input type="checkbox" id="trk-show-walls" /> Show wall detection</label>
+                </div>
+                <pre id="trk-wall-notes" class="wall-notes" hidden></pre>
+                <div class="array-gate-row">
                   <label for="trk-depth" class="subtle" style="flex:1" title="The channel's depth, which the camera cannot measure. With the channel width (the gate length) and the objective's µm/px it turns the mean droplet velocity into a flow rate: velocity × elliptical cross-section (π/4 × width × depth). Saved with the tracker and with every recording.">Channel depth (µm)</label>
                   <input id="trk-depth" type="number" min="0" step="any" placeholder="µm" style="width:90px" />
                 </div>

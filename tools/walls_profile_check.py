@@ -62,8 +62,9 @@ def make_frame(width, tilt_deg, kind, droplets, stub, sky, dark=False, seed=0):
     return f, yc, ang
 
 
-def fitted_width(frame, yc, ang, width, low, inverted=False):
-    """Width the tracker fits, with gates drawn 1.3x the channel, optionally low."""
+def fitted_width(frame, yc, ang, width, low, inverted=False, keep=None):
+    """Width the tracker fits, with gates drawn 1.3x the channel, optionally low.
+    `keep`, if a list, receives the tracker so a check can read its debug record."""
     gl = max(width * 1.3, 24)
     off = gl * 0.45 if low else 0.0
 
@@ -78,6 +79,8 @@ def fitted_width(frame, yc, ang, width, low, inverted=False):
     sm = np.array([(a1[0] + b1[0]) / 2, (a1[1] + b1[1]) / 2])
     em = np.array([(a2[0] + b2[0]) / 2, (a2[1] + b2[1]) / 2])
     walls = t._channel_walls(frame, sm, em)
+    if keep is not None:
+        keep.append(t)
     if walls is None:
         return None
     return _wall_span_at(walls, sm, walls["flow"])
@@ -118,6 +121,31 @@ check("inverted tracker fits a dark channel", not bad, bad)
 # 4. A frame with no channel is still a miss, never a made-up fit.
 flat = np.full((H, W), 90, np.uint8)
 check("a flat frame is a miss", fitted_width(flat, H / 2, 0.0, 30, low=False) is None)
+
+# 5. The "Show wall detection" record says what was seen and why a method failed.
+import json  # noqa: E402
+from app.state import json_safe  # noqa: E402
+
+kept = []
+frame, yc, ang = make_frame(58, 0, "bin", False, True, False)
+fitted_width(frame, yc, ang, 58, low=True, keep=kept)     # gates low: contour misses, profile fits
+dbg = kept[0].wall_debug()
+json.dumps(json_safe(dbg), allow_nan=False)                # the endpoint serialises it
+check("debug: the pair in use is named and drawn", dbg["detected"] and dbg["chosen"] == "profile"
+      and any(c["chosen"] and len(c["first"]) == 2 for c in dbg["candidates"]), dbg.get("chosen"))
+check("debug: a miss says why", any(n.startswith("contour:") and "no bright pixels" in n
+                                     for n in dbg["notes"]), dbg["notes"])
+check("debug: the thresholded outlines are kept even on a miss",
+      any(c["polys"] for c in dbg["contours"]), dbg["contours"])
+check("debug: the profile strip and edge samples are kept",
+      dbg["profiles"] and dbg["profiles"][0]["tops"] and len(dbg["profiles"][0]["strip"]) == 4)
+kept = []
+fitted_width(flat, H / 2, 0.0, 30, low=False, keep=kept)
+dbg = kept[0].wall_debug()
+check("debug: a frame with no channel explains itself", dbg["chosen"] is None and len(dbg["notes"]) >= 1,
+      dbg["notes"])
+check("debug: before any detection there is a hint, not an error",
+      ChannelTracker(name="B", type="array").wall_debug()["detected"] is False)
 
 print()
 print("FAILED: " + ", ".join(fails) if fails else "all wall-fit checks passed")

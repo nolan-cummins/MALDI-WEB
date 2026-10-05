@@ -32,6 +32,7 @@ from .video import (VideoSaver, build_command, default_encoder_settings,
 from .watchdog import DeviceWatchdog, DeviceState
 from .session_logger import SessionLogger
 from .state import get_latest_frame, peek_latest_frame, get_display_snapshot
+from .state import json_safe
 from .commands import CommandError, execute_hardware_command, parse_console_input, registry_payload, validate_script
 from .logging_bus import log_clear, log_event, log_history
 from . import timings
@@ -1396,6 +1397,17 @@ async def reset_tracker(name: str):
         raise HTTPException(404, f"Tracker '{name}' not found")
     t.reset_state()
     return {"ok": True}
+
+@app.get("/api/trackers/{name}/walls")
+async def tracker_walls(name: str):
+    """What the channel-wall detection saw, and why each method worked or did
+    not. Backs the tracker pane's "Show wall detection" overlay."""
+    t = _tracker_engine.get_tracker(name)
+    if not t:
+        raise HTTPException(404, f"Tracker '{name}' not found")
+    with _tracker_engine._lock:
+        return json_safe(t.wall_debug())
+
 
 @app.post("/api/trackers/{name}/recalibrate")
 async def recalibrate_tracker(name: str, snap: bool = False):

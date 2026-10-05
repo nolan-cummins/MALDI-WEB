@@ -139,5 +139,23 @@ channel you drew the gates (they only need to span it), and a stub, a droplet
 or a wide channel does not throw it. Wide channels (tens of pixels) are what
 the contour method alone could miss or over-measure.
 
+**Show wall detection** (a checkbox under the array's Recalibrate button) draws
+what the detection saw on the stream, so you can tell whether a bad fit is the
+walls not being found or something else:
+
+- *magenta* — the outlines of the thresholded corridor, what the contour method
+  works from;
+- *lime, solid* — the wall pair in use; *orange, dashed* — a method's other
+  wall pair, each labelled with its width;
+- *cyan dots* — where the profile fit read the channel's edges (*red*: edges it
+  rejected as outliers), inside the dotted cyan strip it looked in;
+- *yellow dots* — where the contour method found the bright run.
+
+The box under it lists the width each method gave and, for a method that
+failed, the reason (no bright pixels between the gates, too little contrast, the
+channel outside the strip, a width outside what the gates allow, and so on). The
+view updates when the gates move or you press Recalibrate; the choice is
+remembered in the browser.
+
 Fitting is always an explicit button, never automatic — a hand-placed gate is
 what you want in the cases that matter.

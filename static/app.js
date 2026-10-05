@@ -72,6 +72,7 @@
   // P13: last split cv2.THRESH_OTSU chose, from GET /api/filters.
   let otsuValue = null;
   let trackersCache = [], selectedTracker = null, openingTracker = false;
+  let wallDebug = null, wallTimer = null;      // see "Wall detection debug"
   // P20: the ROI the scope switches are measured against, and each filter card's
   // own collapse state. Both are view state, not server state.
   let currentRoi = null;
@@ -1878,7 +1879,13 @@ $("btn-tracker-save").addEventListener("click", async () => {
       }
     } catch (e) { toast(`Fit: ${e.message}`, "err"); }
   }
-  $("btn-trk-recalibrate").addEventListener("click", fitToWalls);
+  $("btn-trk-recalibrate").addEventListener("click", async () => { await fitToWalls(); refreshWallDebug(); });
+  try { $("trk-show-walls").checked = localStorage.getItem("maldi.showWalls") === "1"; } catch (e) { /* default off */ }
+  $("trk-show-walls").addEventListener("change", () => {
+    try { localStorage.setItem("maldi.showWalls", wallsShown() ? "1" : "0"); } catch (e) { /* per-viewer convenience */ }
+    setTimeout(syncWallDebugTimer, 0);        // after the rest of init has declared the canvas
+  });
+  syncWallDebugTimer();
   $("btn-trk-fit-gate").addEventListener("click", fitToWalls);
 
   // P13: the "Auto" (Otsu) button is gone from the tracker , Otsu is a filter
@@ -2521,6 +2528,93 @@ $("btn-tracker-save").addEventListener("click", async () => {
     return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
   }
 
+  // ── Wall detection debug ("Show wall detection") ────────────────────────
+  // The server keeps what the last detection saw (GET /api/trackers/{n}/walls);
+  // it changes only when the gates move or Recalibrate is pressed, so it is
+  // polled gently while the box is ticked and drawn from the cache.
+  function wallsShown() { return !!($("trk-show-walls") && $("trk-show-walls").checked); }
+
+  function drawWallDebug(ctx, d, P) {
+    ctx.save();
+    ctx.lineWidth = 1; ctx.setLineDash([]);
+    const path = (pts, close) => {
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => { const p = P(x, y); i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); });
+      if (close) ctx.closePath();
+      ctx.stroke();
+    };
+    // where each method looked
+    if (d.corridor && d.corridor.length === 4) {
+      ctx.strokeStyle = "rgba(255,152,0,.4)"; ctx.setLineDash([2, 4]); path(d.corridor, true);
+    }
+    for (const pr of (d.profiles || [])) {
+      ctx.strokeStyle = "rgba(0,229,255,.4)"; ctx.setLineDash([2, 4]); path(pr.strip, true);
+    }
+    ctx.setLineDash([]);
+    // what the contour method saw: the outlines of the binarised corridor
+    ctx.strokeStyle = "rgba(255,77,240,.9)";
+    for (const c of (d.contours || [])) for (const poly of c.polys) if (poly.length > 1) path(poly, true);
+    // the profile fit's edge samples
+    for (const pr of (d.profiles || [])) {
+      for (const k of ["tops", "bots"]) for (const [x, y, ok] of (pr[k] || [])) {
+        const p = P(x, y);
+        ctx.fillStyle = ok ? "rgba(0,229,255,.95)" : "rgba(255,50,50,.95)";
+        ctx.beginPath(); ctx.arc(p[0], p[1], 2, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    // every candidate's wall lines; the pair in use is drawn on top, solid
+    const cands = [...(d.candidates || [])].sort((a, b) => a.chosen - b.chosen);
+    for (const c of cands) {
+      ctx.strokeStyle = c.chosen ? "#39ff14" : "rgba(255,152,0,.95)";
+      ctx.lineWidth = c.chosen ? 2.5 : 1.5; ctx.setLineDash(c.chosen ? [] : [6, 4]);
+      path(c.first, false); path(c.second, false);
+      if (c.width != null) {
+        const p = P(c.first[1][0], c.first[1][1]);
+        ctx.fillStyle = ctx.strokeStyle; ctx.font = "11px monospace";
+        ctx.fillText(`${c.tag} ${c.width.toFixed(0)}px`, p[0] + 4, p[1]);
+      }
+    }
+    ctx.setLineDash([]); ctx.lineWidth = 1;
+    // where the contour method's bright run began and ended
+    for (const r of (d.runs || [])) for (const pt of [r.entry, r.exit]) if (pt) {
+      const p = P(pt[0], pt[1]);
+      ctx.fillStyle = "#ffe600"; ctx.beginPath(); ctx.arc(p[0], p[1], 4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function renderWallNotes() {
+    const box = $("trk-wall-notes");
+    if (!box) return;
+    if (!wallsShown() || !wallDebug) { box.hidden = true; return; }
+    const d = wallDebug, lines = [];
+    if (d.detected === false) lines.push(...d.notes);
+    else {
+      lines.push(d.chosen ? `Using: ${d.chosen}` : "No walls found; the gates stay as drawn.");
+      for (const c of (d.candidates || [])) lines.push(`  ${c.chosen ? "▶" : " "} ${c.tag}: ${c.width == null ? "?" : c.width.toFixed(1)} px wide`);
+      for (const n of (d.notes || [])) lines.push(`✗ ${n}`);
+    }
+    box.textContent = lines.join("\n");
+    box.hidden = false;
+  }
+
+  async function refreshWallDebug() {
+    const t = trackersCache.find(x => x.name === selectedTracker);
+    // The canvas is declared further down; a tick that lands before it exists
+    // has nothing to draw on, and the next one (or the next frame) will.
+    const repaint = () => { try { redrawCanvas(); } catch (e) { /* canvas not ready yet */ } };
+    if (!wallsShown() || !t || t.type !== "array") { wallDebug = null; renderWallNotes(); repaint(); return; }
+    try { wallDebug = { name: t.name, ...(await api("GET", `/api/trackers/${encodeURIComponent(t.name)}/walls`)) }; }
+    catch (e) { wallDebug = null; }
+    renderWallNotes(); repaint();
+  }
+
+  function syncWallDebugTimer() {
+    clearInterval(wallTimer); wallTimer = null;
+    if (wallsShown()) { refreshWallDebug(); wallTimer = setInterval(refreshWallDebug, 1000); }
+    else refreshWallDebug();
+  }
+
   function redrawCanvas() {
     syncCanvasSize();
     const { W: vw, H: vh } = viewSize();
@@ -2600,6 +2694,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
             ctx.fillStyle = "rgba(255,214,92,.16)"; ctx.fill();
             ctx.lineWidth = 1; ctx.setLineDash([]);
           }
+        }
+        if (t.type === "array" && wallDebug && wallDebug.name === t.name && wallsShown()) {
+          drawWallDebug(ctx, wallDebug, drawPoint);
         }
       });
     // histogram ROI (yellow dashed)

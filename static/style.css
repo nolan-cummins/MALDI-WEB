@@ -1023,3 +1023,7 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .readout-table td:nth-child(2) { text-align: right; font-variant-numeric: tabular-nums; min-width: 5.5em; }
 .readout-table tr + tr { border-top: 1px solid var(--border, rgba(128,128,128,.25)); }
 .readout-table .unit-select { font-size: 11px; padding: 0 2px; }
+
+/* Wall detection debug: what each method found, and why one did not. */
+.wall-notes { margin: 2px 0 6px; padding: 4px 6px; font: 11px/1.35 monospace; white-space: pre-wrap;
+  word-break: break-word; background: rgba(128,128,128,.12); border-radius: 3px; max-height: 12em; overflow: auto; }

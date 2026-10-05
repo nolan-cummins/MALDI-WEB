@@ -351,7 +351,7 @@ def _robust_line(x, y, tol=2.0):
 
 
 def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False,
-                          reach=None):
+                          reach=None, dbg=None, tag="profile"):
     """The two channel walls from cross-section profiles, or None.
 
     The contour method needs the drawn start->end centreline to already lie
@@ -378,12 +378,21 @@ def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False
     axis = end - start
     length = float(np.linalg.norm(axis))
     if length < 8:
+        _note(dbg, f"{tag}: the gates are too close together to measure a channel between them")
         return None
     u = axis / length
     n = np.array([-u[1], u[0]])
     half = int(round(min(max(float(reach or 0), 20.0), 400.0)))
     cols, rows = int(round(length)) + 1, 2 * half + 1
     origin = start - n * half
+    prof = None
+    if dbg is not None:
+        # The strip the fit looked in, so a channel that lies outside it is
+        # visible as such.
+        prof = {"tag": tag, "tops": [], "bots": [],
+                "strip": [[float(v) for v in (origin + u * c + n * r)]
+                          for c, r in ((0, 0), (cols, 0), (cols, rows), (0, rows))]}
+        dbg.setdefault("profiles", []).append(prof)
     matrix = np.array([[u[0], n[0], origin[0]], [u[1], n[1], origin[1]]], np.float64)
     strip = cv2.warpAffine(gray, matrix, (cols, rows),
                            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
@@ -397,6 +406,8 @@ def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False
     strip = cv2.GaussianBlur(strip, (5, 5), 0)
     lo, hi = np.percentile(strip, (2, 98))
     if hi - lo < WALL_PROFILE_MIN_CONTRAST:
+        _note(dbg, f"{tag}: too little contrast in the corridor ({hi - lo:.0f} grey levels "
+                   f"between its darkest and brightest, {WALL_PROFILE_MIN_CONTRAST} needed)")
         return None
     _, binary = cv2.threshold(strip, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
@@ -417,6 +428,9 @@ def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False
         top, bot = max(runs, key=lambda r: r[1] - r[0])
         xs.append(c0 + block / 2.0); tops.append(float(top)); bots.append(float(bot - 1))
     if len(xs) < max(3, WALL_PROFILE_MIN_VALID * (cols // block)):
+        _note(dbg, f"{tag}: a bounded bright channel was found in only {len(xs)} of "
+                   f"{cols // block} column blocks (the channel may run outside the strip, "
+                   f"or be the same brightness as its surroundings)")
         return None
     xs, tops, bots = np.array(xs), np.array(tops), np.array(bots)
     # Where a dark droplet fills the channel, the longest bright run in a block
@@ -429,15 +443,28 @@ def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False
     full = run_len >= 0.75 * typical
     xs, tops, bots = xs[full], tops[full], bots[full]
     if len(xs) < max(3, WALL_PROFILE_MIN_VALID * (cols // block) * 0.5):
+        _note(dbg, f"{tag}: too few blocks look like the open channel (droplets or plugs fill "
+                   f"most of the corridor)")
         return None
     fits = [_robust_line(xs, tops), _robust_line(xs, bots)]
+    if prof is not None:
+        for k, (ys, fit) in enumerate(((tops, fits[0]), (bots, fits[1]))):
+            inl = fit[2] if fit else np.zeros(len(xs), bool)
+            prof["tops" if k == 0 else "bots"] = [
+                [*(float(v) for v in (origin + u * c + n * r)), bool(i)]
+                for c, r, i in zip(xs[::2], ys[::2], inl[::2])]
     if any(f is None for f in fits):
+        _note(dbg, f"{tag}: a wall's edge points were too scattered to fit a line")
         return None
     if any(f[2].sum() < WALL_PROFILE_MIN_VALID * len(xs) for f in fits):
+        _note(dbg, f"{tag}: the channel's edge is not a straight line along the corridor "
+                   f"(too many edge points disagree)")
         return None
     mid_c = cols / 2.0
     width = (fits[1][0] * mid_c + fits[1][1]) - (fits[0][0] * mid_c + fits[0][1])
     if width < 4 or (max_width and width > max_width):
+        _note(dbg, f"{tag}: fitted channel is {width:.0f} px wide, outside the credible "
+                   f"4..{(max_width or 0):.0f} px for gates this long")
         return None
 
     lines, flow = [], np.zeros(2)
@@ -451,7 +478,8 @@ def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False
     return lines[0], lines[1], flow / np.linalg.norm(flow)
 
 
-def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False, reach=None):
+def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False, reach=None,
+                  dbg=None):
     """The two channel walls, as (point, unit-direction) lines, plus the flow axis.
 
     Notebook-faithful: one band along the centreline, min-area-rect long sides,
@@ -492,13 +520,14 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False, reac
     array: a contour rectangle is only ever inflated by structure it should not
     have included, never shrunk below the channel.
     """
-    found = []
+    found, tags = [], []
     for negate in ((False, True) if inverted else (False,)):
+        suffix = " (inverted)" if negate else ""
         thresholded = _threshold_corridor(gray, start_mid, end_mid, negate=negate)
         walls = _walls_from_thresholded(
-            thresholded, start_mid, end_mid, max_width)
+            thresholded, start_mid, end_mid, max_width, dbg=dbg, tag="contour" + suffix)
         if walls is not None:
-            found.append(walls)
+            found.append(walls); tags.append("contour" + suffix)
         # An array also gets the profile fit (see _detect_walls_profile), as a
         # second candidate: the contour method can miss, or return a rectangle
         # inflated by whatever touches the channel, and either way the profile
@@ -507,11 +536,10 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False, reac
         # the profile fit does not model.
         if reach:
             walls = _detect_walls_profile(gray, start_mid, end_mid, max_width,
-                                          negate=negate, reach=reach)
+                                          negate=negate, reach=reach, dbg=dbg,
+                                          tag="profile" + suffix)
             if walls is not None:
-                found.append(walls)
-    if len(found) < 2:
-        return found[0] if found else None
+                found.append(walls); tags.append("profile" + suffix)
     mid = (np.asarray(start_mid, float) + np.asarray(end_mid, float)) / 2
 
     def width(walls):
@@ -519,7 +547,43 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False, reac
         # A "channel" a couple of pixels wide is a degenerate rectangle, not a
         # narrower reading of the right one.
         return float("inf") if span is None or span < 4 else span
-    return min(found, key=width)
+    best = min(range(len(found)), key=lambda i: width(found[i])) if found else None
+    if dbg is not None:
+        dbg["candidates"] = [
+            {"tag": tags[i], "width": None if width(w) == float("inf") else round(width(w), 1),
+             "chosen": i == best,
+             "first": _wall_segment(w[0], start_mid, end_mid),
+             "second": _wall_segment(w[1], start_mid, end_mid)}
+            for i, w in enumerate(found)]
+    if best is None:
+        return None
+    return found[best]
+
+
+def _corridor_quad(start_mid, end_mid):
+    """The rectangle the contour method looks in (the line between the gates,
+    WALL_THICKNESS wide), for the debug view."""
+    a, b = np.asarray(start_mid, float), np.asarray(end_mid, float)
+    d = b - a
+    norm = float(np.linalg.norm(d))
+    if norm < 1e-6:
+        return []
+    n = np.array([-d[1], d[0]]) / norm * (WALL_THICKNESS / 2)
+    return [[float(v) for v in p] for p in (a + n, b + n, b - n, a - n)]
+
+
+def _wall_segment(line, start_mid, end_mid, margin=20.0):
+    """A (point, direction) wall as the segment spanning the corridor, for drawing."""
+    (px, py), (dx, dy) = line
+    ts = [(m[0] - px) * dx + (m[1] - py) * dy for m in (start_mid, end_mid)]
+    t0, t1 = min(ts) - margin, max(ts) + margin
+    return [[float(px + dx * t0), float(py + dy * t0)], [float(px + dx * t1), float(py + dy * t1)]]
+
+
+def _note(dbg, message):
+    """Record why a candidate failed, for the debug view. No-op without one."""
+    if dbg is not None:
+        dbg.setdefault("notes", []).append(message)
 
 
 def _threshold_corridor(gray, start_mid, end_mid, negate=False):
@@ -559,7 +623,19 @@ def _threshold_corridor(gray, start_mid, end_mid, negate=False):
     return out
 
 
-def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
+def _debug_contours(dbg, tag, contours):
+    """Record what the detector saw: the outlines of the binarised corridor."""
+    if dbg is None:
+        return
+    longest = sorted((c for c in contours if cv2.arcLength(c, True) >= WALL_MIN_SEGMENT * 2),
+                     key=lambda c: -cv2.arcLength(c, True))[:30]
+    dbg.setdefault("contours", []).append({"tag": tag, "polys": [
+        [[int(x), int(y)] for x, y in cv2.approxPolyDP(c, 1.5, True)[:, 0, :][:150]]
+        for c in longest]})
+
+
+def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None, dbg=None,
+                            tag="contour"):
     """Everything _detect_walls does once the corridor is binarised.
 
     `max_width` rejects a detection that is implausibly wide for the geometry
@@ -570,7 +646,23 @@ def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
     recalibrate, never the drawing.
     """
     run = _channel_run(thresholded, start_mid, end_mid)
+    if dbg is not None:
+        dbg.setdefault("runs", []).append({
+            "tag": tag, "entry": None if run is None else [float(v) for v in run[0]],
+            "exit": None if run is None else [float(v) for v in run[1]]})
     if run is None:
+        if dbg is not None:
+            # The outlines are the most useful thing to see exactly when the
+            # run was not found: they show what the threshold made of the frame.
+            miss_mask = np.zeros(thresholded.shape[:2], np.uint8)
+            cv2.line(miss_mask, tuple(int(round(v)) for v in start_mid),
+                     tuple(int(round(v)) for v in end_mid), 255, WALL_THICKNESS)
+            found, _ = cv2.findContours(cv2.bitwise_and(thresholded, thresholded, mask=miss_mask),
+                                        cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            _debug_contours(dbg, tag, found)
+        _note(dbg, f"{tag}: no bright pixels on the line between the gates' midpoints after "
+                   f"thresholding, so there is no channel to follow (the gates may not cross "
+                   f"the channel, or Inverted is the wrong way round)")
         return None
     entry, exit_ = run
     mask = np.zeros(thresholded.shape[:2], np.uint8)
@@ -578,6 +670,7 @@ def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
              tuple(int(round(v)) for v in end_mid), 255, WALL_THICKNESS)
     roi = cv2.bitwise_and(thresholded, thresholded, mask=mask)
     contours, _ = cv2.findContours(roi, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    _debug_contours(dbg, tag, contours)
     segments, d_entry, d_exit = [], [], []
     for contour in contours:
         if cv2.arcLength(contour, True) < WALL_MIN_SEGMENT * 2:
@@ -587,6 +680,7 @@ def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
             d_entry.append(_segment_distance(side, entry))
             d_exit.append(_segment_distance(side, exit_))
     if not segments:
+        _note(dbg, f"{tag}: the thresholded corridor has no outlines long enough to be walls")
         return None
     axis = np.array(end_mid, float) - np.array(start_mid, float)
     norm = np.linalg.norm(axis)
@@ -603,6 +697,7 @@ def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
         first = _as_line(segments[int(np.argmin(d_entry))])
         second = _as_line(segments[int(np.argmin(d_exit))])
     if first is None or second is None or first == second:
+        _note(dbg, f"{tag}: both walls came out as the same line (only one edge was found)")
         return None
     # boxPoints walks each rect in its own winding, so the two walls can come
     # back pointing opposite ways. Flip both onto the start->end axis before
@@ -630,6 +725,9 @@ def _walls_from_thresholded(thresholded, start_mid, end_mid, max_width=None):
         gap = abs(float(np.dot(np.array(first[0], float) - np.array(start_mid, float),
                                perp)))
         if gap > max_width:
+            _note(dbg, f"{tag}: the outline found is {gap:.0f} px from the centreline, wider "
+                       f"than the {max_width:.0f} px that gates this long allow, so it was "
+                       f"taken for the surroundings and refused")
             return None
     return first, second, flow
 
@@ -875,6 +973,9 @@ class ChannelTracker:
     _contours: list[dict] = field(default_factory=list, repr=False)
     _wall_cache: dict | None = field(default=None, repr=False)
     _wall_cache_key: tuple | None = field(default=None, repr=False)
+    # What the last detection saw and why each method succeeded or failed, for
+    # the "Show wall detection" view. Written once per geometry, with the cache.
+    _wall_debug: dict | None = field(default=None, repr=False)
     _wall_detections: int = field(default=0, repr=False)
     # P7B: the geometry a wall miss was already reported for, so a permanent
     # miss logs one line rather than one per frame. Cleared by _invalidate_walls.
@@ -1070,10 +1171,16 @@ class ChannelTracker:
             # only appears occasionally is precisely the one worth seeing.
             t_w = time.perf_counter()
             max_w = self._max_channel_width()
+            dbg = {"notes": [], "start": [float(v) for v in start_mid],
+                   "end": [float(v) for v in end_mid], "max_width": max_w,
+                   "inverted": bool(self.inverted),
+                   "corridor": _corridor_quad(start_mid, end_mid),
+                   "frame": [int(gray.shape[1]), int(gray.shape[0])]}
             detected = _detect_walls(gray, start_mid, end_mid, max_w,
                                      inverted=self.inverted,
                                      reach=None if max_w is None
-                                     else max_w / WALL_MAX_WIDTH_FACTOR)
+                                     else max_w / WALL_MAX_WIDTH_FACTOR, dbg=dbg)
+            self._wall_debug = dbg
             timings.record("Tracking", "wall_detect", (time.perf_counter() - t_w) * 1000.0)
             self._wall_detections += 1
             if detected is not None:
@@ -1094,6 +1201,22 @@ class ChannelTracker:
             self._report_wall_miss(key)
             return None
         return None
+
+    def wall_debug(self) -> dict:
+        """The last wall detection's working, for the debug overlay.
+
+        `detected` is False until detection has run on a frame (an array only
+        detects while it is enabled and frames are flowing).
+        """
+        dbg = self._wall_debug
+        if not dbg:
+            return {"detected": False, "notes": ["No detection has run yet: the tracker "
+                                                  "needs to be enabled with a frame flowing."]}
+        out = dict(dbg)
+        out["detected"] = True
+        out["chosen"] = next((c["tag"] for c in dbg.get("candidates", []) if c["chosen"]), None)
+        out["cached"] = self._wall_cache is not None
+        return out
 
     def _report_wall_miss(self, key) -> None:
         """Say once, through the log the operator already has open.
