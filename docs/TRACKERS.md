@@ -130,5 +130,14 @@ Fitting intersects the two wall lines with a perpendicular through the gate
 midpoint, so the result is square to the flow whatever direction the channel
 runs. A failed fit leaves the geometry exactly as drawn.
 
+An array finds its walls two ways and keeps the narrower fit. The *contour*
+method follows the channel's outline along the line between the gates, so it
+needs that line to run through the channel. The *profile* method rectifies the
+whole corridor between the gates, finds the bright channel in each block of
+columns, and fits each wall robustly, so it does not care where across the
+channel you drew the gates (they only need to span it), and a stub, a droplet
+or a wide channel does not throw it. Wide channels (tens of pixels) are what
+the contour method alone could miss or over-measure.
+
 Fitting is always an explicit button, never automatic — a hand-placed gate is
 what you want in the cases that matter.

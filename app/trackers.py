@@ -320,7 +320,138 @@ def _wall_span_at(walls, point, flow):
     return float(np.hypot(first[0] - second[0], first[1] - second[1]))
 
 
-def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False):
+# The profile fit samples the corridor in blocks of this many columns, and
+# keeps a wall only when at least this share of the blocks agree on it.
+WALL_PROFILE_BLOCK = 8
+WALL_PROFILE_MIN_VALID = 0.6
+# A channel needs at least this much grey contrast inside the corridor to be
+# told from its surroundings at all.
+WALL_PROFILE_MIN_CONTRAST = 25
+
+
+def _robust_line(x, y, tol=2.0):
+    """Least-squares line y = a*x + b that ignores outliers, or None.
+
+    A stub, a droplet hanging off the channel or a blob on one wall moves a few
+    samples a long way; refitting on the samples within `tol` of the line (or
+    2.5x their median residual) discards them without a RANSAC's randomness.
+    """
+    keep = np.ones(len(x), bool)
+    for _ in range(5):
+        if keep.sum() < 3:
+            return None
+        a, b = np.polyfit(x[keep], y[keep], 1)
+        res = np.abs(y - (a * x + b))
+        limit = max(tol, 2.5 * float(np.median(res[keep])))
+        now = res <= limit
+        if (now == keep).all():
+            break
+        keep = now
+    return float(a), float(b), keep
+
+
+def _detect_walls_profile(gray, start_mid, end_mid, max_width=None, negate=False,
+                          reach=None):
+    """The two channel walls from cross-section profiles, or None.
+
+    The contour method needs the drawn start->end centreline to already lie
+    inside the channel, and it binarises with a 21 px local window, so it keeps
+    only a thin ring at each edge of a channel wider than that and merges any
+    stub or droplet touching the channel into one contour whose rectangle is
+    several channel widths tall. Measured on a clean 58 px white channel with a
+    stub beside it: a miss when the gates were drawn low, and 140 px when they
+    were not.
+
+    This asks the question directly. The corridor from start to end is
+    rectified into a strip (columns along the flow, rows across it), a global
+    Otsu threshold separates channel from surroundings, and in each block of
+    columns the longest bright run is the channel. Its top and bottom edges,
+    fitted robustly along the corridor, are the walls. Because the strip is
+    wide enough to hold the whole gate, it does not matter where across the
+    channel the operator drew the centreline.
+
+    `reach` is the half-width of the strip (px): the gate length, which spans
+    the channel by construction.
+    """
+    start = np.asarray(start_mid, float)
+    end = np.asarray(end_mid, float)
+    axis = end - start
+    length = float(np.linalg.norm(axis))
+    if length < 8:
+        return None
+    u = axis / length
+    n = np.array([-u[1], u[0]])
+    half = int(round(min(max(float(reach or 0), 20.0), 400.0)))
+    cols, rows = int(round(length)) + 1, 2 * half + 1
+    origin = start - n * half
+    matrix = np.array([[u[0], n[0], origin[0]], [u[1], n[1], origin[1]]], np.float64)
+    strip = cv2.warpAffine(gray, matrix, (cols, rows),
+                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                           borderMode=cv2.BORDER_REPLICATE)
+    if strip.dtype == np.uint16:
+        strip = np.clip(strip.astype(np.float32) * (255.0 / 4095.0), 0, 255).astype(np.uint8)
+    elif strip.dtype != np.uint8:
+        strip = strip.astype(np.uint8)
+    if negate:
+        strip = cv2.bitwise_not(strip)
+    strip = cv2.GaussianBlur(strip, (5, 5), 0)
+    lo, hi = np.percentile(strip, (2, 98))
+    if hi - lo < WALL_PROFILE_MIN_CONTRAST:
+        return None
+    _, binary = cv2.threshold(strip, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    xs, tops, bots = [], [], []
+    block = WALL_PROFILE_BLOCK
+    for c0 in range(0, cols - block + 1, block):
+        bright = binary[:, c0:c0 + block].mean(axis=1) > 0.5
+        if not bright.any():
+            continue
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], bright.view(np.int8), [0]))))
+        # A run that reaches the strip's edge is not bounded by a wall inside
+        # it: that is the surroundings (a lit background, say), not the
+        # channel, so it is set aside before the longest is chosen.
+        runs = [(a, b) for a, b in zip(edges[::2], edges[1::2])    # [start, stop)
+                if a > 0 and b < rows and b - a >= 4]
+        if not runs:
+            continue
+        top, bot = max(runs, key=lambda r: r[1] - r[0])
+        xs.append(c0 + block / 2.0); tops.append(float(top)); bots.append(float(bot - 1))
+    if len(xs) < max(3, WALL_PROFILE_MIN_VALID * (cols // block)):
+        return None
+    xs, tops, bots = np.array(xs), np.array(tops), np.array(bots)
+    # Where a dark droplet fills the channel, the longest bright run in a block
+    # is only the thin film of liquid beside it. Those blocks are far shorter
+    # than the typical one, so drop them rather than let them pull a wall in.
+    # The upper quartile is the reference: it stays the open channel unless
+    # droplets cover three quarters of the corridor.
+    run_len = bots - tops + 1
+    typical = np.percentile(run_len, 75)
+    full = run_len >= 0.75 * typical
+    xs, tops, bots = xs[full], tops[full], bots[full]
+    if len(xs) < max(3, WALL_PROFILE_MIN_VALID * (cols // block) * 0.5):
+        return None
+    fits = [_robust_line(xs, tops), _robust_line(xs, bots)]
+    if any(f is None for f in fits):
+        return None
+    if any(f[2].sum() < WALL_PROFILE_MIN_VALID * len(xs) for f in fits):
+        return None
+    mid_c = cols / 2.0
+    width = (fits[1][0] * mid_c + fits[1][1]) - (fits[0][0] * mid_c + fits[0][1])
+    if width < 4 or (max_width and width > max_width):
+        return None
+
+    lines, flow = [], np.zeros(2)
+    for a, b, _ in fits:
+        point = origin + u * mid_c + n * (a * mid_c + b)
+        direction = u + a * n
+        direction = direction / np.linalg.norm(direction)
+        lines.append(((float(point[0]), float(point[1])),
+                      (float(direction[0]), float(direction[1]))))
+        flow += direction
+    return lines[0], lines[1], flow / np.linalg.norm(flow)
+
+
+def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False, reach=None):
     """The two channel walls, as (point, unit-direction) lines, plus the flow axis.
 
     Notebook-faithful: one band along the centreline, min-area-rect long sides,
@@ -357,7 +488,9 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False):
         nothing was ever detected); the normal one hugs the plug (25 px).
 
     The wrong polarity always encloses extra structure, so it is always the
-    wider one. A non-inverted tracker is unchanged.
+    wider one. The same rule settles the contour and profile candidates of an
+    array: a contour rectangle is only ever inflated by structure it should not
+    have included, never shrunk below the channel.
     """
     found = []
     for negate in ((False, True) if inverted else (False,)):
@@ -366,13 +499,26 @@ def _detect_walls(gray, start_mid, end_mid, max_width=None, inverted=False):
             thresholded, start_mid, end_mid, max_width)
         if walls is not None:
             found.append(walls)
+        # An array also gets the profile fit (see _detect_walls_profile), as a
+        # second candidate: the contour method can miss, or return a rectangle
+        # inflated by whatever touches the channel, and either way the profile
+        # fit is independent of what fooled it. `reach` is only given for
+        # arrays; a line gate's synthetic scan runs ACROSS the channel, which
+        # the profile fit does not model.
+        if reach:
+            walls = _detect_walls_profile(gray, start_mid, end_mid, max_width,
+                                          negate=negate, reach=reach)
+            if walls is not None:
+                found.append(walls)
     if len(found) < 2:
         return found[0] if found else None
     mid = (np.asarray(start_mid, float) + np.asarray(end_mid, float)) / 2
 
     def width(walls):
         span = _wall_span_at({"first": walls[0], "second": walls[1]}, mid, walls[2])
-        return float("inf") if span is None else span
+        # A "channel" a couple of pixels wide is a degenerate rectangle, not a
+        # narrower reading of the right one.
+        return float("inf") if span is None or span < 4 else span
     return min(found, key=width)
 
 
@@ -923,9 +1069,11 @@ class ChannelTracker:
             # own row. It runs twice a session, at calibration -- a row that
             # only appears occasionally is precisely the one worth seeing.
             t_w = time.perf_counter()
-            detected = _detect_walls(gray, start_mid, end_mid,
-                                     self._max_channel_width(),
-                                     inverted=self.inverted)
+            max_w = self._max_channel_width()
+            detected = _detect_walls(gray, start_mid, end_mid, max_w,
+                                     inverted=self.inverted,
+                                     reach=None if max_w is None
+                                     else max_w / WALL_MAX_WIDTH_FACTOR)
             timings.record("Tracking", "wall_detect", (time.perf_counter() - t_w) * 1000.0)
             self._wall_detections += 1
             if detected is not None:
