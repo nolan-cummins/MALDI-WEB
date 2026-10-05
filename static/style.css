@@ -88,8 +88,16 @@ h1 { font-size: 1.3rem; }
    that is not the stream, set by viewport_geometry.js. */
 #stream-container {
   position: relative; background: #000; border-radius: 6px; overflow: hidden;
-  width: 100%; aspect-ratio: var(--stream-aspect, 16 / 10);
-  max-height: calc(100vh - var(--app-chrome, 150px));
+  /* The width is capped by the same height budget the grid track uses, instead
+     of capping max-height. max-height clips the HEIGHT only, so whenever it
+     bound (the stacked layout under 900px, or a narrow control column whose
+     wrapped controls grew --app-chrome after the splitter clamp ran) the width
+     stayed put and the image stretched. Capping the width lets aspect-ratio
+     derive a height that is always within budget, so the ratio holds at every
+     window size. The 200px floor overflows a tiny window rather than letting
+     the box collapse; stretching is the worse failure. */
+  width: min(100%, max(200px, calc((100vh - var(--app-chrome, 150px)) * var(--stream-ar, 1.6))));
+  aspect-ratio: var(--stream-aspect, 16 / 10);
   margin-inline: auto;
 }
 #zoomer { position: absolute; inset: 0; transform-origin: 0 0; will-change: transform; }
@@ -479,9 +487,8 @@ section.tab-page { max-width: none; }
 #cam-bar-position { font-size: 0.72rem; }
 .cam-bar-sep { width: 1px; height: 18px; background: #3a3a3a; margin: 0 2px; }
 /* Fullscreen: the stream container only, so the tabs and side column get out of
-   the way. The container keeps its aspect ratio, and in fullscreen the height
-   budget is the whole screen, so the same max-height rule now yields a much
-   wider camera. */
+   the way. Fullscreen drops the width cap and fills the screen; the image is
+   letterboxed with object-fit: contain rather than stretched. */
 #stream-container:fullscreen { max-height: none; width: 100%; height: 100%;
   aspect-ratio: auto; background: #000; border-radius: 0; }
 #stream-container:fullscreen #stream { object-fit: contain; }
