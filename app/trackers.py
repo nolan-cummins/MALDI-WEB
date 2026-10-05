@@ -561,23 +561,43 @@ def _positive(value):
     return v if np.isfinite(v) and v > 0 else None
 
 
+def cross_section_um2(width_px, um_per_px, depth_um):
+    """The channel's elliptical cross-section in um^2, or None unless known.
+
+    The channels are semi-circular, but a depth that doesn't match half the
+    width would make a true semi-circle wrong, so the cross-section is taken as
+    an ELLIPSE with the width and depth as its full axes: pi/4 x width x depth.
+    """
+    width, scale, depth = _positive(width_px), _positive(um_per_px), _positive(depth_um)
+    if None in (width, scale, depth):
+        return None
+    return CROSS_SECTION_FACTOR * (width * scale) * depth
+
+
 def flow_rate(speed_px_s, width_px, um_per_px, depth_um):
     """Volumetric flow from a droplet velocity: velocity x cross-section.
 
     Velocity is in px/s and the channel width in px, both measured on the
     frame; `um_per_px` converts them and `depth_um` (which a camera cannot see,
-    so the operator supplies it) completes the cross-section. The channels are
-    semi-circular, but a depth that doesn't match half the width would make a
-    true semi-circle wrong, so the cross-section is taken as an ELLIPSE with
-    the width and depth as its full axes: pi/4 x width x depth. Returns None
-    unless all four are known, never a partial answer.
+    so the operator supplies it) completes the cross-section (see
+    `cross_section_um2`). Returns None unless all four are known, never a
+    partial answer.
     """
-    speed, width = _positive(speed_px_s), _positive(width_px)
-    scale, depth = _positive(um_per_px), _positive(depth_um)
-    if None in (speed, width, scale, depth):
+    speed, area = _positive(speed_px_s), cross_section_um2(width_px, um_per_px, depth_um)
+    if speed is None or area is None:
         return None
-    um3_s = (speed * scale) * CROSS_SECTION_FACTOR * (width * scale) * depth
+    um3_s = speed * _positive(um_per_px) * area
     return {"flow_rate_um3_s": um3_s, "flow_rate_nl_min": um3_s * NL_MIN_PER_UM3_S}
+
+
+def droplet_volume_nl(length_px, width_px, um_per_px, depth_um):
+    """A droplet's volume in nL: its length along the channel x the channel's
+    cross-section. Exact for a plug that fills the channel, an overestimate for
+    a droplet smaller than it. None unless all four inputs are known."""
+    length, area = _positive(length_px), cross_section_um2(width_px, um_per_px, depth_um)
+    if length is None or area is None:
+        return None
+    return length * _positive(um_per_px) * area * 1e-6      # 1 um^3 = 1e-6 nL
 
 
 @dataclass
@@ -1560,6 +1580,7 @@ class ChannelTracker:
         width_px = self.channel_width_px()
         to_um = (lambda v: None if v is None or scale is None else round(v * scale, 3))
         flow = flow_rate(avg_speed, width_px, scale, self.depth_um)
+        volume = droplet_volume_nl(avg_size, width_px, scale, self.depth_um)
         return {"droplet_count": count,
                 "arrivals": int(self._run_arrivals),
                 "avg_size_px": None if avg_size is None else round(avg_size, 3),
@@ -1578,7 +1599,8 @@ class ChannelTracker:
                 "channel_width_um": to_um(width_px),
                 "depth_um": self.depth_um,
                 "flow_rate_um3_s": None if flow is None else round(flow["flow_rate_um3_s"], 3),
-                "flow_rate_nl_min": None if flow is None else round(flow["flow_rate_nl_min"], 4)}
+                "flow_rate_nl_min": None if flow is None else round(flow["flow_rate_nl_min"], 4),
+                "avg_volume_nl": None if volume is None else round(volume, 6)}
 
     def _append_sample(self, intensity, edge):
         """Append one observation and advance the monotonic sample counter.
@@ -1657,6 +1679,8 @@ class ChannelTracker:
             data["avg_speed_px_s"] = None if avg is None else round(avg, 3)
             flow = flow_rate(avg, width_px, self.um_per_px, self.depth_um)
             data["flow_rate_nl_min"] = None if flow is None else round(flow["flow_rate_nl_min"], 4)
+            volume = droplet_volume_nl(self._width, width_px, self.um_per_px, self.depth_um)
+            data["volume_nl"] = None if volume is None else round(volume, 6)
         return data
 
     def as_dict(self):

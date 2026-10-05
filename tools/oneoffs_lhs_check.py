@@ -275,7 +275,7 @@ for inverted in (False, True):
           and t.run_stats(1.0)["avg_size_px"] is None)
 
 # ── um conversion and flow rate ──
-from app.trackers import TrackerEngine, flow_rate
+from app.trackers import TrackerEngine, flow_rate, droplet_volume_nl
 t = tracker(False)
 ts = 0.0
 for start in (40, 120):
@@ -309,6 +309,12 @@ check("flow = velocity x elliptical cross-section (pi/4 x width x depth)", abs(f
 check("px values unchanged by calibration", full["avg_velocity_px_s"] == raw["avg_velocity_px_s"]
       and full["avg_size_px"] == raw["avg_size_px"])
 check("flow unit math", abs(flow_rate(100, 40, 1.0, 25)["flow_rate_nl_min"] - 100 * (math.pi / 4) * 40 * 25 * 60e-6) < 1e-9)
+check("droplet volume = length x elliptical cross-section, in nL",
+      abs(droplet_volume_nl(20, 40, 0.5, 40) - 10 * (math.pi / 4) * 20 * 40 * 1e-6) < 1e-12
+      and droplet_volume_nl(20, 40, None, 40) is None and droplet_volume_nl(20, 40, 0.5, None) is None)
+check("run_stats reports the mean droplet volume",
+      full["avg_volume_nl"] is not None and abs(full["avg_volume_nl"] - droplet_volume_nl(
+          raw["avg_size_px"], WIDTH_PX, 0.5, 50)) < 1e-5, full.get("avg_volume_nl"))
 check("flow needs all four inputs", all(flow_rate(*a) is None for a in
       [(None, 40, 1, 25), (100, None, 1, 25), (100, 40, None, 25), (100, 40, 1, None), (100, 40, 1, 0)]))
 tel = t.telemetry()

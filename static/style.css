@@ -1014,3 +1014,12 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .dot-amber { background: transparent; border: 2px solid #ffb000; }
 .lhs-buttons { display: flex; gap: 8px; margin-top: 8px; }
 #lhs-gen-info { display: block; font-size: 0.8rem; min-height: 1em; }
+
+/* Array tracker run readout: label | value | unit. The unit cell holds a
+   dropdown where the quantity can be shown in more than one unit. */
+.readout-table { border-collapse: collapse; width: 100%; font-size: 12px; margin: 4px 0; }
+.readout-table th { text-align: left; font-weight: 500; color: var(--text-dim, inherit); padding: 2px 6px 2px 0; width: 38%; }
+.readout-table td { padding: 2px 4px; }
+.readout-table td:nth-child(2) { text-align: right; font-variant-numeric: tabular-nums; min-width: 5.5em; }
+.readout-table tr + tr { border-top: 1px solid var(--border, rgba(128,128,128,.25)); }
+.readout-table .unit-select { font-size: 11px; padding: 0 2px; }

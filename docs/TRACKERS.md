@@ -65,7 +65,24 @@ channel's cross-section, `v × (π/4) × width × depth`.
   characterization config restores it, and it is written into every
   recording's `manifest.json`.
 
-The readout shows it in nL/min once all of velocity, width, µm/px and depth
+The array's readout is a table: **Droplets**, **Size**, **Volume**, **Speed** and
+**Flow rate**. Volume, speed and flow each have a unit dropdown, and your choice
+is remembered in the browser:
+
+| Row | Default | Switch to |
+|---|---|---|
+| Volume | nL | pL |
+| Speed | µm/s | mm/s |
+| Flow rate | nL/min | pL/min |
+
+Size is the droplet's length in µm (px until the objective is calibrated).
+*Volume* is that length × the same elliptical cross-section as the flow rate,
+so it needs a calibrated objective and a channel depth, and is exact for a plug
+that fills the channel and an overestimate for a droplet smaller than it.
+Anything that cannot be computed yet shows "—", and hovering it says what is
+missing.
+
+Flow rate is shown once all of velocity, width, µm/px and depth
 are known (1 µm³/s = 6×10⁻⁵ nL/min). It is the droplets' mean speed times the
 cross-section, so it assumes the droplets move with the bulk flow. The
 cross-section is an **ellipse** with the width and depth as its full axes

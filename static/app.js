@@ -274,6 +274,8 @@
                 // and the run's mean speed, from which the flow rate is derived.
                 current.um_per_px = nt.um_per_px ?? null;
                 current.flow_rate_nl_min = nt.flow_rate_nl_min ?? null;
+                current.volume_nl = nt.volume_nl ?? null;
+                current.depth_um = nt.depth_um ?? null;
                 if (nt.quad) current.quad = nt.quad;
                 if (nt.contours) current.contours = nt.contours;
                 // The two threshold crossings that bounded the last counted
@@ -2015,18 +2017,94 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   // The array run counters, shared by the plotted and no-profile paths so the
-  // two can never drift apart.
+  // two can never drift apart. A table, built once: the unit dropdowns live in
+  // it, so rewriting it every frame would close them under the cursor.
+  //
+  // Each measurement is held in one base unit and scaled for display: volume in
+  // nL, speed in um/s, flow in nL/min.
+  const ARRAY_UNITS = {
+    volume: { opts: [["nL", 1], ["pL", 1000]], pref: "nL" },
+    speed:  { opts: [["µm/s", 1], ["mm/s", 1e-3]], pref: "µm/s" },
+    flow:   { opts: [["nL/min", 1], ["pL/min", 1000]], pref: "nL/min" },
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem("maldi.arrayUnits") || "{}");
+    for (const [k, u] of Object.entries(ARRAY_UNITS))
+      if (u.opts.some(o => o[0] === saved[k])) u.pref = saved[k];
+  } catch (e) { /* storage unavailable: the defaults stand */ }
+  let lastArrayTracker = null;
+
+  // Fixed significant-figure-ish formatting, so a value never jumps between
+  // "0.123" and "123456" widths as the unit changes.
+  function fmtReadout(v) {
+    const a = Math.abs(v);
+    return v.toFixed(a >= 100 ? 0 : a >= 10 ? 1 : a >= 1 ? 2 : 3);
+  }
+
+  function arrayTable() {
+    const box = $("trk-edge-counters");
+    if (box.firstElementChild && box.firstElementChild.id === "trk-array-table") return box.firstElementChild;
+    const unitCell = key => `<select class="unit-select" data-unit="${key}" aria-label="${key} unit">` +
+      ARRAY_UNITS[key].opts.map(o => `<option${o[0] === ARRAY_UNITS[key].pref ? " selected" : ""}>${o[0]}</option>`).join("") +
+      `</select>`;
+    box.innerHTML = `<table id="trk-array-table" class="readout-table"><tbody>
+      <tr><th scope="row">Droplets</th><td data-cell="count"></td><td></td></tr>
+      <tr><th scope="row">Size</th><td data-cell="size"></td><td data-cell="size-unit"></td></tr>
+      <tr><th scope="row">Volume</th><td data-cell="volume"></td><td>${unitCell("volume")}</td></tr>
+      <tr><th scope="row">Speed</th><td data-cell="speed"></td><td data-cell="speed-unit">${unitCell("speed")}</td></tr>
+      <tr><th scope="row">Flow rate</th><td data-cell="flow"></td><td>${unitCell("flow")}</td></tr>
+      <tr data-row="discarded" hidden><th scope="row">Discarded</th><td data-cell="discarded"></td><td></td></tr>
+      </tbody></table>`;
+    box.firstElementChild.addEventListener("change", ev => {
+      const key = ev.target.dataset && ev.target.dataset.unit;
+      if (!key) return;
+      ARRAY_UNITS[key].pref = ev.target.value;
+      try {
+        localStorage.setItem("maldi.arrayUnits", JSON.stringify(
+          Object.fromEntries(Object.entries(ARRAY_UNITS).map(([k, u]) => [k, u.pref]))));
+      } catch (e) { /* per-viewer convenience only */ }
+      if (lastArrayTracker) arrayCounters(lastArrayTracker);
+    });
+    return box.firstElementChild;
+  }
+
   function arrayCounters(t) {
-    // Partial mode says how many edges its pairing rule threw away, so a
-    // noisy threshold shows up as discards rather than as a silent undercount.
+    lastArrayTracker = t;
+    const table = arrayTable();
+    const cell = name => table.querySelector(`[data-cell="${name}"]`);
     // In um and um/s once the objective is calibrated; otherwise the raw px the
-    // tracker measures in.
+    // tracker measures in, and nothing derived from a calibration.
     const k = t.um_per_px > 0 ? t.um_per_px : null;
-    const size = Number(t.width_px || 0) * (k || 1), speed = Number(t.speed_px_s || 0) * (k || 1);
-    const flow = t.flow_rate_nl_min != null ? ` · Flow ${Number(t.flow_rate_nl_min).toFixed(2)} nL/min` : "";
-    return `Droplets ${t.count ?? 0} · Size ${size.toFixed(1)} ${k ? "µm" : "px"}` +
-           ` · Speed ${speed.toFixed(0)} ${k ? "µm/s" : "px/s"}${flow}` +
-           (t.allow_partial ? ` · discarded ${t.partial_discards ?? 0}` : "");
+    const factor = key => ARRAY_UNITS[key].opts.find(o => o[0] === ARRAY_UNITS[key].pref)[1];
+    const missing = (el, why) => { el.textContent = "—"; el.title = why; };
+    const show = (el, v) => { el.textContent = fmtReadout(v); el.title = ""; };
+
+    cell("count").textContent = String(t.count ?? 0);
+    const size = Number(t.width_px || 0) * (k || 1);
+    show(cell("size"), size);
+    cell("size-unit").textContent = k ? "µm" : "px";
+    const speed = Number(t.speed_px_s || 0) * (k || 1);
+    // Uncalibrated, speed has one unit (px/s); the dropdown only exists once
+    // there is a um/s to rescale.
+    const speedSel = table.querySelector('[data-unit="speed"]');
+    speedSel.hidden = !k;
+    show(cell("speed"), k ? speed * factor("speed") : speed);
+    let pxLabel = table.querySelector("[data-px-unit]");
+    if (!pxLabel) {
+      pxLabel = document.createElement("span"); pxLabel.dataset.pxUnit = "1"; pxLabel.textContent = "px/s";
+      speedSel.after(pxLabel);
+    }
+    pxLabel.hidden = !!k;
+
+    const need = (what) => k ? `Set the channel depth to get the ${what}` : "Choose a calibrated Magnification first";
+    if (t.volume_nl != null) show(cell("volume"), t.volume_nl * factor("volume"));
+    else missing(cell("volume"), need("droplet volume"));
+    if (t.flow_rate_nl_min != null) show(cell("flow"), t.flow_rate_nl_min * factor("flow"));
+    else missing(cell("flow"), need("flow rate") + (k ? " (and wait for a droplet to pass)" : ""));
+
+    const partial = table.querySelector('[data-row="discarded"]');
+    partial.hidden = !t.allow_partial;
+    if (t.allow_partial) cell("discarded").textContent = String(t.partial_discards ?? 0);
   }
 
   // Array spatial plot: x = position along the channel (0 = start gate,
@@ -2055,7 +2133,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       // The counter still applies: droplets counted before the channel was lost
       // are still droplets counted. Blanking it hid the run total exactly when
       // something had gone wrong and the operator most wants to see it.
-      $("trk-edge-counters").textContent = arrayCounters(t);
+      arrayCounters(t);
       return;
     }
     // start/end gate markers. The x mapping is offset by the axis gutter so the
@@ -2124,7 +2202,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // filled only when the channel was a flat grey and set to "" otherwise, so
     // it appeared and vanished with the 30 Hz profile tick and the panel visibly
     // flinched. The panel keeps only the fields the operator acts on.
-    $("trk-edge-counters").textContent = arrayCounters(t);
+    arrayCounters(t);
   }
 
   let plotWindowSeconds = 1;
@@ -4354,8 +4432,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function lhsUpdateButtons() {
     const rowsOk = !!lhsRows();
     $("btn-lhs-generate").disabled = lhs.running || !rowsOk;
+    // The tracker is optional: with none selected the run only records.
     $("btn-lhs-record").disabled = lhs.running || !lhs.points.length
-      || !$("lhs-dir").value.trim() || !$("lhs-tracker").value;
+      || !$("lhs-dir").value.trim();
     $("btn-lhs-stop").disabled = !lhs.running;
     $("btn-lhs-save").disabled = lhs.running || !lhs.points.length;
     // The boundary option only exists for the space-filling design.
@@ -4472,16 +4551,18 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   // The tracker select lists ARRAY trackers only: the run statistics (size,
-  // speed, frequency) come from the array's droplet pairs.
+  // speed, frequency) come from the array's droplet pairs. "None" records
+  // without measuring. The first array is preselected until the operator
+  // chooses, so a forgotten selection is not a silent run without statistics.
   function lhsRefreshTrackers() {
     const sel = $("lhs-tracker");
     if (!sel) return;
     const keep = sel.value;
     const arrays = trackersCache.filter(t => t.type === "array");
-    sel.innerHTML = arrays.length
-      ? arrays.map(t => `<option value="${t.name}">${t.name}</option>`).join("")
-      : `<option value="">No array trackers</option>`;
+    sel.innerHTML = `<option value="">None (record only)</option>` +
+      arrays.map(t => `<option value="${t.name}">${t.name}</option>`).join("");
     if (arrays.some(t => t.name === keep)) sel.value = keep;
+    else if (!sel.dataset.chosen && arrays.length) sel.value = arrays[0].name;
     lhsUpdateButtons();
   }
 
@@ -4511,8 +4592,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       $("lhs-fps").value = cfg.record.fps;
     }
     const tname = cfg.tracker?.name;
+    $("lhs-tracker").dataset.chosen = "1";
     if (tname && [...$("lhs-tracker").options].some(o => o.value === tname)) $("lhs-tracker").value = tname;
-    else if (tname) toast(`Tracker "${tname}" from the config does not exist; pick one`, "err");
+    else if (tname) { $("lhs-tracker").value = ""; toast(`Tracker "${tname}" from the config does not exist; recording without one`, "err"); }
+    else $("lhs-tracker").value = "";          // the run had no tracker
     lhsInfo(); lhsDraw(); lhsUpdateButtons();
   }
 
@@ -4571,7 +4654,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       });
     }
     for (const id of ["lhs-dir", "lhs-tracker"]) $(id).addEventListener("input", lhsUpdateButtons);
-    $("lhs-tracker").addEventListener("change", lhsUpdateButtons);
+    $("lhs-tracker").addEventListener("change", () => { $("lhs-tracker").dataset.chosen = "1"; lhsUpdateButtons(); });
     $("lhs-design").addEventListener("change", lhsUpdateButtons);
 
     $("btn-lhs-generate").addEventListener("click", async () => {

@@ -46,7 +46,7 @@ CSV_FIELDS = ["i", "P_w", "P_o", "done", "folder", "completed_at", "duration_s",
               "P_w_read", "P_o_read", "size_source", "avg_pair_size_px", "partial_discards",
               "frequency_method", "avg_size_um", "avg_velocity_um_s", "avg_pair_size_um",
               "um_per_px", "magnification", "channel_width_px", "channel_width_um", "depth_um",
-              "flow_rate_um3_s", "flow_rate_nl_min"]
+              "flow_rate_um3_s", "flow_rate_nl_min", "avg_volume_nl"]
 
 
 class LhsError(ValueError):
@@ -573,7 +573,7 @@ class LhsRunner:
                 if not await self._wait(settle):
                     break
                 if not hooks.reset_tracker():
-                    raise LhsError(f"tracker {cfg['tracker'].get('name')!r} no longer exists")
+                    raise LhsError(f"tracker {(cfg.get('tracker') or {}).get('name')!r} no longer exists")
                 started = time.monotonic()
                 read_a = hooks.read_pressures()
                 folder = _point_folder(root, pw, po)
@@ -614,6 +614,7 @@ class LhsRunner:
                            "depth_um": stats.get("depth_um"),
                            "flow_rate_um3_s": stats.get("flow_rate_um3_s"),
                            "flow_rate_nl_min": stats.get("flow_rate_nl_min"),
+                           "avg_volume_nl": stats.get("avg_volume_nl"),
                            "partial_discards": stats.get("partial_discards"),
                            "P_w_read": _mean_read(read_a, read_b, 0),
                            "P_o_read": _mean_read(read_a, read_b, 1),
@@ -622,8 +623,8 @@ class LhsRunner:
                                      "velocity_um_s": "um/s", "frequency": "Hz",
                                      "channel_width": "um", "depth": "um",
                                      "flow_rate_um3_s": "um^3/s",
-                                     "flow_rate_nl_min": "nL/min"},
-                           "tracker": cfg["tracker"].get("name")}
+                                     "flow_rate_nl_min": "nL/min", "volume_nl": "nL"},
+                           "tracker": (cfg.get("tracker") or {}).get("name")}
                 _atomic_write(folder / RESULTS_NAME, json.dumps(results, indent=2))
                 p.update(done=True, folder=folder.name, completed_at=_now_iso(),
                          results=results)

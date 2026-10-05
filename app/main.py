@@ -2325,7 +2325,9 @@ async def lhs_load(data: dict):
 def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
     water = int(cfg["pumps"]["water_channel"])
     oil = int(cfg["pumps"]["oil_channel"])
-    name = cfg["tracker"]["name"]
+    # A run may have no tracker: it then only records, and its results.json
+    # carries the pressures, the objective and null measurements.
+    name = (cfg.get("tracker") or {}).get("name") or None
     request = dict(cfg["record"].get("request") or {})
     request["fps"] = cfg["record"]["fps"]
 
@@ -2343,6 +2345,8 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
     # The tracker thread appends to the run accumulators while these run, so
     # both go through the engine lock the tracker thread itself holds.
     def reset_tracker() -> bool:
+        if name is None:
+            return True
         with _tracker_engine._lock:
             tracker = _tracker_engine.get_tracker(name)
             if tracker is None:
@@ -2351,6 +2355,10 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
             return True
 
     def tracker_stats(duration_s: float):
+        if name is None:
+            optics = _optics()
+            return {"magnification": optics["magnification"],
+                    "um_per_px": optics["current_um_per_px"]}
         with _tracker_engine._lock:
             tracker = _tracker_engine.get_tracker(name)
             if tracker is None:
@@ -2372,7 +2380,7 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
                            start_recording, stop_recording, log)
 
 
-def _lhs_write_config(data: dict, *, require_tracker: bool, session: bool) -> tuple[Path, dict]:
+def _lhs_write_config(data: dict, *, session: bool) -> tuple[Path, dict]:
     """Validate a Spontaneous Characterization request and write its config.json.
 
     Shared by Record (which then runs it) and Save config (which only writes
@@ -2390,7 +2398,8 @@ def _lhs_write_config(data: dict, *, require_tracker: bool, session: bool) -> tu
         raise HTTPException(400, "Generate the sample points first")
     name = str(data.get("tracker") or "")
     tracker = _tracker_engine.get_tracker(name) if name else None
-    if (require_tracker or name) and (tracker is None or tracker.type != "array"):
+    # The tracker is optional: with none, the run records without measuring.
+    if name and (tracker is None or tracker.type != "array"):
         raise HTTPException(400, "Select an array tracker")
     try:
         duration = float(data.get("duration_s"))
@@ -2435,8 +2444,9 @@ def _lhs_write_config(data: dict, *, require_tracker: bool, session: bool) -> tu
         # is logged, and every results.json carries the duration it used.
         cfg["pumps"] = {"water_channel": water, "oil_channel": oil}
         cfg["record"] = record
-        if tracker_info:
-            cfg["tracker"] = tracker_info
+        # No tracker selected clears the run's saved one, so a resume that
+        # drops it really does record without it.
+        cfg["tracker"] = tracker_info or {}
         if session:
             cfg.setdefault("sessions", []).append(
                 {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
@@ -2456,7 +2466,7 @@ async def lhs_save(data: dict):
     reads it back later; Record into the same folder carries it on."""
     if _lhs_runner.running:
         raise HTTPException(409, "A characterization run is in progress")
-    root, cfg = _lhs_write_config(data, require_tracker=False, session=False)
+    root, cfg = _lhs_write_config(data, session=False)
     log_event("ONEOFFS", f"Characterization config saved to {root / lhs.CONFIG_NAME}")
     return {"ok": True, "path": str(root / lhs.CONFIG_NAME), "config": cfg}
 
@@ -2470,7 +2480,7 @@ async def lhs_start(data: dict):
         raise HTTPException(409, "A recording is already active; stop it first")
     if get_latest_frame() is None:
         raise HTTPException(503, "No camera frame available")
-    root, cfg = _lhs_write_config(data, require_tracker=True, session=True)
+    root, cfg = _lhs_write_config(data, session=True)
     _lhs_runner.start(root, cfg, _lhs_hooks(cfg))
     log_event("ONEOFFS", f"Characterization run started in {root} "
                          f"({sum(1 for p in cfg['points'] if not p.get('done'))} points pending)")
