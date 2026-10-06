@@ -410,6 +410,15 @@
     } catch (e) {}
   }
 
+  // The slider's top end, remembered per pump; never above the pump's own range.
+  function pumpSliderMax(i, hi) {
+    try {
+      const v = Number(localStorage.getItem(`maldi.pumpMax.${i}`));
+      if (Number.isFinite(v) && v >= 1) return Math.min(hi, v);
+    } catch (e) {}
+    return hi;
+  }
+
   let pumpsBuilt = false;
   function renderPumps(pressures, setpoints) {
     if (!pressures || !pressures.length) {
@@ -422,6 +431,8 @@
       for (let i = 0; i < pressures.length; i++) {
         const range = pumpRanges[i] || [0, 1000];
         html += `<div class="pump-head"><strong>Push ${i + 1}</strong>
+          <label class="pump-max subtle" title="Top of the slider, for finer control at low pressure. The pump's own limit (up to 7 bar) is unchanged.">Slider max
+            <input type="number" min="1" max="${range[1]}" step="any" value="${pumpSliderMax(i, range[1])}" data-idx="${i}" class="pump-max-num"> mBar</label>
           <span class="pump-current" data-idx="${i}">0.00 mBar</span></div>
         <div class="pump-row">
           <label>Setpoint <span class="subtle">(mBar)</span></label>
@@ -443,6 +454,23 @@
           if (sl) sl.value = num.value;
           wsSend({ command: "set_pressure", idx: +num.dataset.idx, value: +num.value });
         }));
+      els.pumpControls.querySelectorAll(".pump-max-num").forEach(inp => {
+        const apply = () => {
+          const i = +inp.dataset.idx, hi = (pumpRanges[i] || [0, 1000])[1];
+          let v = Number(inp.value);
+          if (!Number.isFinite(v) || v <= 0) v = hi;
+          v = Math.min(hi, Math.max(1, v));
+          inp.value = v;
+          try { localStorage.setItem(`maldi.pumpMax.${i}`, String(v)); } catch (e) {}
+          const sl = els.pumpControls.querySelector(`.pump-slider[data-idx="${i}"]`);
+          if (sl) { sl.max = v; sl.value = els.pumpControls.querySelector(`.pump-num[data-idx="${i}"]`).value; }
+        };
+        inp.addEventListener("change", apply);
+      });
+      els.pumpControls.querySelectorAll(".pump-slider").forEach(sl => {
+        const i = +sl.dataset.idx;
+        sl.max = pumpSliderMax(i, (pumpRanges[i] || [0, 1000])[1]);
+      });
       els.pumpControls.querySelectorAll(".pump-zero").forEach(b =>
         b.addEventListener("click", () => wsSend({ command: "zero_pump", idx: +b.dataset.idx })));
       pumpsBuilt = true;
