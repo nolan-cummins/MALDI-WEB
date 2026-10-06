@@ -19,7 +19,9 @@ on the P_w x P_o plane.
    pressure that still drips (below it, water backs into the oil inlet or the
    flow turns to co-flow) and the highest (above it, oil pushes back into the
    water inlet). Enter them as 4 rows of `P_w, P_o low, P_o high`. That gives
-   the 8 blue vertices on the plot.
+   the 8 blue vertices on the plot. You only judge each of these yes/no
+   ("is this a good vertex?") by eye; nothing is measured at this step. They
+   are characterized by the run itself (step 5).
 2. **Pick the pumps.** The water and oil channels default to Push 1 and Push 2.
 3. **Generate.** Pick a design (default *Space-filling (CVT)*, see
    [Sampling](#sampling)) and whether to *Include boundary* (on by default),
@@ -27,6 +29,11 @@ on the P_w x P_o plane.
    blank seed picks a random one, which is shown and saved. The readout gives
    the minimum and mean spacing between points and the largest gap, all in
    mBar. The pending points are drawn red.
+
+   N is the size of the sample. The run list is the **8 vertices followed by
+   the sample**, so it is N + 8 points, except that a sample point that lands
+   on a vertex (the boundary design puts one on every vertex) is not repeated:
+   with *Include boundary* the run is exactly N.
    Editing any vertex discards the points, so a stale sample can never be
    recorded.
 4. **Choose the array tracker, the folder, and the times.** *Record* is how
@@ -34,7 +41,10 @@ on the P_w x P_o plane.
    pressures before recording. *FPS* is the container's declared rate, the
    same as the Recording pane's. The processed encoder settings are taken
    from the Recording pane.
-5. **Record.** For each point, in the generated (random) order, the runner:
+5. **Record.** The runner takes the 8 vertices first (low then high at each
+   water pressure, lowest water pressure first), then the sample in its
+   generated (random) order. Every point, vertex or not, goes through the same
+   steps:
    1. sets both pumps;
    2. waits *Settle*;
    3. resets the tracker;
@@ -42,10 +52,15 @@ on the P_w x P_o plane.
    5. writes `results.json`;
    6. marks the point done.
 
-   Recorded points turn green, and the current point has an amber ring.
+   Recorded points turn green, and the current point has an amber ring. A
+   vertex is blue until recorded, then green with a blue ring.
 
-The random order decorrelates slow drift and pressure hysteresis from the
-pressures themselves.
+The random order of the sample decorrelates slow drift and pressure hysteresis
+from the pressures themselves. The vertices are deliberately not shuffled in:
+they come first, so the corridor's edge is characterized before anything else.
+A resume keeps that rule, so vertices still pending are always recorded before
+the rest. A config saved before vertices were recorded has none; it loads and
+resumes as it was.
 
 **Stop** finishes the recording in flight cleanly and leaves that point
 pending. Pressures stay at the last setpoint and are never zeroed, so stopping
@@ -81,11 +96,12 @@ headless box), type the path into the Folder field. *Load config* then reads
                          method, record settings, tracker snapshot, every point
                          with its done flag and results; plus a `sessions` log
                          of each start/resume
-  lhs_points.csv         one row per point: P_w, P_o, done, folder, results;
+  lhs_points.csv         one row per point: kind (vertex / sample), P_w, P_o,
+                         done, folder, results;
                          the response-surface dataset as-is
   Pw424.1_Po400.9_20261005-142233/
     raw.mkv  processed.mkv  data.csv  manifest.json  ...   (see RECORDING.md)
-    results.json         P_w, P_o, duration_s, droplet_count, arrivals,
+    results.json         kind, P_w, P_o, duration_s, droplet_count, arrivals,
                          avg_size_px / avg_size_um (+ size_source),
                          avg_pair_size_px / _um, avg_velocity_px_s /
                          avg_velocity_um_s, frequency_hz (+ frequency_method),

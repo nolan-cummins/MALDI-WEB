@@ -2478,8 +2478,26 @@ def _lhs_write_config(data: dict, *, session: bool) -> tuple[Path, dict]:
         else:
             design = data.get("design") if data.get("design") in lhs.DESIGNS else "lhs"
             boundary = bool(data.get("boundary")) and design == "cvt"
-            gen = {"rows": lhs.validate_rows(data.get("rows")),
-                   "n": len(points), "seed": data.get("seed"), "design": design,
+            rows_ok = lhs.validate_rows(data.get("rows"))
+            # The vertices are recorded first. A request that says it carries
+            # them must carry exactly the corridor's 8, in order: anything else
+            # would label some other setpoints "vertex".
+            try:
+                n_vertices = int(data.get("n_vertices") or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "n_vertices must be an integer")
+            if n_vertices:
+                want = lhs.vertex_points(rows_ok)
+                got = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points[:n_vertices]]
+                if got != want:
+                    raise HTTPException(400, "The first points must be the corridor's 8 vertices; "
+                                             "Generate again")
+            try:
+                n_sampled = int(data.get("n") or (len(points) - n_vertices))
+            except (TypeError, ValueError):
+                n_sampled = len(points) - n_vertices
+            gen = {"rows": rows_ok, "n_vertices": n_vertices,
+                   "n": n_sampled, "seed": data.get("seed"), "design": design,
                    "boundary": boundary,
                    "method": (lhs.CVT_BOUNDARY_METHOD if boundary else lhs.CVT_METHOD)
                              if design == "cvt" else lhs.METHOD,

@@ -4504,7 +4504,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // (app/oneoffs/lhs_spontaneous.py). The run itself lives on the server, so
   // this panel only edits the plan and polls GET /api/oneoffs/lhs/status; a
   // page reload mid-run re-attaches to it instead of losing it.
-  const lhs = { polygon: null, points: [], seed: null, cov: null, design: "cvt", boundary: true, n: 0,
+  // `points` is the run list: the first `nv` are the 8 corridor vertices (recorded
+  // first), then the sample.
+  const lhs = { polygon: null, points: [], seed: null, cov: null, design: "cvt", boundary: true, n: 0, nv: 0,
                 done: new Set(), current: null, running: false, phase: "idle" };
   const lhsInputs = () => [...document.querySelectorAll("#lhs-box .lhs-v")];
 
@@ -4553,8 +4555,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const f = (v) => (v == null ? "?" : Number(v).toFixed(1));
     const cov = c.nn_mean_mbar != null
       ? ` · spacing min ${f(c.nn_min_mbar)} / mean ${f(c.nn_mean_mbar)} · largest gap ${f(c.gap_max_mbar)} mBar` : "";
+    const design = lhs.design === "cvt" ? (lhs.boundary ? "CVT + boundary" : "CVT") : "LHS";
+    const split = lhs.nv ? `${lhs.nv} vertices first, then ${lhs.points.length - lhs.nv} ${design}`
+                         : design;
     $("lhs-gen-info").textContent =
-      `${lhs.points.length} points (${lhs.design === "cvt" ? (lhs.boundary ? "CVT + boundary" : "CVT") : "LHS"})${cov} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
+      `${lhs.points.length} points (${split})${cov} · seed ${lhs.seed ?? "?"} · ${lhs.done.size} recorded`;
   }
 
   // Round numbers for axis ticks: 1, 2 or 5 x 10^k.
@@ -4626,11 +4631,20 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // LHS points: red pending, green recorded
     const r = lhs.points.length > 2000 ? 1.4 : lhs.points.length > 400 ? 2 : 3;
     lhs.points.forEach((p, i) => {
+      if (i < lhs.nv) return;                  // vertices are drawn below
       ctx.fillStyle = lhs.done.has(i) ? "#20e020" : "#e03030";
       ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), r, 0, Math.PI * 2); ctx.fill();
     });
-    // vertices on top, in blue
-    if (poly) {
+    // The vertices are run points too (recorded first): blue until recorded,
+    // then green with a blue ring so they stay distinguishable on the outline.
+    if (lhs.nv) {
+      for (let i = 0; i < lhs.nv; i++) {
+        const p = lhs.points[i], done = lhs.done.has(i);
+        ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = done ? "#20e020" : "#3d8bff"; ctx.fill();
+        if (done) { ctx.strokeStyle = "#3d8bff"; ctx.lineWidth = 2; ctx.stroke(); ctx.lineWidth = 1; }
+      }
+    } else if (poly) {                         // before Generate, and old configs
       ctx.fillStyle = "#3d8bff";
       for (const p of poly) { ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 4, 0, Math.PI * 2); ctx.fill(); }
     }
@@ -4644,7 +4658,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   function lhsClearPoints() {
-    lhs.polygon = null; lhs.points = []; lhs.seed = null; lhs.cov = null;
+    lhs.polygon = null; lhs.points = []; lhs.seed = null; lhs.cov = null; lhs.nv = 0; lhs.n = 0;
     lhs.done = new Set(); lhs.current = null;
   }
 
@@ -4671,13 +4685,16 @@ $("btn-tracker-save").addEventListener("click", async () => {
     lhsSetRows(cfg.rows || []);
     lhs.polygon = cfg.polygon;
     lhs.points = (cfg.points || []).map(p => [p.P_w, p.P_o]);
+    // Vertices lead the list; configs from before they were recorded have none.
+    lhs.nv = (cfg.points || []).filter(p => p.kind === "vertex").length;
+    lhs.n = cfg.lhs?.n ?? (lhs.points.length - lhs.nv);
     lhs.done = new Set((cfg.points || []).filter(p => p.done).map(p => p.i));
     lhs.seed = cfg.lhs?.seed ?? null; lhs.cov = cfg.lhs || null;
     lhs.design = cfg.lhs?.design || "lhs";      // configs older than CVT were LHS
     lhs.boundary = !!cfg.lhs?.boundary;          // ...and older than this, CVT had none
     $("lhs-design").value = lhs.design;
     $("lhs-boundary").checked = lhs.design !== "cvt" || lhs.boundary;
-    $("lhs-n").value = lhs.points.length;
+    $("lhs-n").value = lhs.n;
     $("lhs-seed").value = lhs.seed ?? "";
     $("lhs-dir").value = cfg.root || "";
     if (cfg.pumps) {
@@ -4699,7 +4716,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   function lhsShowStatus(s) {
     const el = $("lhs-status");
-    const where = s.current ? ` · P_w ${s.current.P_w}, P_o ${s.current.P_o}` : "";
+    const where = s.current
+      ? ` · ${s.current.kind === "vertex" ? "vertex " : ""}P_w ${s.current.P_w}, P_o ${s.current.P_o}` : "";
     const left = s.remaining_s != null ? ` · ${Number(s.remaining_s).toFixed(1)} s` : "";
     if (s.running) {
       setMsg(el, `Point ${Math.min(s.done_count + 1, s.total)}/${s.total} · ${s.phase}${left}${where}`, "ok");
@@ -4766,7 +4784,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
           { rows, n: +$("lhs-n").value || 1000, seed: seed === "" ? null : +seed,
             design: $("lhs-design").value, boundary: $("lhs-boundary").checked });
         lhsClearPoints();
-        lhs.polygon = g.polygon; lhs.points = g.points; lhs.seed = g.seed;
+        lhs.polygon = g.polygon; lhs.points = g.run_points; lhs.nv = g.n_vertices; lhs.n = g.n;
+        lhs.seed = g.seed;
         lhs.cov = g; lhs.design = g.design; lhs.boundary = !!g.boundary;
         $("lhs-seed").value = g.seed;
       } catch (e) { toast(`Generate: ${e.message}`, "err"); }
@@ -4800,7 +4819,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // Everything that defines the run, as Record and Save config both send it.
     const lhsRequest = () => ({
         root: $("lhs-dir").value.trim(),
-        rows: lhsRows(), points: lhs.points, seed: lhs.seed, design: lhs.design,
+        rows: lhsRows(), points: lhs.points, n: lhs.n, n_vertices: lhs.nv,
+        seed: lhs.seed, design: lhs.design,
         boundary: lhs.boundary,
         nn_min_mbar: lhs.cov?.nn_min_mbar, nn_mean_mbar: lhs.cov?.nn_mean_mbar,
         gap_max_mbar: lhs.cov?.gap_max_mbar,

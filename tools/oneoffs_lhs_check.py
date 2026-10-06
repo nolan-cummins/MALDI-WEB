@@ -227,6 +227,76 @@ with tempfile.TemporaryDirectory() as tmp:
     _, again = lhs.load_config(root)
     check("missing results.json re-queues the point", not again["points"][4]["done"])
 
+# ── the 8 vertices are run points, recorded first ──
+print("vertices")
+V = lhs.vertex_points(ROWS)
+check("8 vertices, row by row (low then high)", len(V) == 8 and V[0] == [ROWS[0]["P_w"], ROWS[0]["P_o_low"]]
+      and V[1] == [ROWS[0]["P_w"], ROWS[0]["P_o_high"]], V)
+for design, boundary in (("lhs", False), ("cvt", False), ("cvt", True)):
+    gv = lhs.generate(ROWS, 200, seed=5, design=design, boundary=boundary)
+    run = gv["run_points"]
+    check(f"{design}/{boundary}: vertices lead the run list", run[:8] == V and gv["n_vertices"] == 8)
+    check(f"{design}/{boundary}: no setpoint is recorded twice",
+          len({(round(a, 2), round(b, 2)) for a, b in run}) == len(run), len(run))
+    check(f"{design}/{boundary}: design is still exactly N", len(gv["points"]) == 200, len(gv["points"]))
+    check(f"{design}/{boundary}: every sample is still in the design",
+          all(p in gv["points"] for p in run[8:]))
+    inside = sum(1 for v in V if any(abs(v[0] - p[0]) < .011 and abs(v[1] - p[1]) < .011
+                                     for p in gv["points"]))
+    check(f"{design}/{boundary}: run = N + the vertices the design did not already hold",
+          len(run) == 200 + 8 - inside, (len(run), inside))
+gb = lhs.generate(ROWS, 200, seed=5, design="cvt", boundary=True)
+check("boundary design holds all 8 vertices, so the run is exactly N", len(gb["run_points"]) == 200,
+      len(gb["run_points"]))
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp) / "run"
+    root.mkdir()
+    gv = lhs.generate(ROWS, 6, seed=2, design="lhs")
+    gv_cfg = {**gv, "points": gv["run_points"]}
+    cfg = lhs.new_config(root, gv_cfg, water_channel=0, oil_channel=1,
+                         record={"duration_s": 0.05, "settle_s": 0.0, "fps": 30}, tracker={"name": "A"})
+    kinds = [p["kind"] for p in cfg["points"]]
+    check("config marks the first 8 as vertices", kinds == ["vertex"] * 8 + ["sample"] * 6, kinds)
+    check("config records n_vertices", cfg["lhs"]["n_vertices"] == 8 and cfg["lhs"]["n"] == 6, cfg["lhs"])
+    lhs.save_config(root, cfg)
+    head = (root / "lhs_points.csv").read_text().splitlines()
+    check("csv has a kind column", head[0].split(",")[1] == "kind" and head[1].split(",")[1] == "vertex", head[:2])
+    check("csv result columns still line up", head[0].split(",")[7] == "duration_s", head[0])
+    # The runner records vertices first even if the file lists them elsewhere.
+    cfg["points"] = cfg["points"][8:] + cfg["points"][:8]
+    for i, p in enumerate(cfg["points"]):
+        p["i"] = i
+    seen = []
+    runner = lhs.LhsRunner()
+
+    async def start_rec(folder):
+        folder.mkdir(parents=True)
+        return {"ok": True}
+
+    async def stop_rec():
+        return {"ok": True}
+    hooks = lhs.RunnerHooks(set_pressures=lambda a, b: seen.append((a, b)), read_pressures=lambda: (1.0, 2.0),
+                            reset_tracker=lambda: True, tracker_stats=FakeTracker().stats,
+                            start_recording=start_rec, stop_recording=stop_rec)
+
+    async def go():
+        runner.start(root, cfg, hooks)
+        await runner._task
+    asyncio.run(go())
+    check("vertices are recorded first", [list(x) for x in seen[:8]] == V, seen[:8])
+    check("then the sample", len(seen) == 14, len(seen))
+    first = cfg["points"][8]
+    check("a vertex's results.json says so",
+          json.loads((root / first["folder"] / "results.json").read_text())["kind"] == "vertex")
+    check("status counts vertices", runner.status()["vertices_done"] == 8 and runner.status()["vertices_total"] == 8)
+    # Old configs (no kind) still load, as samples.
+    for p in cfg["points"]:
+        p.pop("kind", None)
+    (root / "config.json").write_text(json.dumps(cfg))
+    _, old = lhs.load_config(root)
+    check("a config without kinds loads as samples", {p["kind"] for p in old["points"]} == {"sample"})
+
 # ── tracker: run stats and inverted polarity ──
 LENGTH, WIDTH = 200, 40
 

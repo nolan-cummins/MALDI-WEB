@@ -4,10 +4,12 @@ Maps the stable-dripping corridor of a pressure-driven T-junction (water main
 channel, oil injected at the junction) on the P_w x P_o plane:
 
 1. The operator measures the corridor by hand: 4 water pressures, each with the
-   lowest and highest oil pressure that still drips. That is 8 vertices.
-2. `generate()` fills the polygon they bound with N Latin Hypercube points.
+   lowest and highest oil pressure that still drips. That is 8 vertices. The
+   operator only judges each one yes/no ("a good vertex"); nothing is measured.
+2. `generate()` fills the polygon they bound with N sample points.
 3. `LhsRunner` visits every point: set both pumps, settle, reset the tracker,
-   record, and write a results.json beside the standard session files.
+   record, and write a results.json beside the standard session files. The 8
+   vertices come FIRST, so they are characterized like every other point.
 
 Everything a run needs is persisted in the chosen folder (config.json plus
 lhs_points.csv), and each point is marked done as it completes, so a run that
@@ -36,12 +38,15 @@ CONFIG_NAME = "config.json"
 POINTS_CSV = "lhs_points.csv"
 RESULTS_NAME = "results.json"
 N_ROWS = 4
+KIND_VERTEX, KIND_SAMPLE = "vertex", "sample"
+# Two coordinates (rounded to 0.01 mBar) this close are the same setpoint.
+SAME_POINT_MBAR = 0.011
 MAX_POINTS = 20_000
 METHOD = ("area-uniform LHS: P_w = A^-1(u * A_total) over the corridor's "
           "cumulative area, P_o = L(P_w) + v * (U(P_w) - L(P_w)); u, v "
           "stratified into N strata each")
 
-CSV_FIELDS = ["i", "P_w", "P_o", "done", "folder", "completed_at", "duration_s",
+CSV_FIELDS = ["i", "kind", "P_w", "P_o", "done", "folder", "completed_at", "duration_s",
               "droplet_count", "arrivals", "avg_size_px", "avg_velocity_px_s", "frequency_hz",
               "P_w_read", "P_o_read", "size_source", "avg_pair_size_px", "partial_discards",
               "frequency_method", "avg_size_um", "avg_velocity_um_s", "avg_pair_size_um",
@@ -90,6 +95,31 @@ def polygon(rows) -> list[list[float]]:
     lower = [[r["P_w"], r["P_o_low"]] for r in rows]
     upper = [[r["P_w"], r["P_o_high"]] for r in reversed(rows)]
     return lower + upper
+
+
+def vertex_points(rows) -> list[list[float]]:
+    """The 8 corridor vertices as setpoints, in the order they are recorded:
+    for each water pressure (ascending), the low oil pressure then the high."""
+    out = []
+    for r in validate_rows(rows):
+        out.append([round(r["P_w"], 2), round(r["P_o_low"], 2)])
+        out.append([round(r["P_w"], 2), round(r["P_o_high"], 2)])
+    return out
+
+
+def with_vertices(sample, rows) -> tuple[list[list[float]], int]:
+    """The run list: the 8 vertices first, then the sample.
+
+    A sample point that IS a vertex (the boundary design places one on every
+    vertex) is dropped from the sample, so no setpoint is recorded twice. The
+    sample's own order is kept (it is random on purpose). Returns
+    (points, number_of_vertices_at_the_front).
+    """
+    verts = vertex_points(rows)
+    rest = [[float(p[0]), float(p[1])] for p in sample
+            if not any(abs(p[0] - v[0]) < SAME_POINT_MBAR and abs(p[1] - v[1]) < SAME_POINT_MBAR
+                       for v in verts)]
+    return verts + rest, len(verts)
 
 
 def point_in_polygon(pt, poly) -> bool:
@@ -342,6 +372,11 @@ def generate(rows, n: int, seed: int | None = None, design: str = "cvt",
     keeping every point half a spacing inside it. Ignored when N is too small
     to leave any interior points.
 
+    The result also carries `run_points`: the 8 measured vertices followed by
+    these points (a point that lands on a vertex is not repeated), and
+    `n_vertices`. The vertices are recorded first and characterized like any
+    other point.
+
     Both map the unit square onto the corridor through its cumulative area
     rather than rejection-sampling the bounding box, so the result is exactly
     N points, all valid, and reproducible from the seed.
@@ -377,9 +412,13 @@ def generate(rows, n: int, seed: int | None = None, design: str = "cvt",
         pts = to_corridor(*_lhs_unit(rng, n))
         method = METHOD
     pts = np.round(pts, 2)
+    run, n_vertices = with_vertices(pts.tolist(), rows)
     return {"rows": rows, "polygon": poly, "seed": seed, "n": n,
             "design": design, "method": method, "boundary": with_boundary,
-            "points": pts.tolist(), **coverage(pts, rows)}
+            # `points` is the sampling design (exactly N); `run_points` is what
+            # is recorded: the vertices first, then the design.
+            "points": pts.tolist(), "run_points": run, "n_vertices": n_vertices,
+            **coverage(np.array(run), rows)}
 
 
 # ── Persistence ──────────────────────────────────────────────────────────
@@ -400,7 +439,8 @@ def new_config(root: Path, gen: dict, *, water_channel: int, oil_channel: int,
         "root": str(root),
         "pumps": {"water_channel": int(water_channel), "oil_channel": int(oil_channel)},
         "rows": gen["rows"], "polygon": gen["polygon"],
-        "lhs": {"n": gen["n"], "seed": gen["seed"],
+        "lhs": {"n": gen["n"], "n_vertices": int(gen.get("n_vertices") or 0),
+                "seed": gen["seed"],
                 "design": gen.get("design", "lhs"), "method": gen.get("method", METHOD),
                 "boundary": bool(gen.get("boundary", False)),
                 "nn_min_mbar": gen.get("nn_min_mbar"),
@@ -408,7 +448,8 @@ def new_config(root: Path, gen: dict, *, water_channel: int, oil_channel: int,
                 "gap_max_mbar": gen.get("gap_max_mbar")},
         "record": record, "tracker": tracker,
         "sessions": [],
-        "points": [{"i": i, "P_w": p[0], "P_o": p[1], "done": False,
+        "points": [{"i": i, "kind": KIND_VERTEX if i < int(gen.get("n_vertices") or 0)
+                    else KIND_SAMPLE, "P_w": p[0], "P_o": p[1], "done": False,
                     "folder": None, "completed_at": None, "results": None}
                    for i, p in enumerate(gen["points"])],
     }
@@ -426,9 +467,9 @@ def save_config(root: Path, cfg: dict) -> None:
         for p in cfg["points"]:
             res = p.get("results") or {}
             writer.writerow({
-                "i": p["i"], "P_w": p["P_w"], "P_o": p["P_o"], "done": int(bool(p["done"])),
+                "i": p["i"], "kind": p.get("kind") or KIND_SAMPLE, "P_w": p["P_w"], "P_o": p["P_o"], "done": int(bool(p["done"])),
                 "folder": p.get("folder") or "", "completed_at": p.get("completed_at") or "",
-                **{k: ("" if res.get(k) is None else res.get(k)) for k in CSV_FIELDS[6:]}})
+                **{k: ("" if res.get(k) is None else res.get(k)) for k in CSV_FIELDS[7:]}})
 
     atomic_write(root / POINTS_CSV, write_csv, newline="")
 
@@ -453,6 +494,7 @@ def load_config(path) -> tuple[Path, dict]:
     root = path.parent
     cfg["root"] = str(root)
     for p in cfg["points"]:
+        p.setdefault("kind", KIND_SAMPLE)      # configs from before vertices were recorded
         if p.get("done"):
             folder = p.get("folder")
             if not folder or not (root / folder / RESULTS_NAME).is_file():
@@ -526,7 +568,10 @@ class LhsRunner:
                 "index": self.current, "total": len(pts),
                 "done_count": sum(1 for p in pts if p.get("done")),
                 "done": [p["i"] for p in pts if p.get("done")],
-                "current": None if cur is None else {"i": cur["i"], "P_w": cur["P_w"], "P_o": cur["P_o"]},
+                "vertices_done": sum(1 for p in pts if p.get("done") and p.get("kind") == KIND_VERTEX),
+                "vertices_total": sum(1 for p in pts if p.get("kind") == KIND_VERTEX),
+                "current": None if cur is None else {"i": cur["i"], "P_w": cur["P_w"], "P_o": cur["P_o"],
+                                                     "kind": cur.get("kind") or KIND_SAMPLE},
                 "remaining_s": remaining, "error": self.error,
                 "last_result": self.last_result}
 
@@ -561,7 +606,10 @@ class LhsRunner:
         rec = cfg["record"]
         duration, settle = float(rec["duration_s"]), float(rec["settle_s"])
         try:
-            for p in cfg["points"]:
+            # The vertices go first, whatever order the file lists them in (a
+            # stable sort keeps every group's own, random, order).
+            order = sorted(cfg["points"], key=lambda q: q.get("kind") != KIND_VERTEX)
+            for p in order:
                 if p.get("done"):
                     continue
                 if self._stop.is_set():
@@ -591,7 +639,8 @@ class LhsRunner:
                 if stop_resp and stop_resp.get("ok") is False:
                     raise LhsError(f"recording failed at point {p['i']}: "
                                    f"{stop_resp.get('error') or 'unknown error'}")
-                results = {"i": p["i"], "P_w": pw, "P_o": po,
+                results = {"i": p["i"], "kind": p.get("kind") or KIND_SAMPLE,
+                           "P_w": pw, "P_o": po,
                            "duration_s": round(elapsed, 3),
                            "droplet_count": stats.get("droplet_count"),
                            "arrivals": stats.get("arrivals"),

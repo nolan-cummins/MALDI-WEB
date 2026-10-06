@@ -476,14 +476,14 @@
                 <input id="lhs-boundary" type="checkbox" checked /> Include boundary</label>
             </div>
             <div class="lhs-row">
-              <label for="lhs-n">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
+              <label for="lhs-n" title="Sample points inside the corridor. The 8 vertices are recorded first, in addition (a sample point that lands on a vertex is not repeated).">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
               <label for="lhs-seed">Seed</label><input id="lhs-seed" type="number" placeholder="random" />
               <button id="btn-lhs-generate" class="btn btn-sm" disabled title="Fill in all 12 vertex values first">Generate</button>
             </div>
             <span id="lhs-gen-info" class="subtle"></span>
             <canvas id="lhs-plot" width="380" height="300" aria-label="P_water vs P_oil sampling plot"></canvas>
             <div class="lhs-legend subtle">
-              <span><i class="dot dot-blue"></i>vertex</span>
+              <span title="The 8 corridor vertices are recorded first, like any other point"><i class="dot dot-blue"></i>vertex (first)</span>
               <span><i class="dot dot-red"></i>pending</span>
               <span><i class="dot dot-green"></i>recorded</span>
               <span><i class="dot dot-amber"></i>current</span>
