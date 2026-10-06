@@ -8,10 +8,6 @@ from .commands import CommandError, execute_hardware_command, validate_command, 
 from .logging_bus import log_event
 
 
-# Minimum spacing between two pressure orders to the same pump channel.
-PRESSURE_MIN_GAP_S = 0.05
-
-
 class ScriptError(Exception):
     """Raised on script execution error."""
 
@@ -35,7 +31,6 @@ class ScriptEngine:
         # queueing delay between the edge and the task being scheduled, which is
         # exactly the latency pred_wait exists to remove.
         self._trigger: float | None = None
-        self._last_pressure: dict[int, float] = {}
 
     def mark_trigger(self, at: float | None = None) -> None:
         """Start the step clock. Called by the edge handler, before run()."""
@@ -109,16 +104,6 @@ class ScriptEngine:
                 # fresh clock for the next iteration.
                 self.mark_trigger()
         else:
-            if name in ("set_pressure", "zero_pressure"):
-                # Back-to-back orders to ONE channel (set, a ~ms wait, set again)
-                # can outrun the controller, which then drops the later one: the
-                # pump stays at the first value. Space them out; other channels
-                # and other commands are not delayed.
-                ch = int(value["channel"])
-                gap = PRESSURE_MIN_GAP_S - (time.perf_counter() - self._last_pressure.get(ch, -1e9))
-                if gap > 0:
-                    await asyncio.sleep(gap)
-                self._last_pressure[ch] = time.perf_counter()
             execute_hardware_command({name: value}, self.pumps, self.stage)
             if name == "move_wait": await asyncio.sleep(0.15)
 

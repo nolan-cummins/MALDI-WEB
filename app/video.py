@@ -941,8 +941,6 @@ class VideoSaver:
         """
         if self.spool is None:
             return False
-        if source_frame is not None:
-            self._source_frames.append(int(source_frame))
         if self.transform is not None:
             try:
                 frame = self.transform(frame)
@@ -951,7 +949,14 @@ class VideoSaver:
                 # un-overlaid and record why, rather than dropping real data.
                 self.error = self.error or f"transform failed: {e}"
         ok = self.spool.put(frame)
-        if not ok:
+        if ok:
+            # Only a frame the spool accepted is in the video, so only it goes in
+            # the sidecar: video_frame k of the file is row k of frames.csv. A
+            # refused frame (disk cap, ring full) is counted in `dropped` and
+            # simply absent from both, which is how data.csv shows the gap.
+            if source_frame is not None:
+                self._source_frames.append(int(source_frame))
+        else:
             self.dropped += 1
         return ok
 

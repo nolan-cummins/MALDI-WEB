@@ -63,41 +63,28 @@ class FluigentController:
             print(f"[Fluigent] init error: {e}")
             self.initialized = False
 
-    # An order the controller rejects (an exception, or a non-zero return code)
-    # is retried a few times a few ms apart: two orders to one channel in quick
-    # succession are the case where the second can be refused while the first
-    # is still being processed.
-    SET_TRIES = 4
-    SET_RETRY_S = 0.015
-
     def set_pressure(self, idx: int, pressure: float) -> bool:
-        """Send a pressure order. True when the controller accepted it.
+        """Send ONE pressure order. True when the controller accepted it.
 
-        The setpoint is only recorded when it was accepted, so the UI and
-        `setpoints` never claim a pressure the hardware did not take. The SDK
-        reports problems as a return code or a warning (shown once per call
+        No retry and no delay: a script's timing must be exactly what it says.
+        The setpoint is only recorded when the order was accepted, so the UI
+        and `setpoints` never claim a pressure the hardware did not take. The
+        SDK reports problems as a return code or a warning (shown once per call
         site, so a repeat is invisible), neither of which used to reach the
         log; a failure is now logged with its reason.
         """
         if not self.initialized:
             return False
-        last = "unknown error"
-        for attempt in range(self.SET_TRIES):
-            try:
-                err = fgt_set_pressure(idx, pressure)
-                if err is None or int(err) == 0:
-                    self.setpoint_pressures[idx] = pressure
-                    if attempt:
-                        log_event("PUMPS", f"channel {idx + 1}: {pressure:g} mBar accepted on try {attempt + 1}",
-                                  level="WARN")
-                    return True
-                last = f"controller returned error {int(err)}"
-            except Exception as e:
-                last = str(e)
-            time.sleep(self.SET_RETRY_S)
-        log_event("PUMPS", f"channel {idx + 1}: pressure order {pressure:g} mBar FAILED after "
-                           f"{self.SET_TRIES} tries ({last}); the pump is still at "
-                           f"{self.setpoint_pressures[idx]:g} mBar", level="ERROR")
+        try:
+            err = fgt_set_pressure(idx, pressure)
+            if err is None or int(err) == 0:
+                self.setpoint_pressures[idx] = pressure
+                return True
+            why = f"the controller returned error {int(err)} ({err!r})"
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+        log_event("PUMPS", f"channel {idx + 1}: pressure order {pressure:g} mBar FAILED ({why}); "
+                           f"the pump is still at {self.setpoint_pressures[idx]:g} mBar", level="ERROR")
         return False
 
     def get_pressure(self, idx: int) -> float:
