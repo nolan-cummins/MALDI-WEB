@@ -163,10 +163,16 @@ def execute_hardware_command(command, pumps=None, stage=None):
         with state_lock:
             while len(state.pump_setpoints) <= channel: state.pump_setpoints.append(0.0)
             state.pump_setpoints[channel] = pressure
-        sent = False
+        sent, detail = False, "pump hardware unavailable; desired state only"
         if pumps is not None and channel < pumps.num_channels:
-            pumps.set_pressure(channel, pressure); sent = True
-        _emit_command(name, value, sent, "" if sent else "pump hardware unavailable; desired state only")
+            # set_pressure reports whether the controller took the order; a
+            # controller that predates that returns None, which counts as sent.
+            sent = pumps.set_pressure(channel, pressure) is not False
+            detail = "" if sent else "the pump REJECTED the order (see the PUMPS log); setpoint not applied"
+            if not sent:
+                with state_lock:
+                    state.last_error = f"Pump channel {channel + 1} rejected {pressure:g} mBar"
+        _emit_command(name, value, sent, detail)
     elif name == "zero_pressure":
         return execute_hardware_command({"set_pressure": {"channel": value["channel"], "pressure": 0}}, pumps, stage)
     elif name in ("move_abs", "move_wait"):
