@@ -2099,6 +2099,21 @@ class ChannelTracker:
             data["volume_nl"] = None if volume is None else round(volume, 6)
         return data
 
+    def live_state(self) -> dict:
+        """The few numbers a program polling this tracker needs, without the
+        history/profile payload `telemetry()` builds: whether the gate is
+        active (which already honours `inverted`), the droplet count, and the
+        last counted droplet's width and volume."""
+        width_px = self._width if self.type == "array" else None
+        volume = None
+        if self.type == "array":
+            volume = droplet_volume_nl(self._width, self.channel_width_px(),
+                                       self.um_per_px, self.depth_um)
+        return {"active": bool(self._prev_active), "count": self._count,
+                "width_px": None if width_px is None else float(width_px),
+                "volume_nl": None if volume is None else float(volume),
+                "um_per_px": _positive(self.um_per_px), "enabled": self.enabled}
+
     def as_dict(self):
         data = {"name": self.name, "type": self.type, "enabled": self.enabled,
                 "actions": [{"target": a.target, "command": a.command, "params": a.params,

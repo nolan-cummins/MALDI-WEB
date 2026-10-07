@@ -56,6 +56,8 @@ def main():
     with sync_playwright() as pw:
         b = pw.chromium.launch(args=["--no-sandbox"])
         page = b.new_page(viewport={"width": 1500, "height": 1100})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         errors: list[str] = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(BASE + "/", wait_until="networkidle")

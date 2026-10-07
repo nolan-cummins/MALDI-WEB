@@ -1249,6 +1249,7 @@ function scheduleCameraInfoRefresh() {
       await api("PUT", `/api/scripts/${name}`, { commands });
       setMsg(els.scriptMsg, "Saved", "ok");
       loadScripts();
+      depoRefreshScripts();
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
   });
 
@@ -1677,6 +1678,7 @@ function scheduleCameraInfoRefresh() {
       const sd = await api("GET", "/api/scripts");
       $("trk-script").innerHTML = sd.scripts.map(s => `<option>${s.name}</option>`).join("");
       lhsRefreshTrackers();
+      depoRefreshTrackers();
       redrawCanvas();
     } catch (e) { console.warn(e); }
   }
@@ -4456,11 +4458,24 @@ $("btn-tracker-save").addEventListener("click", async () => {
   });
 
   // collapsible sections: wrap each mini-pane fieldset in <details>
+  // Every section starts closed; the operator opens what they need, and that
+  // is remembered for the browser session (sessionStorage), keyed by pane and
+  // title so a tab switch or reload keeps them as left.
+  const SECTION_KEY = "maldi.sections";
+  const sectionsOpen = (() => {
+    try { return JSON.parse(sessionStorage.getItem(SECTION_KEY) || "{}") || {}; }
+    catch (e) { return {}; }
+  })();
   document.querySelectorAll(".mini-pane fieldset.groupbox").forEach(fs => {
     const d = document.createElement("details");
     d.className = "collapsible";
-    d.open = true;
     const legend = fs.querySelector("legend");
+    const sectionKey = `${fs.closest(".mini-pane")?.dataset.pane || ""}/${legend ? legend.textContent.trim() : "Section"}`;
+    d.open = sectionsOpen[sectionKey] === true;
+    d.addEventListener("toggle", () => {
+      sectionsOpen[sectionKey] = d.open;
+      try { sessionStorage.setItem(SECTION_KEY, JSON.stringify(sectionsOpen)); } catch (e) { /* per-session convenience */ }
+    });
     const s = document.createElement("summary");
     const span = document.createElement("span");
     span.className = "collapsible-title";
@@ -4902,6 +4917,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     document.querySelector('.mini-tab[data-pane="oneoffs"]')
       ?.addEventListener("click", () => requestAnimationFrame(() => { lhsDraw(); lhsPoll(); }));
     window.addEventListener("resize", lhsDraw);
+    $("lhs-box").closest("details")?.addEventListener("toggle", () => requestAnimationFrame(lhsDraw));
     lhsRefreshTrackers();
     lhsUpdateButtons(); lhsDraw();
     // Re-attach to a run that was started before this page loaded.
@@ -4910,6 +4926,251 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (s.running) { lhs.running = true; await lhsPoll(); }
     } catch (e) {}
     setInterval(lhsPoll, 1000);
+  }
+
+
+  // ── One-Offs: On-Demand Deposition (manual) ──────────────
+  // Five buttons that each run a script the operator wrote, two trackers for
+  // feedback, and an optional loop (app/oneoffs/deposition.py) that chains
+  // them. The loop runs on the server; this only starts, stops and displays it.
+  var depoReady = false;   // var: loadScripts/loadTrackers may call in before init
+  const DEPO_KEY = "maldi.depo";
+  const DEPO_STAGES = ["check", "generate", "push", "move"];
+  const DEPO_NUMBERS = { debounce_ms: "depo-debounce", settle_generate_ms: "depo-settle-gen",
+    settle_push_ms: "depo-settle-push", max_pushes: "depo-max-pushes", timeout_s: "depo-timeout" };
+  const depo = { slotActive: null, slotSince: 0, running: false, scriptRunning: false, status: null,
+    scripts: [], droplets: [], lastCount: null, dropName: null, tip: { raw: null, since: 0, shown: null } };
+
+  function depoSlotRows() { return Array.from(document.querySelectorAll("#depo-box .depo-slot")); }
+  function depoSelects() { return [...depoSlotRows().map(r => r.querySelector("select")), $("depo-droplet"), $("depo-tip")]; }
+
+  // `forSave` reads what the operator chose even if that script or tracker is
+  // not in the list right now; the server gets only what exists.
+  function depoSettings(forSave) {
+    const pick = (sel) => (forSave ? (sel.dataset.want || "") : sel.value);
+    const scripts = {};
+    for (const r of depoSlotRows()) scripts[r.dataset.slot] = pick(r.querySelector("select"));
+    const out = { scripts, trackers: { droplet: pick($("depo-droplet")), tip: pick($("depo-tip")) },
+                  invert: $("depo-invert").checked };
+    for (const [k, id] of Object.entries(DEPO_NUMBERS)) if ($(id).value !== "") out[k] = +$(id).value;
+    return out;
+  }
+
+  function depoPersist() {
+    try { localStorage.setItem(DEPO_KEY, JSON.stringify(depoSettings(true))); } catch (e) { /* per-viewer */ }
+  }
+
+  function depoFill(sel, names, blank) {
+    const want = sel.dataset.want || "";
+    sel.replaceChildren(new Option(blank, ""), ...names.map(n => new Option(n, n)));
+    sel.value = names.includes(want) ? want : "";
+  }
+
+  function depoRefreshTrackers() {
+    if (!depoReady) return;
+    depoFill($("depo-droplet"), trackersCache.filter(t => t.type === "array").map(t => t.name), "None");
+    depoFill($("depo-tip"), trackersCache.filter(t => t.type !== "array").map(t => t.name), "None");
+  }
+
+  async function depoRefreshScripts() {
+    if (!depoReady) return;
+    try {
+      depo.scripts = (await api("GET", "/api/scripts")).scripts.map(s => s.name);
+    } catch (e) { return; }
+    for (const r of depoSlotRows()) depoFill(r.querySelector("select"), depo.scripts, "Choose script…");
+  }
+
+  function depoApply(cfg) {
+    const sc = cfg.scripts || {}, tr = cfg.trackers || {};
+    for (const r of depoSlotRows()) r.querySelector("select").dataset.want = sc[r.dataset.slot] || "";
+    $("depo-droplet").dataset.want = tr.droplet || "";
+    $("depo-tip").dataset.want = tr.tip || "";
+    $("depo-invert").checked = !!cfg.invert;
+    for (const [k, id] of Object.entries(DEPO_NUMBERS)) if (cfg[k] != null) $(id).value = cfg[k];
+    depoRefreshTrackers();
+    for (const r of depoSlotRows()) depoFill(r.querySelector("select"), depo.scripts, "Choose script…");
+    depoPersist();
+  }
+
+  // The tip badge is debounced here the same way the loop debounces it, so
+  // what the operator sees is what the loop acts on.
+  function depoTipTick() {
+    const badge = $("depo-tip-badge");
+    const t = trackersCache.find(x => x.name === $("depo-tip").value);
+    if (!t || typeof t.active !== "boolean") {
+      badge.textContent = "–"; badge.className = "depo-badge"; depo.tip.shown = null; return;
+    }
+    const raw = t.active !== $("depo-invert").checked ? "water" : "oil";
+    const now = performance.now();
+    if (raw !== depo.tip.raw) { depo.tip.raw = raw; depo.tip.since = now; }
+    if (depo.tip.shown == null || now - depo.tip.since >= (+$("depo-debounce").value || 0)) depo.tip.shown = raw;
+    badge.textContent = depo.tip.shown.toUpperCase();
+    badge.className = "depo-badge " + depo.tip.shown;
+  }
+
+  function depoFmtSize(d) {
+    if (d.width_px == null) return "–";
+    return d.um_per_px ? `${(d.width_px * d.um_per_px).toFixed(1)} µm` : `${d.width_px.toFixed(1)} px`;
+  }
+  function depoFmtVol(v) { return v == null ? "–" : `${v.toFixed(3)} nL`; }
+
+  function depoDropletTick() {
+    const t = trackersCache.find(x => x.name === $("depo-droplet").value);
+    if (!t) {
+      depo.lastCount = null; depo.droplets = [];
+      for (const id of ["depo-size", "depo-volume", "depo-count"]) $(id).textContent = "–";
+      $("depo-size-mean").textContent = $("depo-volume-mean").textContent = "";
+      return;
+    }
+    if (depo.dropName !== t.name || depo.lastCount == null || t.count < depo.lastCount) {
+      depo.dropName = t.name; depo.lastCount = t.count; depo.droplets = [];
+    }
+    if (t.count > depo.lastCount) {
+      depo.lastCount = t.count;
+      depo.droplets.push({ width_px: t.width_px, um_per_px: t.um_per_px, volume_nl: t.volume_nl });
+      if (depo.droplets.length > 5) depo.droplets.shift();
+    }
+    $("depo-count").textContent = String(t.count ?? "–");
+    const last = depo.droplets[depo.droplets.length - 1];
+    if (!last) { $("depo-size").textContent = $("depo-volume").textContent = "–";
+                 $("depo-size-mean").textContent = $("depo-volume-mean").textContent = ""; return; }
+    const mean = (f) => {
+      const v = depo.droplets.map(f).filter(x => x != null);
+      return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+    };
+    $("depo-size").textContent = depoFmtSize(last);
+    $("depo-volume").textContent = depoFmtVol(last.volume_nl);
+    const w = mean(d => d.width_px), v = mean(d => d.volume_nl);
+    $("depo-size-mean").textContent = w == null ? "" : `mean ${depoFmtSize({ width_px: w, um_per_px: last.um_per_px })}`;
+    $("depo-volume-mean").textContent = v == null ? "" : `mean ${depoFmtVol(v)}`;
+  }
+
+  function depoRender(s) {
+    depo.running = !!s.running; depo.scriptRunning = !!s.script_running;
+    if (depo.slotActive && !s.script_running && performance.now() - depo.slotSince > 400) depo.slotActive = null;
+    const locked = depo.running;
+    for (const r of depoSlotRows()) {
+      const btn = r.querySelector("button"), active = depo.slotActive === r.dataset.slot;
+      btn.textContent = active ? "Stop" : btn.dataset.label;
+      btn.classList.toggle("depo-active", active);
+      btn.disabled = !active && (depo.running || depo.scriptRunning);
+      r.querySelector("select").disabled = locked;
+    }
+    const loopBtn = $("btn-depo-loop");
+    loopBtn.textContent = depo.running ? "Stop loop" : loopBtn.dataset.label;
+    loopBtn.classList.toggle("depo-active", depo.running);
+    loopBtn.classList.toggle("btn-go", !depo.running);
+    loopBtn.disabled = !depo.running && depo.scriptRunning;
+    for (const id of ["depo-droplet", "depo-tip", "depo-invert", ...Object.values(DEPO_NUMBERS),
+                      "btn-depo-save", "btn-depo-load"]) $(id).disabled = locked;
+
+    const at = DEPO_STAGES.indexOf(s.stage);
+    document.querySelectorAll("#depo-flow li").forEach((li) => {
+      const i = DEPO_STAGES.indexOf(li.dataset.stage);
+      li.classList.toggle("on", s.running && i === at);
+      li.classList.toggle("done", s.running && at >= 0 && i < at);
+    });
+    $("depo-pushes").textContent = s.running && s.pushes ? `×${s.pushes}` : "";
+    const ph = $("depo-phase");
+    ph.textContent = s.running && s.phase ? s.phase.toUpperCase() : "";
+    ph.className = "depo-badge depo-badge-sm" + (s.running && s.phase ? " " + s.phase : "");
+    $("depo-cycle").textContent = s.running || s.cycle ? `cycle ${s.cycle}${s.running ? " in progress" : " done"}` : "";
+    if (s.error) setMsg($("depo-status"), s.error, "err");
+    else setMsg($("depo-status"), s.running ? `Loop: ${s.stage || "…"}` : "", s.running ? "ok" : "");
+
+    $("depo-history").replaceChildren(...(s.history || []).slice().reverse().map((h) => {
+      const tr = document.createElement("tr");
+      const d = h.droplet;
+      for (const text of [h.cycle, h.phase, h.pushes, d ? depoFmtSize({ width_px: d.width_px, um_per_px: d.width_px ? d.width_um / d.width_px : null }) : "–",
+                          d ? depoFmtVol(d.volume_nl) : "–"]) {
+        const td = document.createElement("td"); td.textContent = String(text); tr.appendChild(td);
+      }
+      return tr;
+    }));
+  }
+
+  async function depoPoll() {
+    const visible = document.querySelector('.mini-pane[data-pane="oneoffs"]')?.classList.contains("active");
+    if (!visible && !depo.slotActive && !depo.running) return;
+    try {
+      depo.status = await api("GET", "/api/oneoffs/deposition/status");
+      depoRender(depo.status);
+    } catch (e) { /* server restarting */ }
+  }
+
+  async function depoInit() {
+    if (!$("depo-box")) return;
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(DEPO_KEY) || "null"); } catch (e) { /* none */ }
+    depoReady = true;
+    if (saved) depoApply(saved);
+    await depoRefreshScripts();
+    depoRefreshTrackers();
+
+    for (const sel of depoSelects()) sel.addEventListener("change", () => { sel.dataset.want = sel.value; depoPersist(); });
+    for (const id of ["depo-invert", ...Object.values(DEPO_NUMBERS)]) $(id).addEventListener("change", depoPersist);
+
+    for (const r of depoSlotRows()) {
+      r.querySelector("button").addEventListener("click", async () => {
+        const slot = r.dataset.slot, name = r.querySelector("select").value;
+        try {
+          if (depo.slotActive === slot) {
+            await api("POST", "/api/scripts/stop");
+          } else {
+            if (!name) { toast("Choose a script for this button first", "err"); return; }
+            depo.slotActive = slot; depo.slotSince = performance.now();
+            await api("POST", `/api/scripts/${encodeURIComponent(name)}/run`);
+          }
+        } catch (e) { depo.slotActive = null; toast(e.message, "err"); }
+        depoPoll();
+      });
+    }
+
+    $("btn-depo-loop").addEventListener("click", async () => {
+      try {
+        if (depo.running) await api("POST", "/api/oneoffs/deposition/stop");
+        else await api("POST", "/api/oneoffs/deposition/start", depoSettings(false));
+      } catch (e) { toast(`Loop: ${e.message}`, "err"); }
+      depoPoll();
+    });
+
+    // Both dialogs open in the recording folder; Save lets the operator type
+    // the config's name there.
+    const startDir = () => $("rec-dir")?.value.trim() || "";
+    async function chooseFile(kind) {
+      try { return (await api("POST", `/api/oneoffs/pick-${kind}`, { start: startDir() })).path; }
+      catch (e) {
+        toast(`${e.message}`, "err");
+        return window.prompt("Config file (full path):", startDir() ? startDir() + "/" : "") || "";
+      }
+    }
+    $("btn-depo-save").addEventListener("click", async () => {
+      const path = await chooseFile("save");
+      if (!path) return;
+      try {
+        const r = await api("POST", "/api/oneoffs/deposition/save", { path, config: depoSettings(true) });
+        toast(`Saved ${r.path}`, "ok");
+      } catch (e) { toast(`Save: ${e.message}`, "err"); }
+    });
+    $("btn-depo-load").addEventListener("click", async () => {
+      const path = await chooseFile("file");
+      if (!path) return;
+      try {
+        const r = await api("POST", "/api/oneoffs/deposition/load", { path });
+        depoApply(r.config);
+        toast(r.notes.length ? `Loaded; ${r.notes.join("; ")}` : "Loaded", r.notes.length ? "err" : "ok");
+      } catch (e) { toast(`Load: ${e.message}`, "err"); }
+    });
+
+    document.querySelector('.mini-tab[data-pane="oneoffs"]')
+      ?.addEventListener("click", () => { depoRefreshScripts(); depoRefreshTrackers(); depoPoll(); });
+    setInterval(depoPoll, 500);
+    setInterval(() => {
+      if (document.querySelector('.mini-pane[data-pane="oneoffs"]')?.classList.contains("active")) {
+        depoTipTick(); depoDropletTick();
+      }
+    }, 100);
+    depoPoll();
   }
 
   window.PaneSettings.init({
@@ -4938,6 +5199,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   loadTrackers();
   loadEncoderInfo();
   lhsInit();
+  depoInit();
   connect();
   connectTrackers();
   setupConsole();

@@ -1021,6 +1021,33 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .lhs-buttons { display: flex; gap: 8px; margin-top: 8px; }
 #lhs-gen-info { display: block; font-size: 0.8rem; min-height: 1em; }
 
+/* ── One-Offs: On-Demand Deposition ── */
+.depo-slots { display: grid; gap: 6px; margin: 8px 0; }
+.depo-slot { display: grid; grid-template-columns: 11em 1fr; gap: 8px; align-items: center; }
+.depo-slot select { min-width: 0; }
+.btn.depo-active, .btn.depo-active:disabled { background: #444; border-color: #777; color: #ddd; opacity: 1; }
+.depo-live { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; align-items: center; margin: 6px 0; }
+.depo-live .readout-table { grid-column: 1 / -1; }
+.depo-badge { min-width: 5.5em; text-align: center; padding: 6px 10px; border-radius: 4px; font-weight: 600;
+  letter-spacing: .05em; background: #222; border: 1px solid #444; color: #aaa; }
+.depo-badge-sm { min-width: 0; padding: 2px 8px; font-size: 0.8rem; }
+.depo-badge-sm:empty { display: none; }
+.depo-badge.water { background: #12324a; border-color: #3d8bff; color: #bfe0ff; }
+.depo-badge.oil { background: #3d2e0a; border-color: #ffb000; color: #ffe2a0; }
+.depo-timing { display: grid; grid-template-columns: repeat(auto-fit, minmax(9em, 1fr)); gap: 6px 10px; margin: 8px 0; }
+.depo-timing label { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; color: #bbb; }
+.depo-timing input { min-width: 0; width: 100%; }
+.depo-flow { display: flex; flex-wrap: nowrap; gap: 0; list-style: none; padding: 0; margin: 10px 0 6px; overflow-x: auto; }
+.depo-flow li { position: relative; flex: 1 1 0; min-width: 5em; text-align: center; font-size: 0.78rem;
+  padding: 8px 10px; background: #1b1b1b; border: 1px solid #3a3a3a; color: #888; margin-right: 14px; border-radius: 4px; }
+.depo-flow li:not(:last-child)::after { content: "\25B6"; position: absolute; right: -13px; top: 50%;
+  transform: translateY(-50%); font-size: 0.7rem; color: #666; }
+.depo-flow li.done { color: #7a7; border-color: #2d5a2d; }
+.depo-flow li.on { background: #3a2c00; border-color: #ffb000; color: #ffe2a0; font-weight: 600; }
+.depo-loopstat { display: flex; align-items: center; gap: 10px; min-height: 1.6em; }
+.depo-history { margin-top: 8px; }
+.depo-history th, .depo-history td { text-align: left; }
+
 /* Array tracker run readout: label | value | unit. The unit cell holds a
    dropdown where the quantity can be shown in more than one unit. */
 .readout-table { border-collapse: collapse; width: 100%; font-size: 12px; margin: 4px 0; }

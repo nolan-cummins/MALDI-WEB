@@ -202,3 +202,73 @@ Points are recorded in a shuffled order, whichever design generated them.
 ```bash
 python3 tools/oneoffs_lhs_check.py    # sampling, config round-trip, stop/resume, run stats
 ```
+
+## On-Demand Deposition (manual)
+
+Deposits alternating water and oil droplets onto a slide. The operator writes
+the moves, pressures and waits as ordinary scripts; this one-off gives them
+five buttons, two trackers for feedback, and an optional loop that chains the
+scripts so the scheme can be tested before it is automated.
+
+### Buttons
+
+Push water, Push oil, Generate droplet, Move stage (water), Move stage (oil).
+Each has a dropdown of every saved script and simply runs the chosen one. A
+button turns into **Stop** (greyed) while its script runs; pressing it again
+stops the script. Scripts run one at a time, so the other buttons are disabled
+meanwhile.
+
+*Push water* is the line straight to the emitter, so it pushes whatever is
+there, oil or water, out. *Generate droplet* acts on the oil channel and the
+water together; that is more than one pulse, which is why it is a script.
+
+### Trackers and readout
+
+- **Droplet (array)**: an array tracker at the T-junction. The panel shows the
+  last droplet's size (µm when the objective is calibrated, else px), its volume
+  (nL, from the tracker's channel depth, so it needs the depth set) and the mean
+  of the last five.
+- **Tip (line)**: a line tracker at the emitter tip. Light reads as **water**
+  and dark as **oil**; *Invert* swaps them. The reading must hold for the
+  **debounce** before the badge (or the loop) believes it.
+
+### Loop
+
+One button starts and stops it. Every cycle reads the tip first, so it works
+from either state:
+
+| Stage | Does |
+|---|---|
+| Check tip | Reads what is at the emitter now (`S0`: water or oil) |
+| Generate droplet | Runs the Generate script, waits *settle after generate*, then reads the droplet size and volume |
+| Push water | While the tip still reads `S0`: runs Push water, waits *settle after push*, reads again |
+| Move stage | `S0` water: Move stage (oil). `S0` oil: Move stage (water) |
+
+The next cycle reads the opposite state, so deposits alternate. The strip
+highlights the current stage. The loop stops with a message when the tip has not
+flipped after **max pushes** or **timeout**, or when a stage has no script
+chosen. Pressing the button stops it at any moment, including mid-script;
+pressures are left where they are.
+
+| Setting | Default |
+|---|---|
+| Debounce (ms) | 100 |
+| Settle after generate (ms) | 500 |
+| Settle after push (ms) | 300 |
+| Max pushes | 10 |
+| Timeout (s) | 60 |
+
+### Save / Load
+
+**Save** opens a file dialog in the recording folder; type the config's name
+there. **Load** opens one too. The `.json` holds the five script choices, both
+trackers, the invert toggle and the timings. A script or tracker that no longer
+exists is left empty on load, with a note. The working copy is also kept in the
+browser, so the page comes back as left.
+
+### Checks
+
+```bash
+python3 tools/oneoffs_deposition_check.py          # the loop, offline (fake scripts, trackers, clock)
+python3 tools/oneoffs_deposition_browser_check.py  # the pane, against a running server
+```

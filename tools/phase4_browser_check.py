@@ -57,6 +57,8 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(args=["--no-sandbox"])
         page = browser.new_page(viewport={"width": 1500, "height": 950})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("request", lambda r: (
             posts.__setitem__("set", posts["set"] + 1)

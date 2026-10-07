@@ -510,6 +510,70 @@
               <button id="btn-lhs-stop" class="btn btn-stop" disabled>Stop</button>
             </div>
           </fieldset>
+
+          <fieldset class="groupbox" id="depo-box">
+            <legend>On-Demand Deposition (manual)</legend>
+            <p class="hint subtle">Each button runs the script chosen beside it. Generate a droplet, push water until the tip tracker flips, move the stage, repeat; or let the loop do that.</p>
+            <div class="depo-slots">
+            <div class="depo-slot" data-slot="push_water">
+              <button class="btn depo-run" data-label="Push water">Push water</button>
+              <select class="depo-script" aria-label="Script for Push water"></select>
+            </div>
+            <div class="depo-slot" data-slot="push_oil">
+              <button class="btn depo-run" data-label="Push oil">Push oil</button>
+              <select class="depo-script" aria-label="Script for Push oil"></select>
+            </div>
+            <div class="depo-slot" data-slot="generate">
+              <button class="btn depo-run" data-label="Generate droplet">Generate droplet</button>
+              <select class="depo-script" aria-label="Script for Generate droplet"></select>
+            </div>
+            <div class="depo-slot" data-slot="move_water">
+              <button class="btn depo-run" data-label="Move stage (water)">Move stage (water)</button>
+              <select class="depo-script" aria-label="Script for Move stage (water)"></select>
+            </div>
+            <div class="depo-slot" data-slot="move_oil">
+              <button class="btn depo-run" data-label="Move stage (oil)">Move stage (oil)</button>
+              <select class="depo-script" aria-label="Script for Move stage (oil)"></select>
+            </div>
+            </div>
+            <div class="lhs-row">
+              <label for="depo-droplet" title="Array tracker placed at the T-junction injection point">Droplet (array)</label><select id="depo-droplet"></select>
+              <label for="depo-tip" title="Line tracker placed at the emitter tip">Tip (line)</label><select id="depo-tip"></select>
+            </div>
+            <div class="depo-live">
+              <div id="depo-tip-badge" class="depo-badge" title="What is at the emitter tip now">&ndash;</div>
+              <label class="lhs-check" title="Swap what light and dark mean. Default: light is water, dark is oil."><input id="depo-invert" type="checkbox" /> Invert (light = oil)</label>
+              <table class="readout-table depo-readout">
+                <tr><th>Droplet size</th><td id="depo-size">&ndash;</td><td id="depo-size-mean" class="subtle"></td></tr>
+                <tr><th>Volume</th><td id="depo-volume">&ndash;</td><td id="depo-volume-mean" class="subtle"></td></tr>
+                <tr><th>Droplets</th><td id="depo-count">&ndash;</td><td class="subtle">mean of last 5 at right</td></tr>
+              </table>
+            </div>
+            <div class="depo-timing">
+              <label title="The tip must read the same for this long before it is believed. Lower is quicker; higher ignores flicker.">Debounce (ms)<input id="depo-debounce" type="number" min="0" step="any" value="100" /></label>
+              <label title="Extra wait after the Generate script ends, before the droplet is measured and the tip is checked.">Settle after generate (ms)<input id="depo-settle-gen" type="number" min="0" step="any" value="500" /></label>
+              <label title="Extra wait after each Push water script, before the tip is checked again.">Settle after push (ms)<input id="depo-settle-push" type="number" min="0" step="any" value="300" /></label>
+              <label title="The loop stops with an error after this many pushes with no change at the tip.">Max pushes<input id="depo-max-pushes" type="number" min="1" step="1" value="10" /></label>
+              <label title="Time allowed for pushing in one cycle.">Timeout (s)<input id="depo-timeout" type="number" min="1" step="any" value="60" /></label>
+            </div>
+            <ol id="depo-flow" class="depo-flow" aria-label="Loop stage">
+              <li data-stage="check">Check tip</li>
+              <li data-stage="generate">Generate droplet</li>
+              <li data-stage="push">Push water <span id="depo-pushes"></span></li>
+              <li data-stage="move">Move stage</li>
+            </ol>
+            <div class="depo-loopstat">
+              <span id="depo-phase" class="depo-badge depo-badge-sm" title="What the tip read at the start of this cycle"></span>
+              <span id="depo-cycle" class="subtle"></span>
+            </div>
+            <span id="depo-status" class="msg"></span>
+            <div class="lhs-buttons">
+              <button id="btn-depo-loop" class="btn btn-go" data-label="Start loop">Start loop</button>
+              <button id="btn-depo-save" class="btn" title="Save every setting here to a .json file, opened in the recording folder">Save</button>
+              <button id="btn-depo-load" class="btn" title="Load settings from a saved .json file">Load</button>
+            </div>
+            <table class="readout-table depo-history"><thead><tr><th>#</th><th>Phase</th><th>Pushes</th><th>Size</th><th>Volume</th></tr></thead><tbody id="depo-history"></tbody></table>
+          </fieldset>
           </div><!-- /oneoffs pane -->
 
           <div class="mini-pane" data-pane="stage">

@@ -1320,11 +1320,19 @@ async def run_script(name: str):
     except Exception as e:
         raise HTTPException(400, str(e))
     async def _run():
+        global _current_script
+        if _script_engine.running:
+            with state_lock:
+                state.last_error = "Script already running"
+            return
+        _current_script = name
         try:
             await _script_engine.run(commands)
         except ScriptError as e:
             with state_lock:
                 state.last_error = str(e)
+        finally:
+            _current_script = None
     task = asyncio.create_task(_run())
     if not hasattr(app, "_bg_tasks"):
         app._bg_tasks = set()
@@ -2304,10 +2312,14 @@ def _pick_path(kind: str, initial: str = "") -> str:
             start = initial if initial and Path(initial).is_dir() else None
             return filedialog.askdirectory(parent=root, title="Select output folder",
                                            initialdir=start, mustexist=False) or ""
+        start = initial if initial and Path(initial).is_dir() else None
+        if kind == "save":
+            return filedialog.asksaveasfilename(
+                parent=root, title="Save config", initialdir=start,
+                defaultextension=".json", filetypes=[("JSON", "*.json")]) or ""
         return filedialog.askopenfilename(
-            parent=root, title="Load characterization config",
-            filetypes=[("Characterization config", "config.json"), ("JSON", "*.json"),
-                       ("All files", "*.*")]) or ""
+            parent=root, title="Load config", initialdir=start,
+            filetypes=[("Config", "*.json"), ("All files", "*.*")]) or ""
     finally:
         root.destroy()
 
@@ -2333,8 +2345,100 @@ async def pick_dir(data: dict | None = None):
 
 
 @app.post("/api/oneoffs/pick-file")
-async def oneoffs_pick_file():
-    return await _pick("file")
+async def oneoffs_pick_file(data: dict | None = None):
+    """Native open dialog, opened at `start` when it exists."""
+    return await _pick("file", str((data or {}).get("start") or "").strip())
+
+
+@app.post("/api/oneoffs/pick-save")
+async def oneoffs_pick_save(data: dict | None = None):
+    """Native save dialog (the operator types the name), opened at `start`."""
+    return await _pick("save", str((data or {}).get("start") or "").strip())
+
+
+# ── On-Demand Deposition (manual) ───────────────────────────────
+from .oneoffs import deposition as depo
+
+_current_script: str | None = None   # the script a button or the loop started
+
+
+async def _run_named_script(name: str) -> None:
+    """Run a saved script and wait for it to end. The loop's way of calling
+    what POST /api/scripts/{name}/run starts and forgets."""
+    global _current_script
+    if not _script_engine:
+        raise depo.DepositionError("Script engine not initialized")
+    try:
+        commands = await asyncio.to_thread(load_script, SCRIPTS_DIR, name)
+    except FileNotFoundError:
+        raise depo.DepositionError(f"Script '{name}' not found")
+    _current_script = name
+    try:
+        await _script_engine.run(commands)
+    except ScriptError as exc:
+        raise depo.DepositionError(f"Script '{name}': {exc}")
+    finally:
+        _current_script = None
+
+
+def _tracker_live(name: str) -> dict | None:
+    tracker = _tracker_engine.get_tracker(name) if name else None
+    return None if tracker is None else tracker.live_state()
+
+
+def _depo_log(message: str) -> None:
+    log_event("DEPOSITION", message)
+
+
+_deposition = depo.DepositionRunner(
+    _run_named_script, _tracker_live,
+    stop_script=lambda: _script_engine.stop() if _script_engine else None,
+    log=_depo_log)
+
+
+@app.post("/api/oneoffs/deposition/start")
+async def deposition_start(data: dict):
+    if _script_engine and _script_engine.running:
+        raise HTTPException(409, "A script is running; stop it first")
+    try:
+        _deposition.start(data)
+    except depo.DepositionError as exc:
+        raise HTTPException(400, str(exc))
+    _depo_log("Started")
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/deposition/stop")
+async def deposition_stop():
+    await _deposition.stop()
+    return {"ok": True}
+
+
+@app.get("/api/oneoffs/deposition/status")
+async def deposition_status():
+    return {**_deposition.status(),
+            "script": _current_script,
+            "script_running": bool(_script_engine and _script_engine.running)}
+
+
+@app.post("/api/oneoffs/deposition/save")
+async def deposition_save(data: dict):
+    try:
+        return await asyncio.to_thread(depo.save_config, str(data.get("path") or ""),
+                                       data.get("config"))
+    except (depo.DepositionError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/oneoffs/deposition/load")
+async def deposition_load(data: dict):
+    try:
+        cfg = await asyncio.to_thread(depo.load_config, str(data.get("path") or ""))
+    except depo.DepositionError as exc:
+        raise HTTPException(400, str(exc))
+    scripts = {s["name"] for s in await asyncio.to_thread(list_scripts, SCRIPTS_DIR)}
+    cfg, notes = depo.drop_missing(cfg, scripts, set(_tracker_engine.trackers))
+    return {"config": cfg, "notes": notes}
 
 
 @app.post("/api/oneoffs/lhs/generate")

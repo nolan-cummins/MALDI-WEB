@@ -74,6 +74,8 @@ def main():
 
         # ── 1. the caret ──
         page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         page.goto(BASE, wait_until="domcontentloaded")
@@ -97,6 +99,8 @@ def main():
 
         # ── 2. histogram highlight is below the line ──
         page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(BASE, wait_until="domcontentloaded")
         page.click('.mini-tab[data-pane="trackers"]')
@@ -228,6 +232,8 @@ def main():
         page.close()
         # ── 5, 6, 7. layout + placeholder ──
         page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(BASE, wait_until="domcontentloaded")
         page.click('.mini-tab[data-pane="camera"]')

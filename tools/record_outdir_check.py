@@ -109,6 +109,8 @@ try:
     with sync_playwright() as pw:
         br = pw.chromium.launch()
         pg = br.new_page(viewport={"width": 1500, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        pg.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         pg.on("pageerror", lambda e: errors.append(str(e)))
         pg.goto(BASE, wait_until="load", timeout=20000)
         pg.wait_for_timeout(1500)
