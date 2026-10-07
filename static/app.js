@@ -1703,6 +1703,11 @@ function scheduleCameraInfoRefresh() {
         const item = event.target.closest(".pane-item[data-name]");
         if (item) openTracker(item.dataset.name);
       };
+      // The Run-script list first, with an explicit "None": a select with no
+      // blank entry silently picks the first script for a tracker that has none.
+      const sd = await api("GET", "/api/scripts");
+      $("trk-script").innerHTML = `<option value="">None</option>` +
+        sd.scripts.map(s => `<option>${s.name}</option>`).join("");
       // The editor panels are hidden until a tracker is selected, and the
       // array's Fit to walls button lives inside one of them. Without this the
       // button is unreachable and silently does nothing. Restore the previous
@@ -1712,8 +1717,6 @@ function scheduleCameraInfoRefresh() {
       } else if (selectedTracker) {
         openTracker(selectedTracker);
       }
-      const sd = await api("GET", "/api/scripts");
-      $("trk-script").innerHTML = sd.scripts.map(s => `<option>${s.name}</option>`).join("");
       lhsRefreshTrackers();
       depoRefreshTrackers();
       redrawCanvas();
@@ -1764,11 +1767,22 @@ function scheduleCameraInfoRefresh() {
       $("trk-thresh").value = g.threshold != null ? g.threshold : Math.round(fullScale / 2);
       $("trk-inv").checked = !!g.inverted;
     }
-    const a = (t.actions && t.actions[0]) || { edge: "rising", command: "", enabled: true };
+    // No action yet means no script and OFF. The script is always reset (it used
+    // to carry over from the previously opened tracker).
+    const a = (t.actions && t.actions[0]) || { edge: "rising", command: "", enabled: false };
     $("trk-edge").value = a.edge || "rising";
-    if (a.command) $("trk-script").value = a.command;
-    $("trk-act-enabled").checked = a.enabled !== false;
+    $("trk-script").value = a.command || "";
+    $("trk-act-enabled").checked = !!a.command && a.enabled === true;
+    $("trk-act-enabled").disabled = !$("trk-script").value;
   }
+
+  // The action's Enabled box means nothing without a script: clearing the
+  // script turns it off, and choosing one leaves it off for the operator to arm.
+  $("trk-script").addEventListener("change", () => {
+    const none = !$("trk-script").value;
+    $("trk-act-enabled").disabled = none;
+    if (none) $("trk-act-enabled").checked = false;
+  });
 
   // ── Add dropdown: Line gate | Array ─────────────────────────
   // Anchored beside the Add button (the pane-header is the positioning
@@ -1851,8 +1865,11 @@ function scheduleCameraInfoRefresh() {
     const base = {
       name: $("trk-name").value.trim() || "Tracker",
       enabled: $("trk-enabled").checked,
-      actions: [{ target: "script", command: $("trk-script").value,
-                  edge: $("trk-edge").value, enabled: $("trk-act-enabled").checked }],
+      // No script chosen means no action at all, so nothing can fire.
+      actions: $("trk-script").value
+        ? [{ target: "script", command: $("trk-script").value,
+             edge: $("trk-edge").value, enabled: $("trk-act-enabled").checked }]
+        : [],
       color: [0, 255, 0],
     };
     const t = trackersCache.find(t => t.name === selectedTracker) || {};
