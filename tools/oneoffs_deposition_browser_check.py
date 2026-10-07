@@ -141,6 +141,33 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
         check("stuck tip -> error shown", "2 pushes" in pg.text_content("#depo-status"), pg.text_content("#depo-status"))
         pg.wait_for_function("document.getElementById('btn-depo-loop').textContent.trim() === 'Start loop'", timeout=5000)
 
+        # ── the history table is capped, scrolls, and is centred ──
+        pg.evaluate("""() => {
+          const body = document.getElementById('depo-history');
+          for (let i = 30; i >= 1; i--) {
+            const tr = document.createElement('tr');
+            for (const t of [i, 'water', 2, '75.7 µm', '0.123 nL']) {
+              const td = document.createElement('td'); td.textContent = String(t); tr.appendChild(td);
+            }
+            body.appendChild(tr);
+          }
+        }""")
+        m = pg.evaluate("""() => {
+          const w = document.querySelector('.depo-history-wrap');
+          const cells = [...document.querySelectorAll('#depo-history td, .depo-history th')];
+          const one = document.querySelector('#depo-history tr');
+          const sizeCell = one.children[3];
+          w.scrollTop = 40;
+          return { client: w.clientHeight, scroll: w.scrollHeight, max: parseFloat(getComputedStyle(w).maxHeight),
+                   top: w.scrollTop, centred: cells.every(c => getComputedStyle(c).textAlign === 'center'),
+                   sizeH: sizeCell.getBoundingClientRect().height, idH: one.children[0].getBoundingClientRect().height };
+        }""")
+        check("history is capped at its max height", m["client"] <= m["max"] + 1, m)
+        check("history scrolls instead of growing the page", m["scroll"] > m["client"] and m["top"] > 0, m)
+        check("every history cell is centred", m["centred"], m)
+        check("a size cell stays on one line", abs(m["sizeH"] - m["idH"]) < 1, m)
+        pg.evaluate("document.getElementById('depo-history').replaceChildren()")
+
         # ── an empty slot is a message, not a blocked Start ──
         pg.select_option('.depo-slot[data-slot="generate"] select', "")
         check("Start is not disabled by an empty slot", pg.evaluate("!document.getElementById('btn-depo-loop').disabled"))

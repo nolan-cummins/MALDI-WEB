@@ -1045,8 +1045,15 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .depo-flow li.done { color: #7a7; border-color: #2d5a2d; }
 .depo-flow li.on { background: #3a2c00; border-color: #ffb000; color: #ffe2a0; font-weight: 600; }
 .depo-loopstat { display: flex; align-items: center; gap: 10px; min-height: 1.6em; }
-.depo-history { margin-top: 8px; }
-.depo-history th, .depo-history td { text-align: left; }
+.depo-history-wrap { margin-top: 8px; max-height: 11rem; overflow-y: auto;
+  border: 1px solid var(--border, rgba(128,128,128,.25)); border-radius: 4px; }
+.depo-history { margin: 0; table-layout: fixed; width: 100%; }
+/* The wrap prefix outranks the later .readout-table rules (left-aligned th,
+   right-aligned second column, 38% th width). */
+.depo-history-wrap .depo-history th, .depo-history-wrap .depo-history td,
+.depo-history-wrap .depo-history td:nth-child(2) { text-align: center; width: auto; min-width: 0; white-space: nowrap; padding: 3px 4px; }
+.depo-history-wrap .depo-history th:first-child, .depo-history-wrap .depo-history td:first-child { width: 2.5rem; }
+.depo-history-wrap .depo-history thead th { position: sticky; top: 0; background: #1b1b1b; }
 
 /* Array tracker run readout: label | value | unit. The unit cell holds a
    dropdown where the quantity can be shown in more than one unit. */
