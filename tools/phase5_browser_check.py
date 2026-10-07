@@ -90,7 +90,7 @@ def main():
             check(f"sprite {sym}", page.locator(f"symbol#{sym}").count() == 1)
 
         # transport controls present
-        for sel in ("#video-select", "#btn-load-video", "#btn-video-toggle",
+        for sel in ("#btn-load-video", "#btn-video-toggle",
                     "#btn-video-restart", "#btn-camera-live", "#transport-status"):
             check(f"control {sel}", page.locator(sel).count() == 1)
 

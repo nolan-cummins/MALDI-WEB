@@ -21,9 +21,11 @@ is injected, so the cycle is testable with fakes.
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import os
 import time
+from datetime import datetime
 from collections import deque
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -45,6 +47,8 @@ LIMITS = {
 }
 HISTORY_LEN = 50
 POLL_S = 0.01
+RESULTS_JSON = "deposition_results.json"
+RESULTS_CSV = "deposition_results.csv"
 
 
 class DepositionError(ValueError):
@@ -128,12 +132,74 @@ def drop_missing(cfg: dict, scripts: set[str], trackers: set[str]) -> tuple[dict
     return cfg, notes
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def _n_channels(rows: list[dict]) -> int:
+    n = 0
+    for r in rows:
+        n = max(n, len(r.get("pressures_at_deposit_mbar") or []),
+                max((c["channel"] for c in r.get("pressure_commands") or []), default=0))
+    return n
+
+
+def csv_header(n_channels: int) -> list[str]:
+    return (["cycle", "phase", "pushes", "size_px", "size_um", "volume_nl", "x", "y", "z"]
+            + [f"P{i}_generate_peak_mbar" for i in range(1, n_channels + 1)]
+            + [f"P{i}_at_deposit_mbar" for i in range(1, n_channels + 1)]
+            + ["deposited_at"])
+
+
+def csv_row(row: dict, n_channels: int) -> list:
+    d = row.get("droplet") or {}
+    pos = row.get("position") or {}
+    peaks: dict[int, float] = {}
+    for c in row.get("pressure_commands") or []:
+        if c["stage"] == "generate":
+            peaks[c["channel"]] = max(peaks.get(c["channel"], c["mbar"]), c["mbar"])
+    at = row.get("pressures_at_deposit_mbar") or []
+    return ([row["cycle"], row["phase"], row["pushes"], d.get("width_px"), d.get("width_um"),
+             d.get("volume_nl"), pos.get("x"), pos.get("y"), pos.get("z")]
+            + [peaks.get(i) for i in range(1, n_channels + 1)]
+            + [at[i - 1] if i <= len(at) else None for i in range(1, n_channels + 1)]
+            + [row["deposited_at"]])
+
+
+def write_results(folder: str | Path, rows: list[dict], settings: dict) -> None:
+    """The deposition table, plus where each droplet landed and the pressures
+    applied, beside the recording it was made during. Rewritten whole after
+    every cycle (atomically), so it is complete at any moment."""
+    folder = Path(folder)
+    meta = {"kind": KIND, "version": VERSION,
+            "note": "x, y, z are the stage position when the droplet was deposited; "
+                    "pressure_commands is every set_pressure issued during the cycle's "
+                    "generate and push stages; pressures_at_deposit_mbar is each pump's "
+                    "setpoint at that moment; sizes are px, or um when the objective is calibrated",
+            "settings": settings, "rows": rows}
+    _atomic_write(folder / RESULTS_JSON, json.dumps(meta, indent=2))
+    n = _n_channels(rows)
+    out = folder / RESULTS_CSV
+    tmp = out.with_name(out.name + ".tmp")
+    with open(tmp, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(csv_header(n))
+        for r in rows:
+            w.writerow(["" if v is None else v for v in csv_row(r, n)])
+    os.replace(tmp, out)
+
+
 class DepositionRunner:
     """One asyncio task running the cycle. Dependencies:
 
     run_script(name)  awaitable, finishes when the script has
     get_live(name)    the tracker's `live_state()` dict, or None if absent
     stop_script()     stops the script currently running
+    snapshot()        {"position": {x, y, z}, "pressures": [mBar...], "record_dir": path | None}
+                      taken when a droplet is deposited; results are written
+                      only while `record_dir` is set (a recording is running)
     """
 
     def __init__(self, run_script: Callable[[str], Awaitable[None]],
@@ -141,7 +207,9 @@ class DepositionRunner:
                  stop_script: Callable[[], None] = lambda: None,
                  clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 log: Callable[[str], None] = lambda msg: None):
+                 log: Callable[[str], None] = lambda msg: None,
+                 snapshot: Callable[[], dict] = lambda: {}):
+        self._snapshot = snapshot
         self._run_script, self._get_live = run_script, get_live
         self._stop_script, self._clock, self._sleep = stop_script, clock, sleep
         self._log = log
@@ -158,6 +226,20 @@ class DepositionRunner:
         self.tip_state = None
         self.last_droplet = None
         self.history: deque = deque(maxlen=HISTORY_LEN)
+        self._cmds: list[dict] = []
+        self._cycle_t0 = 0.0
+        # One list per recording folder: a recording started mid-loop gets only
+        # the cycles deposited after it began.
+        self._results: dict[str, list[dict]] = {}
+
+    def on_command(self, event: dict) -> None:
+        """Bus handler for executed commands: keeps the pressure orders issued
+        while a cycle is generating or pushing."""
+        if not self.running or event.get("name") != "set_pressure" or self.stage not in ("generate", "push"):
+            return
+        self._cmds.append({"stage": self.stage, "t_s": round(self._clock() - self._cycle_t0, 3),
+                           "channel": int(event["channel"]), "mbar": float(event["pressure"]),
+                           "sent": bool(event.get("hardware_sent"))})
 
     @property
     def running(self) -> bool:
@@ -248,6 +330,7 @@ class DepositionRunner:
     async def _cycle(self) -> None:
         cfg = self.settings
         self.stage, self.pushes = "check", 0
+        self._cmds, self._cycle_t0 = [], self._clock()
         s0 = await self._stable_tip()
         self.phase = s0
 
@@ -270,13 +353,32 @@ class DepositionRunner:
             await self._sleep(cfg["settle_push_ms"] / 1000.0)
             state = await self._stable_tip()
 
+        # The droplet is on the slide now; note where, before the stage moves.
+        snap = self._snapshot() or {}
+        deposited_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
         self.stage = "move"
         await self._script("move_oil" if s0 == TIP_WATER else "move_water")
 
         self.cycle += 1
         row = {"cycle": self.cycle, "phase": s0, "pushes": self.pushes, "droplet": droplet}
         self.history.append(row)
+        self._save_row({**row, "position": snap.get("position"),
+                        "pressures_at_deposit_mbar": snap.get("pressures"),
+                        "pressure_commands": list(self._cmds), "deposited_at": deposited_at,
+                        "deposited_at_unix": round(time.time(), 3)}, snap.get("record_dir"))
         self._log(f"Cycle {self.cycle} ({s0}): {self.pushes} pushes")
+
+    def _save_row(self, row: dict, folder) -> None:
+        """Append to the recording's results, if one is running. A failed write
+        is logged, not fatal: the loop matters more than its log."""
+        if not folder:
+            return
+        rows = self._results.setdefault(str(folder), [])
+        rows.append(row)
+        try:
+            write_results(folder, rows, self.settings)
+        except OSError as exc:
+            self._log(f"Could not write results to {folder}: {exc}")
 
     def _droplet_since(self, before: dict | None) -> dict | None:
         """The droplet the array counted during Generate, if it counted one."""

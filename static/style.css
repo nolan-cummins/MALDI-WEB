@@ -734,8 +734,6 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .fc-head .pane-gear { margin-left: auto; }
 .filter-gear { opacity: .6; }
 .filter-gear:hover { opacity: 1; }
-/* The load-recording entry is a placeholder, not a choice. */
-#video-select option[value=""] { color: #777; font-style: italic; }
 
 /* Histogram / frame-diff help text */
 .hint { margin: 6px 0 2px; line-height: 1.4; }

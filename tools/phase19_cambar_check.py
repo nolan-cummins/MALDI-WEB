@@ -76,7 +76,7 @@ def main():
         # doing nothing in the pane.
         dupes = page.evaluate("""(ids) => ids.filter(
             i => document.querySelectorAll('#' + i).length > 1)""",
-            ["video-select", "btn-load-video", "btn-video-toggle",
+            ["btn-load-video", "btn-video-toggle",
              "btn-video-restart", "btn-camera-live", "video-speed",
              "transport-position", "transport-status"])
         check("no duplicated control ids", not dupes, str(dupes))

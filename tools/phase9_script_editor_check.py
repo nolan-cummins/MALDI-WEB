@@ -184,6 +184,38 @@ def main():
         except Exception as exc:
             check("two inserts stay valid JSON", False, f"{exc}: {doc[:200]}")
 
+        # 7b. a palette click lands where the cursor is, snapped to a boundary
+        # between commands so the document stays valid JSON
+        def insert_at(doc_text, index, cmd="zero_pressure"):
+            set_doc(page, doc_text)
+            page.evaluate("(i) => { const cm = window.MALDI_SCRIPT_EDITOR; cm.setCursor(cm.posFromIndex(i)); }", index)
+            page.fill("#script-palette-filter", cmd)
+            page.wait_for_timeout(150)
+            page.click("#script-command-list button")
+            out = page.evaluate("() => window.MALDI_SCRIPT_EDITOR.getValue()")
+            names = [list(c)[0] for c in json.loads(out)]
+            caret = page.evaluate("() => { const cm = window.MALDI_SCRIPT_EDITOR; "
+                                  "return cm.indexFromPos(cm.getCursor()); }")
+            return out, names, caret
+
+        base = '[{"wait": 1}, {"wait": 2}, {"wait": 3}]'
+        inside2 = base.index('"wait": 2') + 3        # inside the second command
+        out, names, caret = insert_at(base, inside2)
+        check("cursor inside a command inserts after it", names == ["wait", "wait", "zero_pressure", "wait"], str(names))
+        check("caret ends after the inserted command", out[:caret].rstrip().endswith("}") and
+              out[:caret].count("zero_pressure") == 1 and out[caret:].lstrip().startswith(","), out[caret - 20:caret + 10])
+        out, names, _ = insert_at(base, base.index("}, {") + 2)            # right after the first comma
+        check("cursor between commands inserts exactly there", names == ["wait", "zero_pressure", "wait", "wait"], str(names))
+        out, names, _ = insert_at(base, 0)
+        check("cursor before the first command inserts at the top", names == ["zero_pressure", "wait", "wait", "wait"], str(names))
+        out, names, _ = insert_at(base, len(base))
+        check("cursor past the end appends", names == ["wait", "wait", "wait", "zero_pressure"], str(names))
+        out, names, _ = insert_at("[]", 1)
+        check("cursor in an empty array fills it", names == ["zero_pressure"], str(names))
+        out, names, _ = insert_at('[{"loop": {"count": 2, "commands": [{"wait": 5}]}}, {"wait": 9}]', 40)
+        check("cursor inside a nested command inserts after the outer one",
+              names == ["loop", "zero_pressure", "wait"], str(names))
+
         # 8. save persists what the EDITOR holds
         page.fill("#script-name", TEST_SCRIPT)
         set_doc(page, '[{"zero_pressure": {"channel": 2}}, {"wait": 1}]')

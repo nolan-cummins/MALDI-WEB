@@ -45,16 +45,11 @@ def main():
         page.on("console",
                 lambda m: errors.append(m.text) if m.type == "error" else None)
         page.goto(BASE + "/", wait_until="domcontentloaded")
-        page.wait_for_selector("#video-select", timeout=10000)
-        page.wait_for_timeout(1200)  # let boot's loadRecordings() settle
+        page.wait_for_selector("#btn-load-video", timeout=10000)
+        page.wait_for_timeout(1200)
 
-        # --- F1: dropdown populated from the API ---
-        opts = page.eval_on_selector_all(
-            "#video-select option", "els => els.map(e => e.value).filter(Boolean)")
-        check("dropdown populated on load", len(opts) == len(expected),
-              f"{opts} vs {expected}")
-        for value in expected:
-            check(f"dropdown has {value}", value in opts, str(opts))
+        # --- F1: Load is a file dialog now; the dropdown is gone ---
+        check("no recording dropdown", page.locator("#video-select").count() == 0)
 
         # --- F2a: no .btn chrome on the icon buttons ---
         for bid in _ICON_IDS:
@@ -98,14 +93,6 @@ def main():
         check("icon-restart vertically centered",
               abs((bb["y"] + bb["h"] / 2) - 12) <= 2.0,
               f'center_y={bb["y"] + bb["h"]/2:.2f}')
-
-        # --- camera-pane reactivation repopulates the dropdown ---
-        page.click('.mini-tab[data-pane="filters"]')
-        page.click('.mini-tab[data-pane="camera"]')
-        page.wait_for_timeout(600)
-        opts2 = page.eval_on_selector_all(
-            "#video-select option", "els => els.map(e => e.value).filter(Boolean)")
-        check("dropdown repopulates on pane revisit", len(opts2) == len(expected), str(opts2))
 
         check("no page/console errors", not errors, "; ".join(errors[:4]))
         browser.close()

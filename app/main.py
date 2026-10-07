@@ -856,27 +856,32 @@ def _start_configured_source():
     with state_lock: state.source_type = "live"
 
 
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov"}
+
+
 @app.get("/api/recordings")
 async def list_recordings():
     """List loadable video files under recordings/ (for test playback)."""
     RECORDINGS_DIR.mkdir(exist_ok=True)
-    exts = {".mkv", ".mp4", ".avi", ".mov"}
     return sorted(str(p.relative_to(ROOT)) for p in RECORDINGS_DIR.iterdir()
-                  if p.is_file() and p.suffix.lower() in exts)
+                  if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
 
 
 @app.post("/api/camera/start")
 async def camera_start(filepath: str = Query(None)):
     global _camera_thread
-    _stop_camera_sources()
+    candidate = None
     if filepath:
+        # Any video file, from anywhere: the operator picks it in a native
+        # dialog. Checked BEFORE the current source is stopped, so a bad path
+        # leaves whatever is playing alone.
         candidate = (ROOT / filepath).resolve() if not Path(filepath).is_absolute() else Path(filepath).resolve()
-        try:
-            candidate.relative_to(RECORDINGS_DIR.resolve())
-        except ValueError:
-            raise HTTPException(400, "Recordings must be loaded from the recordings directory")
+        if candidate.suffix.lower() not in VIDEO_EXTS:
+            raise HTTPException(400, f"Not a video file ({', '.join(sorted(VIDEO_EXTS))})")
         if not candidate.is_file():
             raise HTTPException(404, "Recording not found")
+    _stop_camera_sources()
+    if candidate is not None:
         from .camera import VideoLoader
         _camera_thread = VideoLoader(str(candidate))
         _camera_thread.start()
@@ -2313,6 +2318,11 @@ def _pick_path(kind: str, initial: str = "") -> str:
             return filedialog.askdirectory(parent=root, title="Select output folder",
                                            initialdir=start, mustexist=False) or ""
         start = initial if initial and Path(initial).is_dir() else None
+        if kind == "video":
+            return filedialog.askopenfilename(
+                parent=root, title="Load recording", initialdir=start,
+                filetypes=[("Video", " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))),
+                           ("All files", "*.*")]) or ""
         if kind == "save":
             return filedialog.asksaveasfilename(
                 parent=root, title="Save config", initialdir=start,
@@ -2348,6 +2358,16 @@ async def pick_dir(data: dict | None = None):
 async def oneoffs_pick_file(data: dict | None = None):
     """Native open dialog, opened at `start` when it exists."""
     return await _pick("file", str((data or {}).get("start") or "").strip())
+
+
+@app.post("/api/pick-video")
+async def pick_video(data: dict | None = None):
+    """Native open dialog for a recording to play back, from anywhere. Opens in
+    `start` when it exists, else the recordings folder."""
+    start = str((data or {}).get("start") or "").strip()
+    if not start or not Path(start).is_dir():
+        start = str(RECORDINGS_DIR)
+    return await _pick("video", start)
 
 
 @app.post("/api/oneoffs/pick-save")
@@ -2390,10 +2410,23 @@ def _depo_log(message: str) -> None:
     log_event("DEPOSITION", message)
 
 
+def _deposition_snapshot() -> dict:
+    """Where the stage is, what each pump is set to, and the recording folder
+    (None unless recording), taken at the moment a droplet is deposited."""
+    with state_lock:
+        pos = {}
+        for axis in "xyz":
+            actual = getattr(state, f"stage_{axis}")
+            pos[axis] = actual if actual is not None else getattr(state, f"stage_desired_{axis}")
+        return {"position": pos, "pressures": [round(float(p), 3) for p in state.pump_setpoints],
+                "record_dir": str(_record_session) if (state.recording and _record_session) else None}
+
+
 _deposition = depo.DepositionRunner(
     _run_named_script, _tracker_live,
     stop_script=lambda: _script_engine.stop() if _script_engine else None,
-    log=_depo_log)
+    log=_depo_log, snapshot=_deposition_snapshot)
+bus.on("command", _deposition.on_command)
 
 
 @app.post("/api/oneoffs/deposition/start")

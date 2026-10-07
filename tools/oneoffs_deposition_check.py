@@ -41,7 +41,8 @@ class Rig:
     """Fake clock, scripts and trackers. The tip flips (light <-> dark) once
     `need` Push-water scripts have run since the last flip."""
 
-    def __init__(self, light=True, need=2, flicker_until=0.0, hold=None):
+    def __init__(self, light=True, need=2, flicker_until=0.0, hold=None, record_dir=None):
+        self.record_dir = record_dir
         self.t = 0.0
         self.light, self.need, self.pushed = light, need, 0
         self.flicker_until = flicker_until
@@ -49,7 +50,7 @@ class Rig:
         self.hold = hold            # an Event a script waits on (stop test)
         self.runner = depo.DepositionRunner(
             self.run_script, self.get_live, stop_script=self.stop_script,
-            clock=lambda: self.t, sleep=self.sleep)
+            clock=lambda: self.t, sleep=self.sleep, snapshot=self.snapshot)
 
     async def sleep(self, dt):
         self.t += dt
@@ -58,11 +59,22 @@ class Rig:
     def stop_script(self):
         self.stopped += 1
 
+    def snapshot(self):
+        return {"position": {"x": 10.5, "y": 20.0, "z": 3.25}, "pressures": [100.0, 320.0],
+                "record_dir": self.record_dir}
+
+    def order(self, channel, mbar):
+        self.runner.on_command({"name": "set_pressure", "channel": channel,
+                                "pressure": mbar, "hardware_sent": True})
+
     async def run_script(self, name):
         self.log.append(name)
         if name == "gen":
             self.count += 1
+            self.order(2, 800)
+            self.order(2, 320)
         if name == "pw":
+            self.order(1, 150)
             self.pushed += 1
             if self.pushed >= self.need:
                 self.pushed, self.light = 0, not self.light
@@ -207,6 +219,58 @@ async def main():
     await rig.run_until(2)
     d = rig.runner.status()["last_droplet"]
     check("droplet size and volume recorded", d and d["width_um"] == 80.0 and d["volume_nl"] == 0.5, d)
+
+    # 11b. Results beside a recording: the table plus position and pressures
+    import csv as _csv
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = Rig(light=True, need=2, record_dir=tmp)
+        await rig.run_until(9)   # two whole cycles, then the third begins
+        doc = json.loads((Path(tmp) / depo.RESULTS_JSON).read_text())
+        rows = doc["rows"]
+        check("results.json has a row per finished cycle", len(rows) >= 2 and rows[0]["cycle"] == 1, rows[:1])
+        r0 = rows[0]
+        check("row carries the table readout", r0["phase"] == "water" and r0["pushes"] == 2
+              and r0["droplet"]["width_um"] == 80.0 and r0["droplet"]["volume_nl"] == 0.5, r0)
+        check("row carries the x-y-z it was deposited at", r0["position"] == {"x": 10.5, "y": 20.0, "z": 3.25}, r0["position"])
+        check("row carries the pressures at deposit", r0["pressures_at_deposit_mbar"] == [100.0, 320.0], r0)
+        gen = [c for c in r0["pressure_commands"] if c["stage"] == "generate"]
+        push = [c for c in r0["pressure_commands"] if c["stage"] == "push"]
+        check("every pressure order of the cycle is logged by stage",
+              [(c["channel"], c["mbar"]) for c in gen] == [(2, 800.0), (2, 320.0)]
+              and [(c["channel"], c["mbar"]) for c in push] == [(1, 150.0), (1, 150.0)], r0["pressure_commands"])
+        with open(Path(tmp) / depo.RESULTS_CSV) as fh:
+            table = list(_csv.reader(fh))
+        check("csv header", table[0] == ["cycle", "phase", "pushes", "size_px", "size_um", "volume_nl", "x", "y", "z",
+                                         "P1_generate_peak_mbar", "P2_generate_peak_mbar",
+                                         "P1_at_deposit_mbar", "P2_at_deposit_mbar", "deposited_at"], table[0])
+        check("csv row: peak during generate and setpoint at deposit",
+              table[1][:3] == ["1", "water", "2"] and table[1][6:9] == ["10.5", "20.0", "3.25"]
+              and table[1][9] == "" and table[1][10] == "800.0" and table[1][11] == "100.0"
+              and table[1][12] == "320.0", table[1])
+        check("no tmp files left", not list(Path(tmp).glob("*.tmp")))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = Rig(light=True, need=1, record_dir=None)
+        await rig.run_until(4)
+        check("nothing is written when not recording", not list(Path(tmp).iterdir()) and rig.runner.history)
+
+    # a recording that starts mid-loop gets only the cycles after it began
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+        rig = Rig(light=True, need=1, record_dir=a)
+        rig.runner.start(settings())
+        for _ in range(100000):
+            if rig.runner.cycle >= 2:
+                break
+            await asyncio.sleep(0)
+        rig.record_dir = b
+        for _ in range(100000):
+            if rig.runner.cycle >= 4:
+                break
+            await asyncio.sleep(0)
+        await rig.runner.stop()
+        ra = [r["cycle"] for r in json.loads((Path(a) / depo.RESULTS_JSON).read_text())["rows"]]
+        rb = [r["cycle"] for r in json.loads((Path(b) / depo.RESULTS_JSON).read_text())["rows"]]
+        check("each recording holds only its own cycles", ra[0] == 1 and rb[0] > ra[-1] and not set(ra) & set(rb), (ra, rb))
 
     # 12. Config round trip
     with tempfile.TemporaryDirectory() as tmp:

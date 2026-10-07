@@ -184,7 +184,6 @@
       document.querySelector(`.mini-pane[data-pane="${btn.dataset.pane}"]`).classList.add("active");
       if (btn.dataset.pane === "filters") { loadFilters(); }
       if (btn.dataset.pane === "trackers") { loadTrackers(); }
-      if (btn.dataset.pane === "camera") { loadRecordings(); }
     });
   });
 
@@ -1146,35 +1145,73 @@ function scheduleCameraInfoRefresh() {
     return notes;
   }
 
-  // Append a command example to the script. Inserting at a raw cursor position
-  // inside a JSON array is not safe , a cursor sitting just inside an element's
-  // closing brace would splice a second object in and break the document. The
-  // array's own closing bracket is the one position that is always correct, so
-  // that is where a palette click lands, and the cursor follows the new
-  // command so repeated clicks append in order.
+  // Insert a command example where the cursor is. A raw splice at the cursor
+  // can break the JSON (a cursor just inside an element's closing brace would
+  // push a second object into the first), so the position is snapped to the
+  // nearest boundary BETWEEN the array's commands: a cursor inside a command
+  // inserts after it, a cursor between two commands inserts exactly there, one
+  // before the first inserts at the top, one past the end appends.
+  function topLevelCommands(text) {
+    let i = 0;
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (text[i] !== "[") return null;
+    const open = i;
+    const elems = [];
+    let depth = 0, inStr = false, esc = false, start = -1;
+    for (; i < text.length; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { if (depth === 1 && start < 0) start = i; inStr = true; continue; }
+      if (ch === "[" || ch === "{") { if (depth === 1 && start < 0) start = i; depth++; continue; }
+      if (ch === "]" || ch === "}") {
+        depth--;
+        if (depth === 1 && start >= 0) { elems.push({ s: start, e: i + 1 }); start = -1; }
+        if (depth === 0) return { open, close: i, elems };
+        continue;
+      }
+      if (depth === 1) {
+        if (ch === ",") start = -1;
+        else if (start < 0 && !/\s/.test(ch)) start = i;
+      }
+    }
+    return null;
+  }
+
+  // -> {at, insert, caret} to splice into `text`, or {all, caret} to replace it.
+  function planCommandInsert(text, cursor, body) {
+    if (!text.trim()) { const all = `[\n${body}\n]`; return { all, caret: all.length - 2 }; }
+    const arr = topLevelCommands(text);
+    if (!arr) return { at: cursor, insert: body.trimStart(), caret: cursor + body.trimStart().length };
+    if (!arr.elems.length) {
+      const all = `${text.slice(0, arr.open + 1)}\n${body}\n${text.slice(arr.close)}`;
+      return { all, caret: arr.open + 1 + 1 + body.length };
+    }
+    const before = arr.elems.filter(el => el.s < cursor).length;
+    if (before === 0) {
+      const at = arr.elems[0].s, obj = body.replace(/^ +/, "");
+      return { at, insert: `${obj},\n  `, caret: at + obj.length };
+    }
+    const at = arr.elems[before - 1].e, insert = `,\n${body}`;
+    return { at, insert, caret: at + insert.length };
+  }
+
   function insertCommandExample(example) {
     const body = JSON.stringify(example, null, 2).split("\n").map(l => "  " + l).join("\n");
     if (!scriptCM) {
       const ta = els.scriptEditor;
-      let text = ta.value;
-      let at;
-      try { at = Array.isArray(JSON.parse(text)) ? text.lastIndexOf("]") : -1; }
-      catch (e) { at = -1; }
-      if (at < 0) { ta.value = `[\n${body}\n]`; ta.selectionStart = ta.selectionEnd = ta.value.length; return; }
-      const head = text.slice(0, at).replace(/\s*$/, "");
-      const sep = head.endsWith("[") ? "" : ",";
-      ta.value = `${head}${sep}\n${body}\n${text.slice(at)}`;
+      const plan = planCommandInsert(ta.value, ta.selectionStart ?? ta.value.length, body);
+      ta.value = plan.all ?? `${ta.value.slice(0, plan.at)}${plan.insert}${ta.value.slice(plan.at)}`;
+      ta.selectionStart = ta.selectionEnd = plan.caret;
       return;
     }
     const text = scriptCM.getValue();
-    let at = -1;
-    try { if (Array.isArray(JSON.parse(text))) at = text.lastIndexOf("]"); } catch (e) { at = -1; }
-    if (at < 0) { scriptCM.setValue(`[\n${body}\n]`); focusScript(); return; }
-    const head = text.slice(0, at).replace(/\s*$/, "");
-    const sep = head.endsWith("[") ? "" : ",";
-    const insert = `${sep}\n${body}\n`;
-    scriptCM.replaceRange(insert, scriptCM.posFromIndex(head.length + sep.length));
-    scriptCM.setCursor(scriptCM.posFromIndex(head.length + insert.length));
+    const plan = planCommandInsert(text, scriptCM.indexFromPos(scriptCM.getCursor("head")), body);
+    if (plan.all != null) scriptCM.setValue(plan.all);
+    else scriptCM.replaceRange(plan.insert, scriptCM.posFromIndex(plan.at));
+    scriptCM.setCursor(scriptCM.posFromIndex(plan.caret));
     focusScript();
   }
 
@@ -4094,25 +4131,25 @@ $("btn-tracker-save").addEventListener("click", async () => {
     setTransportIcon();
   }
 
-  async function loadRecordings() {
-    try {
-      const d = await api("GET", "/api/recordings");
-      // A greyed placeholder, not a selectable entry. It is NOT disabled: a
-      // disabled first option cannot be re-selected to get back to "nothing
-      // chosen" once the list is repopulated, and it renders as selectable
-      // anyway on some platforms. The grey styling is what communicates it.
-      const nothing = d.length ? "" : " (none found)";
-      $("video-select").innerHTML = `<option value="" selected>Load recording…${nothing}</option>` +
-        d.map(v => `<option value="${v}">${v.split("/").pop()}</option>`).join("");
-    } catch (e) { /* non-fatal: the control keeps its placeholder */ }
-  }
-
+  // Load opens a native file dialog (on the server, like the other pickers) so
+  // any recording can be chosen from anywhere. It reopens in the folder of the
+  // last one loaded, else in the Recording pane's folder.
+  const VIDEO_DIR_KEY = "maldi.videoDir";
   $("btn-load-video").addEventListener("click", async () => {
-    const path = $("video-select").value;
-    if (!path) return toast("Select a recording first", "err");
+    let start = "";
+    try { start = localStorage.getItem(VIDEO_DIR_KEY) || ""; } catch (e) { /* none */ }
+    if (!start) start = $("rec-dir")?.value.trim() || "";
+    let path = "";
+    try { path = (await api("POST", "/api/pick-video", { start })).path; }
+    catch (e) {
+      toast(e.message, "err");
+      path = window.prompt("Recording (full path):", start ? start + "/" : "") || "";
+    }
+    if (!path) return;
     try {
       await api("POST", `/api/camera/start?filepath=${encodeURIComponent(path)}`);
-      toast(`Loaded ${path.split("/").pop()}`, "ok");
+      toast(`Loaded ${path.split(/[\\/]/).pop()}`, "ok");
+      try { localStorage.setItem(VIDEO_DIR_KEY, path.replace(/[\\/][^\\/]*$/, "")); } catch (e) { /* per-viewer */ }
     } catch (e) { toast(`Load video: ${e.message}`, "err"); }
   });
 
@@ -5192,7 +5229,6 @@ $("btn-tracker-save").addEventListener("click", async () => {
   loadCameraInfo();
   loadOptics();
   loadStageSettings();
-  loadRecordings();
   // The tracker editor stays hidden until a tracker is selected, and the array's
   // Fit to walls button lives inside it. Loading the list at startup is what makes
   // that button reachable at all.

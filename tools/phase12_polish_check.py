@@ -255,18 +255,8 @@ def main():
         check("Refresh Camera lives in the transport row", transport["inTransport"], str(transport))
         check("Refresh Camera is the Camera pane's only control",
               transport["siblings"] == ["btn-restart-camera"], str(transport["siblings"]))
-        ph = page.evaluate("""() => {
-            const o = document.querySelector('#video-select option[value=""]');
-            if (!o) return null;
-            const s = getComputedStyle(o);
-            return { text: o.textContent, color: s.color, italic: s.fontStyle,
-                     disabled: o.disabled, selected: o.selected };
-        }""")
-        check("recording picker has a placeholder", ph is not None, str(ph))
-        if ph:
-            lum = ph["color"].replace("rgb(", "").split(",")[0]
-            check("the placeholder is greyed out", float(lum) < 170, ph["color"])
-            check("the placeholder is the selected entry", ph["selected"], str(ph))
+        check("the recording picker dropdown is gone (Load opens a file dialog)",
+              page.locator("#video-select").count() == 0)
 
         # ── 7. height-aware layout ──
         for height in (1000, 700, 560):

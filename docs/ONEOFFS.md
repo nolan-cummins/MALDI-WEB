@@ -258,6 +258,27 @@ pressures are left where they are.
 | Max pushes | 10 |
 | Timeout (s) | 60 |
 
+### Results beside the recording
+
+While a recording is running, the loop also writes `deposition_results.json`
+and `deposition_results.csv` into the recording's session folder, rewritten
+after every cycle (so they are complete at any moment). Nothing is written when
+no recording is running, and a recording started mid-loop holds only the cycles
+deposited after it began. They are not shown in the UI.
+
+Each row has the table's readout (cycle, phase, pushes, droplet size in px and
+µm, volume) plus:
+
+- **x, y, z**: the stage position when the droplet was deposited, taken after
+  the push stage and before the stage moves away. It is the stage's reported
+  position, or its last commanded one when no stage is connected.
+- **Pressures**: the CSV has each pump's peak setpoint during Generate
+  (`P1_generate_peak_mbar`, …) and its setpoint at the moment of deposit
+  (`P1_at_deposit_mbar`, …). The JSON also has `pressure_commands`, every
+  `set_pressure` issued during the cycle's generate and push stages, with the
+  time into the cycle and whether the pump accepted it.
+- `deposited_at`, as an ISO time and a unix time, to line a row up with the video.
+
 ### Save / Load
 
 **Save** opens a file dialog in the recording folder; type the config's name
@@ -271,4 +292,5 @@ browser, so the page comes back as left.
 ```bash
 python3 tools/oneoffs_deposition_check.py          # the loop, offline (fake scripts, trackers, clock)
 python3 tools/oneoffs_deposition_browser_check.py  # the pane, against a running server
+python3 tools/deposition_results_check.py          # results files beside a recording, against a running server
 ```
