@@ -143,7 +143,9 @@ def _apply_startup_defaults(cfg: dict) -> None:
     saved = filters.get("filters") or {}
     for name, spec in saved.items():
         try:
-            _filter_pipeline.set(name, bool(spec.get("enabled")), spec.get("params") or {})
+            # Parameters only. Every filter starts OFF, whatever a hand-edited or
+            # older config.json says: the operator turns on what they need.
+            _filter_pipeline.set(name, False, spec.get("params") or {})
         except (KeyError, TypeError, ValueError) as e:
             log_event("SYSTEM", f"startup default for filter {name} ignored: {e}")
     for axis, spec in (cfg.get("stage", {}) or {}).items():
@@ -3934,7 +3936,7 @@ async def _handle_edge_event(result):
     if not tracker:
         return
     for action in tracker.actions:
-        if not action.enabled or action.edge not in (result.edge_event, "both"):
+        if not action.enabled or not action.command or action.edge not in (result.edge_event, "both"):
             continue
         tracker.last_action = f"{result.edge_event}:{action.target}:{action.command}"
         if action.target == "script":

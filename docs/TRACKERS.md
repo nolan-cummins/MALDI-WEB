@@ -208,3 +208,16 @@ choice is remembered in the browser.
 
 Fitting is always an explicit button, never automatic — a hand-placed gate is
 what you want in the cases that matter.
+
+## Edge Action starts off
+
+A new tracker has no Edge Action: the script list reads **None** and Enabled is
+unticked and greyed out. Choosing a script does not arm it; tick Enabled to do
+that. Saving with None stores no action at all, and the server never runs an
+action that has no script. An action loaded without an `enabled` key is off.
+
+## Filters start off
+
+Every filter starts disabled after a restart. "Save startup default" on a
+filter keeps its parameters, never whether it was on; `enabled` in `config.json`
+is ignored at startup.

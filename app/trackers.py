@@ -996,7 +996,9 @@ def droplet_volume_nl(length_px, width_px, um_per_px, depth_um):
 @dataclass
 class TrackerAction:
     target: str = "script"; command: str = ""; params: dict = field(default_factory=dict)
-    edge: str = "rising"; enabled: bool = True
+    # Off until the operator turns it on: an action that fires a script the
+    # moment a tracker exists is a hazard, not a convenience.
+    edge: str = "rising"; enabled: bool = False
 
 
 @dataclass
