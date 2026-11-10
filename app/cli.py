@@ -15,7 +15,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.no_hardware:
         os.environ["MALDI_NO_HARDWARE"] = "1"
-    uvicorn.run("app.main:app", host=args.host, port=args.port)
+    # Ctrl+C must always stop the server: anything still open after 5 s is cut,
+    # and the shutdown handler (pumps, stage, camera) still runs.
+    uvicorn.run("app.main:app", host=args.host, port=args.port, timeout_graceful_shutdown=5)
 
 
 if __name__ == "__main__":

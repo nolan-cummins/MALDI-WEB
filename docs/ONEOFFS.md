@@ -308,8 +308,14 @@ what was done there, so an experiment can be found again on the slide.
 The grid lies in the stage's **X-Z** plane. Seen from the emitter, `-X` moves
 the stage right (so the spots run left on the slide) and `-Z` moves it down (so
 the spots run up). **Y is the slide-to-emitter distance** (`-Y` closer, `+Y`
-further) and is a parameter, never a grid axis. The canvas draws the slide as
-the emitter sees it.
+further) and is a parameter, never a grid axis.
+
+The canvas is to scale and always reads column 0 to N left to right, whichever
+way the columns run: it is the slide held with the triangle marker top-left.
+Rows follow the stage, so with `-Z` the later rows are higher up. A blue ring
+marks the cell under the emitter. Each automatic run's cells sit inside a thin
+purple outline; hovering a cell lights its latest run's outline and names the
+run in the readout.
 
 Distances are in microns. They become stage steps through **µm / step** in the
 Stage tab (default 0.62, one value for all axes, kept in `config.json` as
@@ -323,7 +329,8 @@ Stage tab (default 0.62, one value for all axes, kept in `config.json` as
    origin: the stage's own zero is not touched.
 3. **Directions, pitch, columns, rows, Apply grid.** The total width is shown
    under the grid and the total height on its left.
-4. **Click a cell** for its details; **Move to** moves X and Z there.
+4. **Click a cell** for its details; **Move to** (under Apply grid), or a
+   double-click on the cell, moves X and Z there.
 5. **Run Script** (Manual) runs the chosen script in the selected cell. The
    stage must be at the cell.
 
@@ -344,7 +351,9 @@ The switch at the top right of the script box turns Manual into Auto.
 - **Select cells** on: click toggles a cell, a drag selects a rectangle, a row
   or column number toggles its line. Off: a click inspects a cell. Selected
   cells are red; cells with a finished run are green and are skipped by drags,
-  lines and All (a click on one asks first).
+  lines and All (a click on one asks first). Before you click, the cells it
+  would change are shaded: red to add, dark to remove. A double-click moves
+  the stage and leaves the selection as it was.
 - **Script.** Auto lists every script; templates are marked `~` (see
   [script variables](CONSOLE.md#script-variables)).
 - **Values.** One row per variable, plus `Y (µm)`: the value at a cell is
@@ -421,10 +430,17 @@ An L at each corner of the grid, to find it under a microscope. The corner
 sits *Offset* outside the corner cells; each leg is *Length* long and runs back
 along the grid's edge. Per corner: move to the end of one leg, set *Pump* to
 *Pressure*, travel to the corner and on to the end of the other leg, then put
-the pump back to what it was. Brackets are red until sprayed, green after.
-Click one for its timeline or to respray it.
+the pump back to what it was. The corner drawn top-left (first column; first
+row for `+Z`, last row for `-Z`) also travels back to where it started, closing
+the L into a triangle: hold the slide with the triangle top-left and it matches
+the canvas. Markers are drawn at their real place and size, red until sprayed,
+green after. Click one for its timeline or to respray it.
 
 ### `grid_data.json`
+
+Rewritten whole on every change. During an automatic run the writes wait for
+the next stage move (travel time), so they never stretch a cell; the run's end
+writes everything.
 
 - `grid`: origin (steps), directions, pitches, rows, columns, µm/step.
 - `auto_runs`: one entry per automatic run with everything it was started with

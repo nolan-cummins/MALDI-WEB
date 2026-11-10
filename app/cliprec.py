@@ -106,11 +106,18 @@ def _finalize(clip: Clip) -> None:
                 p.name for p in clip.folder.iterdir() if p.is_file())}, indent=1))
         if clip.key:
             final = clip.folder.with_name(f"{clip.folder.name}_{clip.key}")
-            try:
-                os.replace(clip.folder, final)
-                clip.folder = final
-            except OSError:
-                pass                             # keeps its number-only name
+            # Windows refuses to rename a folder while anything holds a file in
+            # it, and a fresh 70 MB raw.mkv is what antivirus and the search
+            # indexer open: on the rig 3 clips in 20 kept their number-only
+            # name. Their hold is brief, so try again for a few seconds.
+            for attempt in range(25):
+                try:
+                    os.replace(clip.folder, final)
+                    clip.folder = final
+                    break
+                except OSError:
+                    time.sleep(0.2)              # finalize thread: costs the run nothing
+            # else: it keeps its number-only name; clip.json and the run say which cell
         info["clip"] = f"{clip.folder.parent.name}/{clip.folder.name}"
     except Exception as exc:
         info = {"clip_state": "failed", "clip_error": f"{type(exc).__name__}: {exc}"}

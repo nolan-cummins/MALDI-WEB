@@ -243,16 +243,27 @@ def clean_markers(raw: dict | None) -> dict:
     return out
 
 
+def triangle_corner(grid: dict) -> str:
+    """The corner the preview draws top-left: the first column, and the top row.
+    Rows follow the stage (-Z moves it down, so later rows are higher up), so
+    that is the first row for +Z and the last row for -Z."""
+    return "a" if grid["dir_z"] > 0 else "c"
+
+
 def marker_paths_um(grid: dict, offset_um: float, length_um: float) -> dict:
     """Each corner's L, in grid microns: [far end of leg A, corner, far end of
     leg B]. The corner sits `offset` outside the box of cell centres on both
-    axes; the legs run back along the box edges, so the L opens toward the grid."""
+    axes; the legs run back along the box edges, so the L opens toward the grid.
+    The top-left one is closed into a triangle: it says which way round to hold
+    the slide."""
     width, height = totals_um(grid)
     paths = {}
     for name, (su, sv) in zip(CORNERS, ((-1, -1), (1, -1), (-1, 1), (1, 1))):
         u = (width if su > 0 else 0.0) + su * offset_um
         v = (height if sv > 0 else 0.0) + sv * offset_um
         paths[name] = [(u - su * length_um, v), (u, v), (u, v - sv * length_um)]
+    closed = paths[triangle_corner(grid)]
+    closed.append(closed[0])
     return paths
 
 
@@ -279,6 +290,21 @@ class GridStore:
         self.data: dict = _blank()
         self.rev = 0
         self._log = log
+        self.text = json.dumps(self.data)   # as last written: what /data serves, no re-encode
+        self.deferred = False   # during an auto run, writes wait for the next travel
+
+    def touch(self) -> None:
+        """A change to save: now, or, during an auto run, at the next travel.
+        Writing is ~7 ms per 140 kB of JSON on the event loop; inside a cell
+        that lengthened the waits, and between cells it was dead time."""
+        if self.deferred:
+            self._dirty = True
+        else:
+            self.save()
+
+    def flush(self) -> None:
+        if getattr(self, "_dirty", False):
+            self.save()
 
     @property
     def grid(self) -> dict | None:
@@ -301,19 +327,22 @@ class GridStore:
             for key, value in _blank().items():
                 data.setdefault(key, value)
         self.folder, self.data = path, data
+        self.text = json.dumps(data, indent=1)
         self.rev += 1
         return data
 
     def save(self) -> None:
         """A failed write is logged, not fatal: the run matters more than its log."""
         self.rev += 1
+        self._dirty = False
+        self.text = json.dumps(self.data, indent=1)
         if self.folder is None:
             return
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
             target = self.folder / FILE
             tmp = target.with_name(target.name + ".tmp")
-            tmp.write_text(json.dumps(self.data, indent=1))
+            tmp.write_text(self.text)
             os.replace(tmp, target)
         except OSError as exc:
             self._log(f"Could not write {FILE}: {exc}")
@@ -518,12 +547,15 @@ class GridRunner:
 
 
     async def _move_to(self, target: dict, log: bool = False) -> None:
-        """Send X, Z, then Y, and wait until the stage reports it is there."""
+        """Send X, Z, then Y, and wait until the stage reports it is there.
+        The stage is on its way once the commands are out: that is when a
+        deferred grid_data.json write costs nothing (travel time)."""
         start = self.h.position()
         for axis in ("x", "z", "y"):
             if axis in target:
                 cmd = {"move_abs": {"axis": axis, "distance": target[axis]}}
                 self._do(cmd) if log else self.h.command(cmd)
+        self.store.flush()
         if not self.h.has_stage():
             return                          # desired state only: nothing to wait for
         settings = self.h.stage_settings()
@@ -574,7 +606,7 @@ class GridRunner:
             if clips is not None:
                 if not clips.ready:         # only ever true if arming fell behind
                     await clips.arm()
-                run.update(clips.open(key, lambda info, run=run: (run.update(info), self.store.save())))
+                run.update(clips.open(key, lambda info, run=run: (run.update(info), self.store.touch())))
                 run["t_clip_open_ns"] = self.h.perf_ns()
                 opened = True
             run["t_start_ns"] = self.h.perf_ns()
@@ -593,7 +625,7 @@ class GridRunner:
             if opened:
                 clips.close()
                 run["t_clip_close_ns"] = self.h.perf_ns()
-            self.store.save()
+            self.store.touch()
 
     def _make_clips(self, run_id: str, record: dict):
         clips = self.h.clips(self.store.folder / run_id, record) if self.h.clips else None
@@ -709,6 +741,7 @@ class GridRunner:
         self._manual_run = None
         saved = {a: dict(self.h.stage_settings().get(a) or {}) for a in "xyz"}
         clips = None
+        self.store.deferred = True          # writes go into travel, not into cells
         try:
             if stage:
                 for axis in "xyz":
@@ -737,6 +770,7 @@ class GridRunner:
             raise
         finally:
             entry["ended"] = _now_iso()
+            self.store.deferred = False
             if stage:
                 for axis, was in saved.items():
                     back = {k: was[k] for k in ("speed", "accel") if was.get(k)}
@@ -771,22 +805,22 @@ class GridRunner:
         recorded = self.store.data["markers"]["corners"]
         for i, name in enumerate(corners):
             self.cell = f"marker_{name}"
-            a_end, corner, b_end = (to_steps(grid, u, v) for u, v in paths[name])
+            path = [to_steps(grid, u, v) for u, v in paths[name]]
             rec = {"done": False, "status": "running", "started": _now_iso(),
                    "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
-                   "path_steps": [a_end, corner, b_end], "steps": [],
+                   "path_steps": path, "steps": [],
                    "t_start_ns": self.h.perf_ns(), "t_end_ns": None}
             if recorded.get(name, {}).get("done"):
                 rec["previous"] = [*recorded[name].pop("previous", []), recorded[name]]
             recorded[name] = rec
             self._steps = rec["steps"]
             try:
-                await self._move_to({**a_end, "y": y}, log=True)      # pressure untouched
+                await self._move_to({**path[0], "y": y}, log=True)    # pressure untouched
                 channel = s["channel"]
                 before = ([*self.h.pump_setpoints()] + [0.0] * channel)[channel - 1]
                 self._do({"set_pressure": {"channel": channel, "pressure": s["pressure"]}})
-                await self._move_to(corner, log=True)                 # one continuous L
-                await self._move_to(b_end, log=True)
+                for point in path[1:]:                                # one continuous line
+                    await self._move_to(point, log=True)
                 self._do({"set_pressure": {"channel": channel, "pressure": before}})
                 rec["done"], rec["status"] = True, "done"
             except asyncio.CancelledError:

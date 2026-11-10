@@ -1,6 +1,6 @@
 """FastAPI application: routes, WebSocket, device orchestration."""
 from __future__ import annotations
-import json, math, time, asyncio, threading, re, queue, os
+import json, math, time, asyncio, threading, re, queue, os, signal
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
@@ -206,8 +206,35 @@ def _start_all_devices(cfg: dict | None = None):
     log_event("SYSTEM", f"Devices requested: pumps={state.devices.pumps}, stage={state.devices.stage}")
 
 
+_stopping = False      # Ctrl+C was pressed: responses that never end must end
+
+
+def _end_streams_on_exit() -> None:
+    """Ctrl+C: uvicorn waits for every open response to finish before it shuts
+    down, and the video stream never finishes, so the server hung for as long as
+    a page was open. Tell the streams first, then hand the signal to uvicorn."""
+    if threading.current_thread() is not threading.main_thread():
+        return                                   # signals can only be set there
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        prev = signal.getsignal(sig)
+
+        def on_exit(signum, frame, prev=prev):
+            global _stopping
+            _stopping = True
+            try:
+                loop.call_soon_threadsafe(bus.emit, "shutdown")   # wake the streams
+            except RuntimeError:
+                pass                             # the loop is already closed
+            if callable(prev):
+                prev(signum, frame)
+
+        signal.signal(sig, on_exit)
+
+
 @app.on_event("startup")
 async def startup():
+    _end_streams_on_exit()
     cfg = _load_config()
     # P7C: the filter thread outlives individual sources -- a source switch
     # empties the pool rather than replacing the consumer. Started BEFORE the
@@ -1410,14 +1437,19 @@ async def console_ws(websocket: WebSocket):
             queue.put_nowait(entry)
         try: loop.call_soon_threadsafe(enqueue)
         except RuntimeError: pass
+    wake = lambda: receive(None)        # noqa: E731  Ctrl+C: end the wait below
     bus.on("log", receive)
+    bus.on("shutdown", wake)
     try:
         for entry in log_history(250): await websocket.send_json(entry)
-        while True: await websocket.send_json(await queue.get())
+        while not _stopping:
+            entry = await queue.get()
+            if entry is not None: await websocket.send_json(entry)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         bus.off("log", receive)
+        bus.off("shutdown", wake)
 
 # ── Trackers ────────────────────────────────────────────────────
 @app.get("/api/trackers")
@@ -1503,7 +1535,7 @@ async def trackers_ws(websocket: WebSocket):
     cursors: dict[str, int] = {}
     sequence = 0
     try:
-        while True:
+        while not _stopping:
             sequence += 1
             frames = _tracker_engine.telemetry(cursors)
             for frame in frames:
@@ -2645,8 +2677,11 @@ def _grid_fail(exc: Exception) -> HTTPException:
     return HTTPException(409 if msg.startswith(("BUSY", "NEEDS_CONFIRM")) else 400, msg)
 
 
-def _grid_payload() -> dict:
-    return {"data": _grid_store.data, **_grid.status(), "um_per_step": _um_per_step()}
+def _grid_payload() -> Response:
+    """The data as last saved, spliced in as text: re-encoding a big
+    grid_data.json here took ~7 ms of event loop per fetch, mid-cell."""
+    rest = json.dumps({**_grid.status(), "um_per_step": _um_per_step()})
+    return Response('{"data": ' + _grid_store.text + ", " + rest[1:], media_type="application/json")
 
 
 async def _grid_script(name) -> list:
@@ -3130,9 +3165,11 @@ async def stream_mjpeg():
     async def _gen():
         # Register/unregister inside the generator: a finally around the
         # StreamingResponse *return* runs before the response is consumed.
+        wake = lambda: _offer(retained[0])      # noqa: E731  ends the wait below
         bus.on("display_tick", forward)
+        bus.on("shutdown", wake)
         try:
-            while True:
+            while not _stopping:                # Ctrl+C ends the stream
                 try:
                     jpg = await asyncio.wait_for(q.get(), timeout=5.0)
                 except asyncio.TimeoutError:
@@ -3159,6 +3196,7 @@ async def stream_mjpeg():
                 yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
         finally:
             bus.off("display_tick", forward)
+            bus.off("shutdown", wake)
             unregister_frame_consumer()
 
     return StreamingResponse(_gen(), media_type="multipart/x-mixed-replace; boundary=frame")

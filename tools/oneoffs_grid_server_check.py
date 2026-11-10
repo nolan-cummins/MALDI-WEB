@@ -226,8 +226,11 @@ try:
     check("the clip closes the moment the cell ends",
           all(0 <= ms(g["t_end_ns"], g["t_clip_close_ns"]) < 2 for g in got))
     spent = [ms(g["t_start_ns"], g["t_end_ns"]) for g in got]
+    # Up to ~20 ms over is seen here, before and after grid_data.json writes
+    # moved into travel: GIL contention from clip finalizing and the test
+    # video's decoding, all in this one process. perf_counter records it.
     check("cells keep their timing while earlier clips encode (50 + 30 + 250 ms)",
-          all(330 <= s < 345 for s in spent), spent)
+          all(330 <= s < 360 for s in spent), spent)
     for _ in range(300):
         got = runs_of(split["cells"])
         if all(g.get("clip_state") != "encoding" for g in got):
@@ -305,12 +308,15 @@ try:
     check("all four corners are sprayed", all(corners[c]["done"] for c in "abcd"), corners.keys())
     a = [(x["cmd"], x["target"], x["value"]) for x in corners["a"]["steps"]]
     # origin (1000, 50, -200), 0.5 um/step, columns toward -X, rows toward +Z
-    check("corner a: leg end, pressure on, corner, other leg end, pressure back",
+    check("corner a (the triangle): leg end, pressure on, corner, other leg end, back, pressure back",
           a == [("move_abs", "x", 800.0), ("move_abs", "z", -400.0), ("move_abs", "y", 100.0),
                 ("set_pressure", 2, 300.0),
                 ("move_abs", "x", 1200.0), ("move_abs", "z", -400.0),
                 ("move_abs", "x", 1200.0), ("move_abs", "z", 0.0),
+                ("move_abs", "x", 800.0), ("move_abs", "z", -400.0),
                 ("set_pressure", 2, 0.0)], a)
+    check("the other corners stay open Ls",
+          [len(corners[c]["path_steps"]) for c in "abcd"] == [4, 3, 3, 3])
     check("nothing left to spray",
           "already sprayed" in api("POST", "/api/oneoffs/grid/markers/start", marks, expect=400))
     check("a respray asks first",

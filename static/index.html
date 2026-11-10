@@ -593,8 +593,12 @@
               <button id="btn-grid-apply" class="btn btn-sm" title="Generate the grid from these values">Apply grid</button>
               <span id="grid-msg" class="msg"></span>
             </div>
+            <div class="grid-row">
+              <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell" disabled>Move to</button>
+              <span id="grid-move-cell" class="subtle">click a cell</span>
+            </div>
             <div class="grid-canvas-wrap">
-              <canvas id="grid-canvas" title="The slide, seen from the emitter"></canvas>
+              <canvas id="grid-canvas" title="To scale, triangle marker top-left. Blue ring: the emitter. Purple outline: one auto run. Double-click: move there."></canvas>
               <div id="grid-hover" class="grid-hover subtle"></div>
             </div>
 
@@ -637,7 +641,7 @@
             <div class="grid-sub">Alignment markers</div>
             <div class="grid-fields">
               <label title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
-              <label title="Length of each leg of the L">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
+              <label title="Length of each leg. The top-left marker is closed into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
               <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
               <label>Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" value="0" /></label>
               <label title="Slide distance while spraying, from the origin's Y">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>

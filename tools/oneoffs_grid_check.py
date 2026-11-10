@@ -114,9 +114,12 @@ check("a cell's values are base + d_col*col + d_row*row",
       p["vars"]["P"] == 216 and p["y_um"] == 124 and p["target_steps"]["y"] == 50 + 200, p)
 check("flatten expands loops", len(ga.flatten(p["body"])) == 3 + 2 * 216, len(ga.flatten(p["body"])))
 paths = ga.marker_paths_um(GRID, 100, 300)
-check("marker a: corner outside the box, legs back along the edges",
-      paths["a"] == [(200, -100), (-100, -100), (-100, 200)], paths["a"])
-check("marker d mirrors it", paths["d"] == [(1660, 720), (1960, 720), (1960, 420)], paths["d"])
+check("marker a: corner outside the box, legs back along the edges, closed into a triangle",
+      paths["a"] == [(200, -100), (-100, -100), (-100, 200), (200, -100)], paths["a"])
+check("marker d mirrors it, as an open L", paths["d"] == [(1660, 720), (1960, 720), (1960, 420)], paths["d"])
+up = ga.marker_paths_um({**GRID, "dir_z": -GRID["dir_z"]}, 100, 300)
+check("rows the other way: the triangle is the last row's corner (top-left in the preview)",
+      [n for n, p in up.items() if len(p) == 4] == ["c"] and up["c"][0] == up["c"][-1], up["c"])
 check("a zero offset is refused", raises(ga.GridError, lambda: ga.clean_markers({"offset_um": 0})))
 
 # ── 3. the runner, on a fake rig ────────────────────────────────
@@ -199,8 +202,11 @@ class FakeClips:
 
     def open(self, key, on_done):
         self.rig.events.append(("open", key))
-        self.cbs.append(on_done)
         self.is_open = True
+        # As on the rig: the previous clip finishes encoding while this one records.
+        while self.cbs:
+            self.cbs.pop(0)({"clip_state": "done", "lossy": False, "frames_dropped": 0})
+        self.cbs.append(on_done)
         return {"clip": f"{self.dir.name}/clip_{key}", "clip_state": "encoding"}
 
     def close(self):
@@ -281,8 +287,18 @@ async def runner_checks(td: Path):
     check("and nothing moved", rig.events == [])
     check("a missing variable is refused",
           "variable P" in (raises(ga.GridError, lambda: runner.start_auto({**req, "vars": {}}, SPRAY)) or ""))
+    # Writes of grid_data.json belong in travel or after the run, never between
+    # a clip's open and its close (they stretched the waits on the rig).
+    in_cell, write_in_cell, real_save = [False], [], store.save
+    rig_open, rig_close = FakeClips.open, FakeClips.close
+    FakeClips.open = lambda self, *a: (in_cell.__setitem__(0, True), rig_open(self, *a))[1]
+    FakeClips.close = lambda self: (rig_close(self), in_cell.__setitem__(0, False))[0]
+    store.save = lambda: (write_in_cell.append(in_cell[0]), real_save())[1]
     runner.start_auto(req, SPRAY)
     await idle(runner)
+    store.save, FakeClips.open, FakeClips.close = real_save, rig_open, rig_close
+    check("an auto run writes grid_data.json only between cells or after, never inside one",
+          write_in_cell and not any(write_in_cell), write_in_cell)
     kinds = [e[0] for e in rig.events if e[0] in ("arm", "move_abs", "open", "script", "close", "finish")]
     cell_seq = ["move_abs"] * 3 + ["open", "script", "close"]
     check("per cell: move, open, script, close; armed before the first move; finish last",
@@ -359,17 +375,19 @@ async def stop_checks(td: Path, rig, store, runner):
     settings = {"offset_um": 62, "length_um": 124, "channel": 2, "pressure": 500, "y_um": 31}
     runner.start_markers({"settings": settings})
     await idle(runner)
-    a = [e for e in rig.events if e[0] in ("move_abs", "set_pressure")][:9]
+    a = [e for e in rig.events if e[0] in ("move_abs", "set_pressure")][:11]
     want = [("move_abs", "x", 1000 - 100), ("move_abs", "z", -200 - 100), ("move_abs", "y", 100),
             ("set_pressure", 2, 500.0),
             ("move_abs", "x", 1000 + 100), ("move_abs", "z", -300),
             ("move_abs", "x", 1100), ("move_abs", "z", -200 + 100),
+            ("move_abs", "x", 1000 - 100), ("move_abs", "z", -200 - 100),
             ("set_pressure", 2, 40.0)]
     flat = [(n, v.get("axis", v.get("channel")), v.get("distance", v.get("pressure"))) for n, v in a]
-    check("marker a: to leg A, pressure on, corner, leg B, pressure back", flat == want, flat)
+    check("marker a: to leg A, pressure on, corner, leg B, back to the start, pressure back", flat == want, flat)
     corners = store.data["markers"]["corners"]
-    check("all four markers are done, with timelines",
-          all(corners[c]["done"] and len(corners[c]["steps"]) == 9 for c in ga.CORNERS))
+    check("all four markers are done, with timelines (the triangle has one more move)",
+          all(corners[c]["done"] and len(corners[c]["steps"]) == (11 if c == "a" else 9) for c in ga.CORNERS),
+          {c: len(corners[c]["steps"]) for c in ga.CORNERS})
     check("nothing left to spray", "already sprayed" in (raises(ga.GridError, lambda: runner.start_markers(
         {"settings": settings})) or ""))
     check("a respray asks first", "NEEDS_CONFIRM" in (raises(ga.GridError, lambda: runner.start_markers(

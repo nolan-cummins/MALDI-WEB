@@ -5407,26 +5407,60 @@ $("btn-tracker-save").addEventListener("click", async () => {
     } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
   }
 
-  // The canvas is the slide as the emitter sees it. -X moves the stage right, so
-  // the spots run LEFT; -Z moves it down, so they run UP. Column 0 / row 0 is
-  // therefore wherever the directions put it, not always top-left.
+  // Marker lines in grid microns (u along the columns, v along the rows). A
+  // sprayed marker is drawn where it went; the rest from the fields, with the
+  // same geometry as marker_paths_um in gridarray.py.
+  function gridMarkerPaths(g) {
+    const off = gridNum("grid-m-offset") || 0, len = gridNum("grid-m-length") || 0;
+    const w = (g.cols - 1) * g.pitch_x_um, h = (g.rows - 1) * g.pitch_z_um, o = g.origin_steps;
+    const recorded = (gridS.data.markers || {}).corners || {}, closed = g.dir_z > 0 ? "a" : "c";
+    const paths = {};
+    [["a", -1, -1], ["b", 1, -1], ["c", -1, 1], ["d", 1, 1]].forEach(([name, su, sv]) => {
+      const rec = recorded[name] || {};
+      if (rec.path_steps && (rec.done || rec.status === "running")) {
+        paths[name] = rec.path_steps.map(p =>
+          [(p.x - o.x) * g.dir_x * g.um_per_step, (p.z - o.z) * g.dir_z * g.um_per_step]);
+        return;
+      }
+      const u = (su > 0 ? w : 0) + su * off, v = (sv > 0 ? h : 0) + sv * off;
+      paths[name] = [[u - su * len, v], [u, v], [u, v - sv * len]];
+      if (name === closed) paths[name].push(paths[name][0]);
+    });
+    return paths;
+  }
+
+  // The preview is to scale and always reads column 0 to N left to right: it is
+  // the slide held with the triangle marker top-left. Rows follow the stage
+  // (-Z moves it down, so later rows are higher up).
   function gridLayout() {
     const cv = $("grid-canvas"), g = gridDef();
     if (!g) return null;
     const W = cv.clientWidth || 380, H = cv.clientHeight || 300;
-    const L = 50, R = 24, T = 24, B = 40;
-    const size = Math.max(3, Math.min((W - L - R) / g.cols, (H - T - B) / g.rows, 34));
-    const gw = size * g.cols, gh = size * g.rows;
-    const x0 = L + (W - L - R - gw) / 2, y0 = T + (H - T - B - gh) / 2;
-    const ix = c => (g.dir_x > 0 ? c : g.cols - 1 - c), iy = r => (g.dir_z > 0 ? r : g.rows - 1 - r);
-    const cx = c => x0 + ix(c) * size + size / 2, cy = r => y0 + iy(r) * size + size / 2;
-    // Marker brackets: just outside each corner cell, legs pointing back in.
+    const L = 50, R = 12, T = 12, B = 40;
+    const pw = g.pitch_x_um, ph = g.pitch_z_um, paths = gridMarkerPaths(g);
+    // Everything drawn, in microns: the cell tiles and the markers.
+    let u0 = -pw / 2, u1 = (g.cols - 0.5) * pw, v0 = -ph / 2, v1 = (g.rows - 0.5) * ph;
+    for (const pts of Object.values(paths)) for (const [u, v] of pts) {
+      u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
+    }
+    const s = Math.min((W - L - R) / (u1 - u0), (H - T - B) / (v1 - v0), 40 / Math.max(pw, ph));
+    const bw = (u1 - u0) * s, bh = (v1 - v0) * s, vs = g.dir_z > 0 ? 1 : -1;
+    const bx = L + (W - L - R - bw) / 2, by = T + (H - T - B - bh) / 2;
+    const px = u => bx + (u - u0) * s, py = v => (vs > 0 ? by + (v - v0) * s : by + (v1 - v) * s);
     const markers = {};
-    [["a", -1, -1], ["b", 1, -1], ["c", -1, 1], ["d", 1, 1]].forEach(([name, su, sv]) => {
-      const ax = su * Math.sign(g.dir_x), ay = sv * Math.sign(g.dir_z), off = size / 2 + 7;
-      markers[name] = { x: cx(su < 0 ? 0 : g.cols - 1) + ax * off, y: cy(sv < 0 ? 0 : g.rows - 1) + ay * off, ax, ay };
-    });
-    return { W, H, size, x0, y0, gw, gh, ix, iy, cx, cy, g, markers };
+    for (const [name, pts] of Object.entries(paths)) markers[name] = pts.map(([u, v]) => [px(u), py(v)]);
+    return { W, H, g, cw: pw * s, ch: ph * s, vs, bx, by, bw, bh, markers,
+      cx: c => px(c * pw), cy: r => py(r * ph) };
+  }
+
+  // The cell under the emitter, from the stage's X and Z (Y is the distance).
+  function gridHere() {
+    const g = gridDef(), p = gridS.status && gridS.status.position;
+    if (!g || !p) return null;
+    const o = g.origin_steps;
+    const c = Math.round((p.x - o.x) * g.dir_x * g.um_per_step / g.pitch_x_um);
+    const r = Math.round((p.z - o.z) * g.dir_z * g.um_per_step / g.pitch_z_um);
+    return r >= 0 && r < g.rows && c >= 0 && c < g.cols ? gridKey(r, c) : null;
   }
 
   function gridHit(e) {
@@ -5434,14 +5468,19 @@ $("btn-tracker-save").addEventListener("click", async () => {
     if (!lay) return null;
     const rect = $("grid-canvas").getBoundingClientRect();
     const x = e.clientX - rect.left, y = e.clientY - rect.top, g = lay.g;
-    const ci = Math.floor((x - lay.x0) / lay.size), ri = Math.floor((y - lay.y0) / lay.size);
-    const inX = ci >= 0 && ci < g.cols, inY = ri >= 0 && ri < g.rows;
-    const col = lay.ix(ci), row = lay.iy(ri);          // ix/iy are their own inverses
+    // "+ 0" turns a rounded -0 into 0.
+    const col = Math.round((x - lay.cx(0)) / lay.cw) + 0;
+    const row = Math.round((y - lay.cy(0)) / (lay.vs * lay.ch)) + 0;
+    const inX = col >= 0 && col < g.cols, inY = row >= 0 && row < g.rows;
     if (inX && inY) return { row, col, key: gridKey(row, col) };
-    for (const [name, m] of Object.entries(lay.markers))
-      if (Math.abs(x - m.x) < 9 && Math.abs(y - m.y) < 9) return { marker: name };
-    if (inX && y >= lay.y0 + lay.gh && y < lay.y0 + lay.gh + 18) return { col };
-    if (inY && x < lay.x0 && x > lay.x0 - 24) return { row };
+    for (const [name, pts] of Object.entries(lay.markers))
+      for (let i = 1; i < pts.length; i++) {      // within 5 px of a leg
+        const [ax, ay] = pts[i - 1], [bx, by] = pts[i];
+        if (x >= Math.min(ax, bx) - 5 && x <= Math.max(ax, bx) + 5
+          && y >= Math.min(ay, by) - 5 && y <= Math.max(ay, by) + 5) return { marker: name };
+      }
+    if (inX && y >= lay.by + lay.bh && y < lay.by + lay.bh + 18) return { col };
+    if (inY && x < lay.bx && x > lay.bx - 24) return { row };
     return null;
   }
 
@@ -5463,45 +5502,86 @@ $("btn-tracker-save").addEventListener("click", async () => {
       ctx.fillText("Set origin, then Apply grid", W / 2, H / 2);
       return;
     }
-    const { g, size } = lay, auto = gridS.mode === "auto";
-    const gap = size >= 7 ? 1 : 0, current = gridS.status && gridS.status.busy ? gridS.status.cell : null;
+    const { g, cw, ch } = lay, auto = gridS.mode === "auto", here = gridHere();
+    const gap = Math.min(cw, ch) >= 7 ? 1 : 0, current = gridS.status && gridS.status.busy ? gridS.status.cell : null;
     const selRows = new Set(), selCols = new Set();
     for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) {
       const key = gridKey(r, c), runs = gridRuns(key), done = runs.some(q => q.status === "done");
-      const x = lay.cx(c) - size / 2 + gap, y = lay.cy(r) - size / 2 + gap, w = size - 2 * gap;
+      const x = lay.cx(c) - cw / 2 + gap, y = lay.cy(r) - ch / 2 + gap, w = cw - 2 * gap, h = ch - 2 * gap;
       const picked = auto && gridS.sel.has(key);
       if (picked) { selRows.add(r); selCols.add(c); }
       ctx.fillStyle = picked ? "#e03030" : done ? "#20a040" : runs.length ? "#7a5a10" : "#2c2c2c";
-      ctx.fillRect(x, y, w, w);
-      if (picked && done && w >= 8) { ctx.fillStyle = "#20a040"; ctx.fillRect(x + w / 2 - 2, y + w / 2 - 2, 4, 4); }
-      if (runs.some(q => q.lossy) && w >= 12) { ctx.fillStyle = "#ffb000"; ctx.textAlign = "center"; ctx.fillText("!", x + w - 4, y + 9); }
-      if (key === current) { ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 2; ctx.strokeRect(x - 1, y - 1, w + 2, w + 2); }
-      else if (key === gridS.detail) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x - 0.5, y - 0.5, w + 1, w + 1); }
+      ctx.fillRect(x, y, w, h);
+      if (picked && done && Math.min(w, h) >= 8) { ctx.fillStyle = "#20a040"; ctx.fillRect(x + w / 2 - 2, y + h / 2 - 2, 4, 4); }
+      if (runs.some(q => q.lossy) && Math.min(w, h) >= 12) { ctx.fillStyle = "#ffb000"; ctx.textAlign = "center"; ctx.fillText("!", x + w - 4, y + 9); }
+      // The emitter's cell: a blue ring, inside the edge so the outlines below still show.
+      if (key === here) {
+        const d = Math.min(w, h) >= 10 ? 2 : 0;
+        ctx.strokeStyle = "#30c0ff"; ctx.lineWidth = 2; ctx.strokeRect(x + d, y + d, w - 2 * d, h - 2 * d);
+      }
+      if (key === current) { ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 2; ctx.strokeRect(x - 1, y - 1, w + 2, h + 2); }
+      else if (key === gridS.detail) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1); }
     }
-    // Line numbers; a line holding a selected cell is lit.
-    const every = Math.ceil(13 / size);
+    // Each auto run's cells inside one thin outline; the hovered cell's run is lit.
+    const hoverKey = gridS.hover && gridS.hover.key, lit = hoverKey ? gridLastAuto(hoverKey) : null;
+    const inGrid = k => { const [r, c] = k.slice(1).split("c").map(Number); return r < g.rows && c < g.cols; };
+    const runs = (gridS.data.auto_runs || []).filter(a => (a.cells || []).length);
+    for (const a of [...runs.filter(a => a.id !== lit), ...runs.filter(a => a.id === lit)]) {
+      const set = new Set(a.cells.filter(inGrid));
+      ctx.strokeStyle = a.id === lit ? "#d8a8ff" : "rgba(190,150,255,0.45)";
+      ctx.lineWidth = a.id === lit ? 2 : 1;
+      ctx.beginPath();
+      for (const k of set) {
+        const [r, c] = k.slice(1).split("c").map(Number);
+        const x0 = lay.cx(c) - cw / 2, x1 = lay.cx(c) + cw / 2;
+        const yA = lay.cy(r) - lay.vs * ch / 2, yB = lay.cy(r) + lay.vs * ch / 2;   // toward r-1, r+1
+        const edge = (x, y, X, Y) => { ctx.moveTo(x, y); ctx.lineTo(X, Y); };
+        if (!set.has(gridKey(r, c - 1))) edge(x0, yA, x0, yB);
+        if (!set.has(gridKey(r, c + 1))) edge(x1, yA, x1, yB);
+        if (!set.has(gridKey(r - 1, c))) edge(x0, yA, x1, yA);
+        if (!set.has(gridKey(r + 1, c))) edge(x0, yB, x1, yB);
+      }
+      ctx.stroke();
+    }
+    // Selecting: what a click (or the drag in progress) would change, before it does.
+    if (auto && gridS.selecting && gridS.hover) {
+      const t = gridSelTargets(gridS.hover, gridS.drag);
+      if (t) {
+        ctx.fillStyle = t.add ? "rgba(255,90,90,0.45)" : "rgba(10,10,10,0.6)";
+        for (const k of t.keys) {
+          const [r, c] = k.slice(1).split("c").map(Number);
+          ctx.fillRect(lay.cx(c) - cw / 2 + gap, lay.cy(r) - ch / 2 + gap, cw - 2 * gap, ch - 2 * gap);
+        }
+      }
+    }
+    if (hoverKey) {                         // the cell under the mouse
+      const [r, c] = hoverKey.slice(1).split("c").map(Number);
+      ctx.strokeStyle = "rgba(255,255,255,0.7)"; ctx.lineWidth = 1;
+      ctx.strokeRect(lay.cx(c) - cw / 2 + 0.5, lay.cy(r) - ch / 2 + 0.5, cw - 1, ch - 1);
+    }
+    // Line numbers, outside the markers; a line holding a selected cell is lit.
     ctx.textAlign = "center";
-    for (let c = 0; c < g.cols; c += every) {
+    for (let c = 0; c < g.cols; c += Math.ceil(13 / cw)) {
       ctx.fillStyle = selCols.has(c) ? "#ff7070" : "#999";
-      ctx.fillText(c, lay.cx(c), lay.y0 + lay.gh + 12);
+      ctx.fillText(c, lay.cx(c), lay.by + lay.bh + 12);
     }
     ctx.textAlign = "right";
-    for (let r = 0; r < g.rows; r += every) {
+    for (let r = 0; r < g.rows; r += Math.ceil(11 / ch)) {
       ctx.fillStyle = selRows.has(r) ? "#ff7070" : "#999";
-      ctx.fillText(r, lay.x0 - 5, lay.cy(r) + 3);
+      ctx.fillText(r, lay.bx - 5, lay.cy(r) + 3);
     }
     // Overall size: width under the grid, height on its left.
     ctx.fillStyle = "#bbb"; ctx.textAlign = "center";
-    ctx.fillText(`X  ${gridUm((g.cols - 1) * g.pitch_x_um)}`, lay.x0 + lay.gw / 2, lay.y0 + lay.gh + 27);
-    ctx.save(); ctx.translate(lay.x0 - 34, lay.y0 + lay.gh / 2); ctx.rotate(-Math.PI / 2);
+    ctx.fillText(`X  ${gridUm((g.cols - 1) * g.pitch_x_um)}`, (lay.cx(0) + lay.cx(g.cols - 1)) / 2, lay.by + lay.bh + 27);
+    ctx.save(); ctx.translate(lay.bx - 34, (lay.cy(0) + lay.cy(g.rows - 1)) / 2); ctx.rotate(-Math.PI / 2);
     ctx.fillText(`Z  ${gridUm((g.rows - 1) * g.pitch_z_um)}`, 0, 0); ctx.restore();
     // Alignment markers: red until sprayed, green after, amber while spraying.
     const corners = (gridS.data.markers || {}).corners || {};
-    ctx.lineWidth = 2;
-    for (const [name, m] of Object.entries(lay.markers)) {
+    ctx.lineWidth = 2; ctx.lineJoin = "round";
+    for (const [name, pts] of Object.entries(lay.markers)) {
       ctx.strokeStyle = current === `marker_${name}` ? "#ffb000" : (corners[name] || {}).done ? "#20e020" : "#e03030";
       ctx.beginPath();
-      ctx.moveTo(m.x - m.ax * 9, m.y); ctx.lineTo(m.x, m.y); ctx.lineTo(m.x, m.y - m.ay * 9);
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
       ctx.stroke();
     }
   }
@@ -5593,10 +5673,21 @@ $("btn-tracker-save").addEventListener("click", async () => {
       split: $("grid-split").checked, record: gridRecordRequest() };
   }
 
+  // The auto run a cell last belonged to: its outline lights on hover.
+  function gridLastAuto(key) {
+    const run = [...gridRuns(key)].reverse().find(r => r.mode === "auto");
+    return run ? run.run_id : null;
+  }
+
   function gridShowHover(hit) {
     const g = gridDef(), el = $("grid-hover");
+    const same = (a, b) => (a && a.key) === (b && b.key) && (a && a.row) === (b && b.row)
+      && (a && a.col) === (b && b.col) && (a && a.marker) === (b && b.marker);
+    if (!same(gridS.hover, hit)) { gridS.hover = hit; gridDraw(); }
     if (!g || !hit || hit.key == null) { el.textContent = ""; return; }
     let text = `r${hit.row} c${hit.col} · X ${gridUm(hit.col * g.pitch_x_um)} · Z ${gridUm(hit.row * g.pitch_z_um)}`;
+    const ran = gridLastAuto(hit.key);
+    if (ran) text = `${ran.replace(/^run_\d{8}-(\d\d)(\d\d)(\d\d)_auto$/, "run $1:$2:$3")} · ${text}`;
     if (gridS.mode === "auto") {
       text += ` · Y ${gridUm(gridRamp(GRID_Y, hit.row, hit.col))}`;
       for (const name of gridScriptVars()) text += ` · ${name} = ${+gridRamp(name, hit.row, hit.col).toFixed(4)}`;
@@ -5607,28 +5698,37 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // Select: a click toggles; a drag adds (or, started on a selected cell,
   // removes) the rectangle; a line number toggles its whole line. Cells that
   // already have a run are skipped by drags and lines; a click on one asks.
-  async function gridSelectHit(hit, from) {
+  // What a click (or a drag from `from`) here would do: { keys, add }. Shared by
+  // the hover preview and the click, so the preview is what happens.
+  function gridSelTargets(hit, from) {
     const g = gridDef();
-    if (hit.key != null && from && from.key !== hit.key) {
-      const add = !gridS.sel.has(from.key) || gridDone(from.key);
+    if (!g || !hit) return null;
+    if (hit.key != null && from && from.key != null && from.key !== hit.key) {
+      const add = !gridS.sel.has(from.key) || gridDone(from.key), keys = [];
       for (let r = Math.min(from.row, hit.row); r <= Math.max(from.row, hit.row); r++)
-        for (let c = Math.min(from.col, hit.col); c <= Math.max(from.col, hit.col); c++) {
-          const k = gridKey(r, c);
-          if (!add) gridS.sel.delete(k); else if (!gridDone(k)) gridS.sel.add(k);
-        }
-    } else if (hit.key != null) {
-      if (gridS.sel.has(hit.key)) gridS.sel.delete(hit.key);
-      else if (!gridDone(hit.key) || await askConfirm({ title: "Select a cell that already has a run?",
-        body: `${hit.key} has been run. Another run there is added to its record; nothing is overwritten.`,
-        okLabel: "Select it" })) gridS.sel.add(hit.key);
-    } else if (hit.row != null || hit.col != null) {
-      const keys = [];
-      for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++)
-        if ((hit.row == null || hit.row === r) && (hit.col == null || hit.col === c) && !gridDone(gridKey(r, c)))
-          keys.push(gridKey(r, c));
-      const all = keys.every(k => gridS.sel.has(k));
-      for (const k of keys) all ? gridS.sel.delete(k) : gridS.sel.add(k);
+        for (let c = Math.min(from.col, hit.col); c <= Math.max(from.col, hit.col); c++)
+          if (!add || !gridDone(gridKey(r, c))) keys.push(gridKey(r, c));
+      return { keys, add };
     }
+    if (hit.key != null) return { keys: [hit.key], add: !gridS.sel.has(hit.key) };
+    if (hit.row == null && hit.col == null) return null;
+    const keys = [];
+    for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++)
+      if ((hit.row == null || hit.row === r) && (hit.col == null || hit.col === c) && !gridDone(gridKey(r, c)))
+        keys.push(gridKey(r, c));
+    return { keys, add: !keys.every(k => gridS.sel.has(k)) };
+  }
+
+  async function gridSelectHit(hit, from) {
+    const t = gridSelTargets(hit, from);
+    if (!t) return;
+    // A single cell that has been run asks first; drags and lines skip those.
+    const single = hit.key != null && t.keys.length === 1 && t.keys[0] === hit.key && !(from && from.key !== hit.key);
+    if (single && t.add && gridDone(hit.key) && !await askConfirm({ title: "Select a cell that already has a run?",
+      body: `${hit.key} has been run. Another run there is added to its record; nothing is overwritten.`,
+      okLabel: "Select it" })) return;
+    for (const k of t.keys) t.add ? gridS.sel.add(k) : gridS.sel.delete(k);
+    gridS.lastToggle = single ? { key: hit.key, add: t.add, at: performance.now() } : null;
     gridSelCount(); gridDraw();
   }
 
@@ -5709,17 +5809,28 @@ $("btn-tracker-save").addEventListener("click", async () => {
     } catch (e) { if (gridS.detail === key) { gridS.plan = { cell: key, error: e.message }; gridRenderDetail(); } }
   }
 
+  // The line under Apply grid: the clicked cell, and the button that goes there.
+  function gridMoveRow() {
+    const g = gridDef(), key = gridS.detail, cell = !!g && !!key && !key.startsWith("marker_");
+    $("btn-grid-move").disabled = !cell || !!(gridS.status && gridS.status.busy);
+    if (!cell) { $("grid-move-cell").textContent = "click a cell"; return; }
+    const [r, c] = key.slice(1).split("c").map(Number);
+    $("grid-move-cell").textContent = `Row ${r}, column ${c} · X ${gridUm(c * g.pitch_x_um)} · Z ${gridUm(r * g.pitch_z_um)}`;
+  }
+
   function gridRenderDetail() {
     const box = $("grid-detail"), g = gridDef(), key = gridS.detail;
     if (!box) return;
-    box.hidden = !g || !key;
-    if (box.hidden) return;
+    gridMoveRow();
     box.textContent = "";
-    const head = document.createElement("div");
-    head.className = "grid-row";
-    const h = document.createElement("h4");
-    head.appendChild(h);
+    box.hidden = true;        // shown below only when it has something to show
+    if (!g || !key) return;
     if (key.startsWith("marker_")) {
+      const head = document.createElement("div");
+      head.className = "grid-row";
+      const h = document.createElement("h4");
+      head.appendChild(h);
+      box.hidden = false;
       const name = key.slice(7), rec = ((gridS.data.markers || {}).corners || {})[name];
       h.textContent = `Marker ${name.toUpperCase()}` + (rec ? ` · ${rec.status}` : " · not sprayed");
       if (rec && rec.done) {
@@ -5732,22 +5843,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (rec) box.appendChild(gridStepsTable(rec.steps || [], rec));
       return;
     }
-    const [r, c] = key.slice(1).split("c").map(Number);
-    h.textContent = `Row ${r}, column ${c} · X ${gridUm(c * g.pitch_x_um)} · Z ${gridUm(r * g.pitch_z_um)}`;
-    const move = document.createElement("button");
-    move.className = "btn btn-sm"; move.textContent = "Move to"; move.title = "Move the stage's X and Z to this cell";
-    move.addEventListener("click", async () => {
-      try { await api("POST", "/api/oneoffs/grid/move", { cell: key }); } catch (e) { toast(e.message, "err"); }
-      gridPoll();
-    });
-    head.appendChild(move);
-    box.appendChild(head);
     const runs = gridRuns(key);
     for (const run of [...runs].reverse()) box.appendChild(gridRunBlock(run));
+    box.hidden = !runs.length;
     // In automatic mode, what WILL happen here, greyed.
     if (gridS.mode === "auto" && $("grid-script-sel").value) {
       const p = gridS.plan && gridS.plan.cell === key ? gridS.plan : null;
       if (!p) { gridFetchPlan(key); return; }
+      box.hidden = false;
       const note = document.createElement("div");
       note.className = "subtle grid-planned";
       note.textContent = p.error ? `Cannot run here: ${p.error}`
@@ -5767,6 +5870,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     mk.textContent = busy && s.job === "markers" ? "Stop" : "Spray markers";
     mk.disabled = busy && s.job !== "markers";
     for (const id of ["btn-grid-origin", "btn-grid-apply"]) $(id).disabled = busy;
+    gridMoveRow();
     const where = s.cell ? ` · ${s.cell.replace("marker_", "marker ")}` : "";
     setMsg($("grid-status"), s.error ? s.error
       : busy ? `${s.job}${where}${s.total > 1 ? ` · ${s.done}/${s.total}` : ""}` : "", s.error ? "err" : "ok");
@@ -5778,10 +5882,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     let s;
     try { s = await api("GET", "/api/oneoffs/grid/status"); } catch (e) { return; }
     const moved = !gridS.status || gridS.status.cell !== s.cell || gridS.status.busy !== s.busy;
+    const was = gridHere();
     gridS.status = s;
     if (s.rev !== gridS.rev) {
       try { gridApply(await api("GET", "/api/oneoffs/grid/data")); } catch (e) { /* next tick */ }
-    } else if (moved) gridDraw();
+    } else if (moved || was !== gridHere()) gridDraw();
     gridSyncButtons();
   }
 
@@ -5853,6 +5958,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("btn-grid-origin").addEventListener("click", () => gridDefine(true));
     $("btn-grid-apply").addEventListener("click", () => gridDefine(false));
     $("btn-grid-run").addEventListener("click", gridRun);
+    $("btn-grid-move").addEventListener("click", async () => {
+      try { await api("POST", "/api/oneoffs/grid/move", { cell: gridS.detail }); } catch (e) { toast(e.message, "err"); }
+      gridPoll();
+    });
     $("btn-grid-markers").addEventListener("click", () => gridMarkers(null));
     for (const b of $("grid-mode").querySelectorAll("button"))
       b.addEventListener("click", () => { gridSetMode(b.dataset.mode); gridPersist(); });
@@ -5871,21 +5980,41 @@ $("btn-tracker-save").addEventListener("click", async () => {
     });
     const settings = [...Object.values(GRID_WAITS), ...Object.values(GRID_MARKERS), "grid-order",
       "grid-serp", "grid-speed", "grid-accel", "grid-split"];
-    for (const id of settings) $(id).addEventListener("change", () => { gridWaitSummary(); gridPersist(); });
+    for (const id of settings) $(id).addEventListener("change", () => { gridWaitSummary(); gridPersist(); gridDraw(); });
 
     const cv = $("grid-canvas");
-    cv.addEventListener("mousemove", e => gridShowHover(gridHit(e)));
+    cv.addEventListener("mousemove", e => {
+      if (!e.buttons) gridS.drag = null;    // released outside the canvas
+      gridShowHover(gridHit(e));
+    });
     cv.addEventListener("mouseleave", () => gridShowHover(null));
     cv.addEventListener("mousedown", e => { gridS.drag = gridHit(e); });
     cv.addEventListener("mouseup", e => {
       const from = gridS.drag, hit = gridHit(e);
       gridS.drag = null;
       if (!hit) return;
+      if (e.detail >= 2 && hit.key != null) return;   // the second click of a double-click: see dblclick
+      gridDraw();                                      // the drag preview ends
       if (hit.marker) { gridS.detail = `marker_${hit.marker}`; gridDraw(); gridRenderDetail(); return; }
       if (gridS.mode === "auto" && gridS.selecting) { gridSelectHit(hit, from && from.key != null ? from : null); return; }
       if (hit.key == null) return;
       gridS.detail = hit.key; gridS.plan = null;
       gridDraw(); gridRenderDetail();
+    });
+    // Double-click: move the stage there. While selecting, the first click's
+    // toggle is undone, so a double-click never changes the selection.
+    cv.addEventListener("dblclick", async e => {
+      const hit = gridHit(e);
+      if (!hit || hit.key == null) return;
+      const t = gridS.lastToggle;
+      if (gridS.selecting && t && t.key === hit.key && performance.now() - t.at < 1000) {
+        t.add ? gridS.sel.delete(t.key) : gridS.sel.add(t.key);
+        gridS.lastToggle = null; gridSelCount();
+      }
+      gridS.detail = hit.key; gridS.plan = null;
+      gridDraw(); gridRenderDetail();
+      try { await api("POST", "/api/oneoffs/grid/move", { cell: hit.key }); } catch (err) { toast(err.message, "err"); }
+      gridPoll();
     });
 
     // The workspace is the Recording tab's Folder: follow it.
