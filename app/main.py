@@ -327,6 +327,31 @@ def _asset_token() -> str:
     return str(int(newest))
 
 
+def _first_paint(html: str) -> str:
+    """Fill in the device chips and the frame shape as of now. The page used to
+    wait for its first /ws state for both: for that moment the chips were
+    missing and the video was drawn at a default 16:10, stretched. The page's
+    renderChips() and updateUI() take over from the first state message."""
+    import html as _html
+    with state_lock:
+        st = json.loads(state.to_json())
+    w, h = st.get("frame_w") or 0, st.get("frame_h") or 0
+    if w and h:
+        html = html.replace('<html lang="en">',
+                            f'<html lang="en" style="--stream-ar: {w / h:.6f}; --stream-aspect: {w} / {h}">', 1)
+    # The same classes as renderChips() in app.js.
+    ok, warn = {"streaming", "connected", "video", "live"}, {"connecting", "stopped", "starting"}
+    chips = []
+    for name, status in (st.get("devices") or {}).items():
+        wd = ((st.get("watchdog") or {}).get(name) or {}).get("state", "")
+        cls = ("chip-ok" if status in ok else "chip-warn" if status in warn
+               else "chip-idle" if status in ("unavailable", "disconnected") else "chip-err")
+        if wd and wd != "healthy":
+            cls = "chip-warn" if wd in ("degraded", "unresponsive", "recovering") else "chip-err"
+        chips.append(f'<span class="device-chip {cls}">{_html.escape(f"{name}: {status}")}</span>')
+    return html.replace('<div id="device-status"></div>', f'<div id="device-status">{"".join(chips)}</div>', 1)
+
+
 @app.get("/")
 async def index():
     """Serve index.html with cache-busted asset URLs.
@@ -340,6 +365,7 @@ async def index():
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     token = _asset_token()
     html = _ASSET_RE.sub(lambda m: f'{m.group("attr")}/static/{m.group("name")}?v={token}', html)
+    html = _first_paint(html)
     return Response(content=html, media_type="text/html",
                     headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
