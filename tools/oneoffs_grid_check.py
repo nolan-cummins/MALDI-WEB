@@ -1,0 +1,416 @@
+"""Array-wise (hybrid) one-off, offline: no server, camera, pumps or stage.
+
+    python tools/oneoffs_grid_check.py
+"""
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.commands import (CommandError, bind_vars, script_vars,   # noqa: E402
+                          validate_script)
+from app.scripts import (ScriptEngine, ScriptError, list_scripts,  # noqa: E402
+                         load_script, save_script)
+
+fails = []
+
+
+def check(name, cond, info=""):
+    print(("ok: " if cond else "FAIL: ") + name + ("" if cond else f"  {info}"))
+    if not cond:
+        fails.append(name)
+
+
+def raises(exc, fn):
+    try:
+        fn()
+    except exc as e:
+        return str(e)
+    return None
+
+
+# ── 1. script variables ─────────────────────────────────────────
+TEMPLATE = [{"set_pressure": {"channel": 2, "pressure": "$P"}}, {"wait": "$T"},
+            {"loop": {"count": "$N", "commands": [{"move_x": "$D"}, {"wait": "$T"}]}},
+            {"zero_pressure": {"channel": 2}}]
+check("variables are found in order, once each", script_vars(TEMPLATE) == ["P", "T", "N", "D"],
+      script_vars(TEMPLATE))
+check("a template is refused by strict validation",
+      "has no value" in (raises(CommandError, lambda: validate_script(TEMPLATE)) or ""))
+check("a template validates when variables are allowed",
+      validate_script(TEMPLATE, allow_vars=True) is TEMPLATE)
+check("a variable cannot stand for a choice",
+      "cannot be a variable" in (raises(CommandError, lambda: validate_script(
+          [{"move_abs": {"axis": "$A", "distance": 1}}], allow_vars=True)) or ""))
+bound = bind_vars(TEMPLATE, {"P": 620.0, "T": 250, "N": 2.0, "D": -5})
+check("bind puts the numbers in", bound[0]["set_pressure"]["pressure"] == 620.0
+      and bound[1] == {"wait": 250} and bound[2]["loop"]["count"] == 2, bound)
+check("bind leaves the template alone", TEMPLATE[1] == {"wait": "$T"})
+check("a missing value is an error",
+      "Variable D has no value" in (raises(CommandError, lambda: bind_vars(
+          TEMPLATE, {"P": 1, "T": 1, "N": 1})) or ""))
+check("a bound value is validated (negative pressure)",
+      raises(CommandError, lambda: bind_vars(TEMPLATE, {"P": -1, "T": 1, "N": 1, "D": 1})) is not None)
+check("a bound value is validated (non-integer count)",
+      raises(CommandError, lambda: bind_vars(TEMPLATE, {"P": 1, "T": 1, "N": 1.5, "D": 1})) is not None)
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td)
+    save_script(d, "tmpl", TEMPLATE)
+    save_script(d, "plain", [{"wait": 1}])
+    listed = {s["name"]: s["vars"] for s in list_scripts(d)}
+    check("the list names each script's variables",
+          listed == {"plain": [], "tmpl": ["P", "T", "N", "D"]}, listed)
+    check("a template loads back unchanged", load_script(d, "tmpl") == TEMPLATE)
+    save_script(d, "tmpl", [{"wait": 5}])
+    check("the variable cache follows the file",
+          {s["name"]: s["vars"] for s in list_scripts(d)}["tmpl"] == [])
+
+steps = []
+engine = ScriptEngine(None, None)
+engine.on_step = lambda name, value, t: steps.append((name, value, t))
+msg = raises(ScriptError, lambda: asyncio.run(engine.run(TEMPLATE)))
+check("the engine refuses an unbound template", msg and "P, T, N, D" in msg, msg)
+check("nothing ran", steps == [])
+asyncio.run(engine.run(bind_vars(TEMPLATE, {"P": 5, "T": 1, "N": 2, "D": 3})))
+names = [s[0] for s in steps]
+check("every command is logged, loop children included, the loop itself not",
+      names == ["set_pressure", "wait", "move_x", "wait", "move_x", "wait", "zero_pressure"], names)
+check("step times never go backwards", all(a[2] <= b[2] for a, b in zip(steps, steps[1:])))
+
+# ── 2. geometry, order, waits ───────────────────────────────────
+from app.oneoffs import gridarray as ga   # noqa: E402
+
+GRID = ga.clean_grid({"origin_steps": {"x": 1000, "y": 50, "z": -200}, "dir_x": -1, "dir_z": 1,
+                      "pitch_x_um": 620, "pitch_z_um": 310, "rows": 3, "cols": 4,
+                      "um_per_step": 0.62})
+check("-X columns go down in X, +Z rows go up in Z",
+      ga.cell_steps(GRID, 2, 3) == {"x": 1000 - 3000, "z": -200 + 1000}, ga.cell_steps(GRID, 2, 3))
+check("the origin cell is the origin", ga.cell_steps(GRID, 0, 0) == {"x": 1000, "z": -200})
+odd = ga.clean_grid({**GRID, "pitch_x_um": 100})
+check("steps are rounded per cell, never accumulated",
+      [ga.cell_steps(odd, 0, c)["x"] for c in range(4)] == [1000, 839, 677, 516],
+      [ga.cell_steps(odd, 0, c)["x"] for c in range(4)])
+check("totals", ga.totals_um(GRID) == (1860, 620))
+check("bad input is refused, not clamped",
+      all(raises(ga.GridError, lambda g=g: ga.clean_grid({**GRID, **g}))
+          for g in ({"rows": 0}, {"cols": 201}, {"pitch_x_um": 0}, {"dir_x": 2}, {"rows": 2.5})))
+KEYS = [ga.cell_key(r, c) for r in range(2) for c in range(3)]
+check("rows first, serpentine",
+      ga.order_cells(KEYS) == [(0, 0), (0, 1), (0, 2), (1, 2), (1, 1), (1, 0)], ga.order_cells(KEYS))
+check("columns first, no serpentine",
+      ga.order_cells(KEYS, "cols", False) == [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)])
+W = ga.clean_waits({"settle": 5, "cell": 100, "row": 1000, "col": 10})
+check("waits add: same row", ga.wait_after(W, (0, 0), (0, 1)) == 110)
+check("waits add: row change only", ga.wait_after(W, (0, 2), (1, 2)) == 1100)
+check("waits add: both change", ga.wait_after(W, (0, 2), (1, 0)) == 1110)
+check("the last cell gets the cell wait only", ga.wait_after(W, (1, 0), None) == 100)
+p = ga.plan_cell(GRID, TEMPLATE, {n: {"base": 10, "d_col": 2, "d_row": 100} for n in "PTND"},
+                 {"base": 0, "d_col": 0, "d_row": 62}, 2, 3)
+check("a cell's values are base + d_col*col + d_row*row",
+      p["vars"]["P"] == 216 and p["y_um"] == 124 and p["target_steps"]["y"] == 50 + 200, p)
+check("flatten expands loops", len(ga.flatten(p["body"])) == 3 + 2 * 216, len(ga.flatten(p["body"])))
+paths = ga.marker_paths_um(GRID, 100, 300)
+check("marker a: corner outside the box, legs back along the edges",
+      paths["a"] == [(200, -100), (-100, -100), (-100, 200)], paths["a"])
+check("marker d mirrors it", paths["d"] == [(1660, 720), (1960, 720), (1960, 420)], paths["d"])
+check("a zero offset is refused", raises(ga.GridError, lambda: ga.clean_markers({"offset_um": 0})))
+
+# ── 3. the runner, on a fake rig ────────────────────────────────
+from app.commands import validate_command   # noqa: E402
+
+
+class Rig:
+    """Stage, pumps, script engine and clock, all fake. The stage reaches its
+    target during the next sleep unless `stuck`."""
+
+    def __init__(self, has_stage=True):
+        self.t = 0.0
+        self.pos = {"x": 0.0, "y": 0.0, "z": 0.0}
+        self.target = dict(self.pos)
+        self.setpoints = [0.0, 0.0]
+        self.settings = {a: {"speed": 1000, "accel": 500} for a in "xyz"}
+        self.events, self.has, self.stuck, self.hold, self.waiting = [], has_stage, False, False, False
+        self.runner, self.hold_script, self.lag = None, False, 0
+
+    def perf(self):
+        self.t += 1e-6
+        return int(self.t * 1e9)
+
+    async def sleep(self, s):
+        self.t += s
+        if self.lag > 0:                 # still one step short of everywhere
+            self.lag -= 1
+            self.pos = {a: v - 1.0 for a, v in self.target.items()}
+        elif not self.stuck:
+            self.pos = dict(self.target)
+        self.waiting = True
+        while self.hold:
+            await asyncio.sleep(0)
+        self.waiting = False
+        await asyncio.sleep(0)
+
+    def command(self, cmd):
+        name, value = validate_command(cmd)
+        self.events.append((name, value))
+        if name == "move_abs":
+            self.target[value["axis"]] = float(value["distance"])
+        elif name == "set_pressure":
+            self.setpoints[value["channel"] - 1] = value["pressure"]
+        elif name == "zero_pressure":
+            self.setpoints[value["channel"] - 1] = 0.0
+        elif name == "set_stage":
+            self.settings[value["axis"]].update({k: v for k, v in value.items() if k != "axis"})
+        self.runner.on_command({"name": name.replace("zero_pressure", "set_pressure"), **value,
+                                "hardware_sent": True})
+
+    async def run_script(self, body, on_step):
+        self.events.append(("script", None))
+        for cmd in body:
+            name, value = validate_command(cmd)
+            on_step(name, value, self.perf())
+            if name == "wait":
+                self.hold = self.hold_script     # a test can freeze the run here
+                await self.sleep(value["ms"] / 1000)
+            else:
+                self.command({name: value})
+
+    def hooks(self, clips=None):
+        return ga.GridHooks(
+            run_script=self.run_script, stop_script=lambda: self.events.append(("stop_script", None)),
+            command=self.command, position=lambda: dict(self.pos if self.has else self.target),
+            has_stage=lambda: self.has, stage_settings=lambda: self.settings,
+            pump_setpoints=lambda: list(self.setpoints),
+            stage_stop=lambda: self.events.append(("stage_stop", None)),
+            clips=clips, perf_ns=self.perf, wall=lambda: 1.7e9 + self.t, clock=lambda: self.t,
+            sleep=self.sleep)
+
+
+class FakeClips:
+    def __init__(self, rig, run_dir):
+        self.rig, self.dir, self.ready, self.cbs, self.is_open = rig, run_dir, False, [], False
+
+    async def arm(self):
+        self.rig.events.append(("arm", None))
+        self.ready = True
+
+    def open(self, key, on_done):
+        self.rig.events.append(("open", key))
+        self.cbs.append(on_done)
+        self.is_open = True
+        return {"clip": f"{self.dir.name}/clip_{key}", "clip_state": "encoding"}
+
+    def close(self):
+        if self.is_open:
+            self.rig.events.append(("close", None))
+        self.is_open = False
+
+    async def finish(self):
+        self.rig.events.append(("finish", None))
+        for cb in self.cbs:
+            cb({"clip_state": "done", "lossy": False, "frames_dropped": 0})
+
+
+def make(folder, has_stage=True):
+    rig = Rig(has_stage)
+    store = ga.GridStore()
+    store.load(str(folder))
+    runner = ga.GridRunner(store, rig.hooks(lambda run_dir, record: FakeClips(rig, run_dir)))
+    rig.runner = runner
+    return rig, store, runner
+
+
+async def idle(runner):
+    while runner.busy:
+        await asyncio.sleep(0)
+    for _ in range(5):
+        await asyncio.sleep(0)       # background clip finishes
+
+
+PLAIN = [{"set_pressure": {"channel": 2, "pressure": 600}}, {"wait": 250},
+         {"zero_pressure": {"channel": 2}}]
+SPRAY = [{"set_pressure": {"channel": 2, "pressure": "$P"}}, {"wait": 50},
+         {"zero_pressure": {"channel": 2}}]
+
+
+async def runner_checks(td: Path):
+    # manual
+    rig, store, runner = make(td / "a")
+    check("no grid yet", raises(ga.GridError, lambda: runner.start_move("r0c0")))
+    store.define(GRID)
+    check("grid_data.json is written", (td / "a" / ga.FILE).is_file())
+    msg = raises(ga.GridError, lambda: runner.start_manual("r1c2", "plain", PLAIN))
+    check("a manual run needs the stage at the cell", msg and "Move to it first" in msg, msg)
+    runner.start_move("r1c2")
+    await idle(runner)
+    check("Move to goes to the cell, X and Z only",
+          rig.pos == {"x": 1000 - 2000, "y": 0.0, "z": -200 + 500}, rig.pos)
+    check("a template is refused in manual",
+          "automatic" in (raises(ga.GridError, lambda: runner.start_manual("r1c2", "t", SPRAY)) or ""))
+    runner.start_manual("r1c2", "plain", PLAIN)
+    await idle(runner)
+    run = store.data["cells"]["r1c2"]["runs"][0]
+    rows = [(s["cmd"], s["target"], s["value"]) for s in run["steps"]]
+    check("the timeline has every call and the wait",
+          rows == [("set_pressure", 2, 600.0), ("wait", None, 250.0), ("zero_pressure", 2, 0.0)], rows)
+    check("hardware rows say whether they were sent",
+          [s.get("sent") for s in run["steps"]] == [True, None, True], run["steps"])
+    check("the run is done, timed and anchored",
+          run["status"] == "done" and run["t_start_ns"] < run["steps"][0]["t_ns"] < run["t_end_ns"]
+          and run["clock"]["unix_time"] > 1e9 and run["mode"] == "manual")
+    check("a done cell asks before a re-run",
+          "NEEDS_CONFIRM" in (raises(ga.GridError, lambda: runner.start_manual("r1c2", "plain", PLAIN)) or ""))
+    runner.start_manual("r1c2", "plain", PLAIN, confirm_rerun=True)
+    await idle(runner)
+    check("a re-run is appended, nothing overwritten", len(store.data["cells"]["r1c2"]["runs"]) == 2)
+    check("it survives a reload", ga.GridStore().load(str(td / "a"))["cells"]["r1c2"]["runs"][1]["status"] == "done")
+
+    # automatic, split
+    rig.events.clear()
+    req = {"cells": ["r0c0", "r0c1", "r1c0", "r1c1"], "script": "spray", "split": True,
+           "vars": {"P": {"base": 100, "d_col": 10, "d_row": 1}},
+           "y_um": {"base": 0, "d_col": 0, "d_row": 62},
+           "waits_ms": {"settle": 5, "cell": 20, "row": 300, "col": 0},
+           "stage": {"speed": 4000}}
+    bad = {**req, "vars": {"P": {"base": 5, "d_col": -10, "d_row": 0}}}
+    check("a plan with a bad cell is refused whole",
+          "r0c1" in (raises(ga.GridError, lambda: runner.start_auto(bad, SPRAY)) or ""))
+    check("and nothing moved", rig.events == [])
+    check("a missing variable is refused",
+          "variable P" in (raises(ga.GridError, lambda: runner.start_auto({**req, "vars": {}}, SPRAY)) or ""))
+    runner.start_auto(req, SPRAY)
+    await idle(runner)
+    kinds = [e[0] for e in rig.events if e[0] in ("arm", "move_abs", "open", "script", "close", "finish")]
+    cell_seq = ["move_abs"] * 3 + ["open", "script", "close"]
+    check("per cell: move, open, script, close; armed before the first move; finish last",
+          kinds == ["arm"] + cell_seq * 4 + ["finish"], kinds)
+    entry = store.data["auto_runs"][-1]
+    check("the run is recorded with its settings",
+          entry["status"] == "done" and entry["cells"] == ["r0c0", "r0c1", "r1c1", "r1c0"]
+          and entry["waits_ms"]["row"] == 300 and entry["split_recording"], entry)
+    got = {k: store.data["cells"][k]["runs"][-1] for k in entry["cells"]}
+    check("each cell got its own value", [got[k]["vars"]["P"] for k in entry["cells"]] == [100, 110, 111, 101])
+    check("Y follows the row", [got[k]["target_steps"]["y"] for k in entry["cells"]] == [50, 50, 150, 150])
+    auto_waits = [[s["value"] for s in got[k]["steps"] if s.get("source") == "auto"] for k in entry["cells"]]
+    check("settle then the summed wait, per cell",
+          auto_waits == [[5, 20], [5, 320], [5, 20], [5, 20]], auto_waits)
+    check("clips are named, then marked done by the encoder",
+          all(got[k]["clip"].endswith(f"clip_{k}") and got[k]["clip_state"] == "done" for k in got))
+    check("clip opens after arrival and closes before the end is stamped",
+          all(g["t_arrived_ns"] <= g["t_clip_open_ns"] <= g["t_start_ns"] < g["t_end_ns"]
+              <= g["t_clip_close_ns"] for g in got.values()))
+    check("stage speed is applied, then restored",
+          rig.settings["x"]["speed"] == 1000 and ("set_stage", {"axis": "x", "speed": 4000.0}) in rig.events)
+    return rig, store, runner
+
+
+async def stop_checks(td: Path, rig, store, runner):
+    req = {"cells": ["r2c0", "r2c1"], "script": "spray", "vars": {"P": {"base": 300}},
+           "waits_ms": {"cell": 1000}}
+    rig.events.clear()
+    rig.hold_script = True               # freeze inside the script's wait
+    runner.start_auto(req, SPRAY)
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if rig.waiting and rig.setpoints[1] == 300:
+            break
+    check("the run is busy mid-cell", runner.busy and runner.status()["cell"] == "r2c0", runner.status())
+    check("a second job is refused while busy",
+          "BUSY" in (raises(ga.GridError, lambda: runner.start_move("r0c0")) or ""))
+    stop = asyncio.ensure_future(runner.stop())
+    await asyncio.sleep(0)
+    rig.hold = rig.hold_script = False
+    await stop
+    tail = [e for e in rig.events if e[0] in ("stop_script", "set_pressure", "stage_stop")][-4:]
+    check("Stop: script, then every pump to zero, then the stage",
+          [e[0] for e in tail] == ["stop_script", "set_pressure", "set_pressure", "stage_stop"]
+          and rig.setpoints == [0.0, 0.0], tail)
+    check("Stop never re-zeroes or moves the stage",
+          not any(e[0] in ("stage_zero", "move_abs") for e in rig.events[-4:]))
+    run = store.data["cells"]["r2c0"]["runs"][-1]
+    check("the cell is recorded as stopped and stays pending",
+          run["status"] == "stopped" and not store.is_done("r2c0"), run["status"])
+    check("the zero orders are in its timeline",
+          [s["value"] for s in run["steps"] if s.get("source") == "stop"] == [0.0, 0.0], run["steps"])
+    check("the run entry says stopped; the next cell never ran",
+          store.data["auto_runs"][-1]["status"] == "stopped" and "r2c1" not in store.data["cells"])
+
+    rig.lag = 4                          # the real stage's last step, seen late
+    runner.start_move("r0c2")
+    for _ in range(3):
+        await asyncio.sleep(0)
+    check("one step short of the target is not arrived", runner.busy and rig.lag < 4, rig.lag)
+    await idle(runner)
+    check("arrived means on the target", rig.lag == 0 and rig.pos["x"] == rig.target["x"], rig.pos)
+
+    rig.stuck = True
+    runner.start_move("r0c3")
+    await idle(runner)
+    check("a stage that never arrives is an error, and pumps are zeroed",
+          "did not arrive" in runner.error and rig.events[-1][0] == "stage_stop", runner.error)
+    rig.stuck = False
+
+    # markers
+    rig.events.clear()
+    rig.setpoints = [0.0, 40.0]
+    settings = {"offset_um": 62, "length_um": 124, "channel": 2, "pressure": 500, "y_um": 31}
+    runner.start_markers({"settings": settings})
+    await idle(runner)
+    a = [e for e in rig.events if e[0] in ("move_abs", "set_pressure")][:9]
+    want = [("move_abs", "x", 1000 - 100), ("move_abs", "z", -200 - 100), ("move_abs", "y", 100),
+            ("set_pressure", 2, 500.0),
+            ("move_abs", "x", 1000 + 100), ("move_abs", "z", -300),
+            ("move_abs", "x", 1100), ("move_abs", "z", -200 + 100),
+            ("set_pressure", 2, 40.0)]
+    flat = [(n, v.get("axis", v.get("channel")), v.get("distance", v.get("pressure"))) for n, v in a]
+    check("marker a: to leg A, pressure on, corner, leg B, pressure back", flat == want, flat)
+    corners = store.data["markers"]["corners"]
+    check("all four markers are done, with timelines",
+          all(corners[c]["done"] and len(corners[c]["steps"]) == 9 for c in ga.CORNERS))
+    check("nothing left to spray", "already sprayed" in (raises(ga.GridError, lambda: runner.start_markers(
+        {"settings": settings})) or ""))
+    check("a respray asks first", "NEEDS_CONFIRM" in (raises(ga.GridError, lambda: runner.start_markers(
+        {"settings": settings, "corners": ["a"]})) or ""))
+
+    # editing the grid
+    store.define({**GRID, "rows": 5})
+    check("growing the grid keeps every cell", len(store.data["cells"]["r1c2"]["runs"]) == 2)
+    check("and retires the old brackets", store.data["markers"]["corners"] == {}
+          and len(store.data["markers"]["history"]) == 1)
+    msg = raises(ga.GridError, lambda: store.define({**GRID, "pitch_x_um": 700}))
+    check("changing the pitch under recorded cells asks first", msg and "NEEDS_CONFIRM" in msg, msg)
+    check("shrinking past a recorded cell asks first",
+          "NEEDS_CONFIRM" in (raises(ga.GridError, lambda: store.define({**GRID, "rows": 1})) or ""))
+    store.define({**GRID, "pitch_x_um": 700}, confirm=True)
+    archived = list((td / "a").glob("grid_data_*.json"))
+    check("confirmed: the old file is archived and a new grid starts",
+          len(archived) == 1 and store.data["cells"] == {} and store.grid["pitch_x_um"] == 700)
+    check("the archive still holds the runs",
+          len(json.loads(archived[0].read_text())["cells"]["r1c2"]["runs"]) == 2)
+
+    # no stage hardware: desired state only
+    rig2, store2, runner2 = make(td / "b", has_stage=False)
+    store2.define(GRID)
+    runner2.start_move("r0c1")
+    await idle(runner2)
+    runner2.start_manual("r0c1", "plain", PLAIN)
+    await idle(runner2)
+    check("without a stage the run still completes on commanded positions",
+          store2.is_done("r0c1") and runner2.error == "", runner2.error)
+
+
+async def main():
+    with tempfile.TemporaryDirectory() as td:
+        rig, store, runner = await runner_checks(Path(td))
+        await stop_checks(Path(td), rig, store, runner)
+
+asyncio.run(main())
+
+print()
+if fails:
+    print(f"{len(fails)} FAILED: " + "; ".join(fails))
+    sys.exit(1)
+print("oneoffs_grid_check: ok")

@@ -83,13 +83,16 @@ def get_pipeline() -> "FilterPipeline":
 # Sampling at 30 fps reduces recording-processed queue puts, allocations and
 # compose work by 95%, eliminating GIL contention so capture and raw.mkv run
 # at full 565+ fps unconstrained.
-_last_rec_filt_put = 0.0
-_REC_FILT_INTERVAL = 1.0 / 30.0
+_rec_filt_start = 0.0
+_rec_filt_count = 0
+_rec_filt_target_fps = 30.0
 
 
-def reset_rec_filt_clock():
-    global _last_rec_filt_put
-    _last_rec_filt_put = 0.0
+def reset_rec_filt_clock(target_fps: float = 30.0):
+    global _rec_filt_start, _rec_filt_count, _rec_filt_target_fps
+    _rec_filt_start = 0.0
+    _rec_filt_count = 0
+    _rec_filt_target_fps = float(target_fps) if target_fps and target_fps > 0 else 30.0
 
 
 def ingest_frame(frame, source_frame_n=None) -> None:
@@ -149,10 +152,16 @@ def ingest_frame(frame, source_frame_n=None) -> None:
     # the processed recording feed is rate-sampled, cutting 95% of queue and
     # compose overhead.
     if state.recording:
-        t_now = time.monotonic()
-        global _last_rec_filt_put
-        if t_now - _last_rec_filt_put >= _REC_FILT_INTERVAL:
-            _last_rec_filt_put = t_now
+        t_now = time.perf_counter()
+        global _rec_filt_start, _rec_filt_count, _rec_filt_target_fps
+        if _rec_filt_start == 0.0:
+            _rec_filt_start = t_now
+            _rec_filt_count = 0
+        elapsed = t_now - _rec_filt_start
+        half_interval = 0.5 / _rec_filt_target_fps
+        expected_frames = int((elapsed + half_interval) * _rec_filt_target_fps) + 1
+        if _rec_filt_count < expected_frames:
+            _rec_filt_count += 1
             rec_feed_put("filtered", result, source_frame_n)
     # P7C: published by the producer of this pool, not by a timer. A background
     # sweep would report a figure the pipeline had not reached yet; here the

@@ -4,7 +4,7 @@ import sys
 import threading, time, os
 from pathlib import Path
 from .state import (state, state_lock, broadcast_frame, bus, Q_raw,
-                    next_source_frame_n, rec_feed_put)
+                    next_source_frame_n, rec_feed_put, rec_clip_put)
 from . import timings
 
 try:
@@ -558,6 +558,10 @@ class CameraThread(threading.Thread):
                 t_frame = time.perf_counter()
                 grab = self.camera.RetrieveResult(1000, py.TimeoutHandling_ThrowException)
                 if grab.GrabSucceeded():
+                    # When this frame reached the host. Stamped before the
+                    # 12-bit convert below, so the recorded time is the
+                    # arrival, not arrival plus unpack.
+                    t_grab_ns = time.perf_counter_ns()
                     # Bump the frame counter before any timing is recorded for
                     # this frame, so every row recorded below stamps the same
                     # sequence number and liveness compares like with like.
@@ -594,7 +598,11 @@ class CameraThread(threading.Thread):
                     # capture thread so the recorder's latency never feeds back
                     # into the grab loop.
                     if state.recording:
-                        rec_feed_put("raw", img, source_frame_n)
+                        rec_feed_put("raw", img, source_frame_n, t_grab_ns)
+                    # Array-wise split recording: one attribute read per frame.
+                    clip = state.rec_clip
+                    if clip is not None:
+                        rec_clip_put(clip, img, source_frame_n, t_grab_ns)
                     # P7E: the capture thread's own work beyond the source cost.
                     # Recorded so `frame_total` reconciles: grab + handoff is
                     # now everything this thread does.
@@ -825,7 +833,10 @@ class VideoLoader(threading.Thread):
             # P7H: same recorder fan-out as the live path, so a file-driven
             # recording exercises the identical code and not a parallel one.
             if state.recording:
-                rec_feed_put("raw", frame, idx_n)
+                rec_feed_put("raw", frame, idx_n, time.perf_counter_ns())
+            clip = state.rec_clip
+            if clip is not None:
+                rec_clip_put(clip, frame, idx_n, time.perf_counter_ns())
             frame_idx += 1
             self.frame_index = frame_idx
             measure_frames += 1

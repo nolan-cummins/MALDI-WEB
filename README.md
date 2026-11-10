@@ -11,7 +11,7 @@ network-folder venv caveat.
 
 ```bash
 uv sync
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
+uv run maldi-web
 ```
 
 Open <http://localhost:8765>. Hardware that isn't installed reports itself as
@@ -64,7 +64,7 @@ doable via REST.
 | [docs/FILTERS.md](docs/FILTERS.md) | Filter registry, scope, adding a filter |
 | [docs/TRACKERS.md](docs/TRACKERS.md) | Gates, arrays, wall fitting, droplets |
 | [docs/CONSOLE.md](docs/CONSOLE.md) | Command language, mini console, warp |
-| [docs/ONEOFFS.md](docs/ONEOFFS.md) | One-off programs: Spontaneous Characterization, On-Demand Deposition |
+| [docs/ONEOFFS.md](docs/ONEOFFS.md) | One-off programs: Spontaneous Characterization, On-Demand Deposition, Array-wise (hybrid) |
 | [docs/TESTING.md](docs/TESTING.md) | Running the check suites |
 | [docs/VENDORING.md](docs/VENDORING.md) | Vendored third-party code |
 

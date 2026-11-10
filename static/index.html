@@ -575,12 +575,88 @@
               <table class="readout-table depo-history"><thead><tr><th>#</th><th>Phase</th><th>Pushes</th><th>Size</th><th>Volume</th></tr></thead><tbody id="depo-history"></tbody></table>
             </div>
           </fieldset>
+          <fieldset class="groupbox" id="grid-box">
+            <legend>Array-wise (hybrid)</legend>
+            <div class="grid-row">
+              <button id="btn-grid-origin" class="btn btn-sm" title="Use the stage position now as cell 0,0. The stage's own zero is not changed.">Set origin</button>
+              <span id="grid-origin" class="subtle" title="Origin in stage steps">no origin</span>
+            </div>
+            <div class="grid-fields">
+              <label title="Stage direction for the next column. Seen from the emitter, &minus;X moves the stage right, so the spots run left on the slide.">Columns<select id="grid-dir-x"><option value="-1">&minus;X (spots run left)</option><option value="1">+X (spots run right)</option></select></label>
+              <label title="Stage direction for the next row. &minus;Z moves the stage down, so the spots run up the slide.">Rows<select id="grid-dir-z"><option value="-1">&minus;Z (spots run up)</option><option value="1">+Z (spots run down)</option></select></label>
+              <label>Pitch X (&micro;m)<input id="grid-pitch-x" type="number" min="0" step="any" value="500" /></label>
+              <label>Pitch Z (&micro;m)<input id="grid-pitch-z" type="number" min="0" step="any" value="500" /></label>
+              <label>Columns<input id="grid-cols" type="number" min="1" max="200" step="1" value="8" /></label>
+              <label>Rows<input id="grid-rows" type="number" min="1" max="200" step="1" value="6" /></label>
+            </div>
+            <div class="grid-row">
+              <button id="btn-grid-apply" class="btn btn-sm" title="Generate the grid from these values">Apply grid</button>
+              <span id="grid-msg" class="msg"></span>
+            </div>
+            <div class="grid-canvas-wrap">
+              <canvas id="grid-canvas" title="The slide, seen from the emitter"></canvas>
+              <div id="grid-hover" class="grid-hover subtle"></div>
+            </div>
+
+            <div class="grid-script">
+              <div id="grid-mode" class="grid-mode" role="group" title="Manual: one cell at a time. Auto: a selection of cells, with per-cell values.">
+                <button class="btn btn-sm active" data-mode="manual">Manual</button><button class="btn btn-sm" data-mode="auto">Auto</button>
+              </div>
+              <div class="grid-row">
+                <button id="btn-grid-run" class="btn btn-go">Run Script</button>
+                <select id="grid-script-sel" aria-label="Script"></select>
+              </div>
+              <div id="grid-auto" hidden>
+                <div class="grid-row">
+                  <button id="btn-grid-select" class="btn btn-sm" title="On: click or drag cells to select them; click a row or column number for the whole line. Off: click a cell to inspect it.">Select cells</button>
+                  <button id="btn-grid-all" class="btn btn-sm" title="Every cell without a run">All</button>
+                  <button id="btn-grid-none" class="btn btn-sm">None</button>
+                  <span id="grid-sel-count" class="subtle"></span>
+                </div>
+                <table class="grid-vars">
+                  <thead><tr><th></th><th title="Value at cell 0,0">Start</th><th title="Added for each column">+ / col</th><th title="Added for each row">+ / row</th></tr></thead>
+                  <tbody id="grid-vars"></tbody>
+                </table>
+                <div class="grid-fields">
+                  <label title="Which line is finished first">Order<select id="grid-order"><option value="rows">Row by row</option><option value="cols">Column by column</option></select></label>
+                  <label class="grid-check" title="Reverse every other line, so the stage never flies back"><input id="grid-serp" type="checkbox" checked /> Serpentine</label>
+                  <label title="After arriving, before the script">Settle (ms)<input id="grid-w-settle" type="number" min="0" step="any" value="0" /></label>
+                  <label title="After every cell's script">Cell wait (ms)<input id="grid-w-cell" type="number" min="0" step="any" value="0" /></label>
+                  <label title="Added when the next cell is in another row">+ Row (ms)<input id="grid-w-row" type="number" min="0" step="any" value="0" /></label>
+                  <label title="Added when the next cell is in another column">+ Column (ms)<input id="grid-w-col" type="number" min="0" step="any" value="0" /></label>
+                  <label title="Stage speed during the run. Blank: as set in the Stage tab.">Speed<input id="grid-speed" type="number" min="1" step="any" placeholder="as set" /></label>
+                  <label title="Stage acceleration during the run. Blank: as set in the Stage tab.">Accel<input id="grid-accel" type="number" min="1" step="any" placeholder="as set" /></label>
+                </div>
+                <div id="grid-wait-sum" class="subtle"></div>
+              </div>
+              <div class="grid-row">
+                <label class="grid-check" title="One raw clip per cell, not one long recording. Uses the Recording tab's Folder and settings."><input id="grid-split" type="checkbox" /> Split recording</label>
+                <span id="grid-status" class="msg"></span>
+              </div>
+            </div>
+            <div class="grid-sub">Alignment markers</div>
+            <div class="grid-fields">
+              <label title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
+              <label title="Length of each leg of the L">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
+              <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
+              <label>Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" value="0" /></label>
+              <label title="Slide distance while spraying, from the origin's Y">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
+            </div>
+            <div class="grid-row">
+              <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done">Spray markers</button>
+            </div>
+            <div id="grid-detail" class="grid-detail" hidden></div>
+          </fieldset>
           </div><!-- /oneoffs pane -->
 
           <div class="mini-pane" data-pane="stage">
             <fieldset class="groupbox">
               <legend>Stage Controls</legend>
               <div id="stage-controls"></div>
+              <div class="stage-cal">
+                <label for="stage-um-step" title="Microns of travel per motor step. Array-wise uses it for pitch and offsets.">&micro;m / step</label>
+                <input id="stage-um-step" type="number" min="0" step="any" />
+              </div>
             </fieldset>
           </div>
         </div><!-- /mini-panes -->

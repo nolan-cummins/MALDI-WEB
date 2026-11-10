@@ -335,6 +335,7 @@ ul.plain { list-style: none; }
 li.pane-item { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 4px; cursor: pointer; font-size: 0.85rem; }
 li.pane-item:hover { background: #2a2a2a; }
 li.pane-item.selected { background: #264; }
+li.pane-item.script-template { font-style: italic; }
 
 /* Two-column layouts */
 #scripts-layout, #filters-layout, #trackers-layout { display: flex; gap: 16px; }
@@ -1065,3 +1066,51 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 /* Wall detection debug: what each method found, and why one did not. */
 .wall-notes { margin: 2px 0 6px; padding: 4px 6px; font: 11px/1.35 monospace; white-space: pre-wrap;
   word-break: break-word; background: rgba(128,128,128,.12); border-radius: 3px; max-height: 12em; overflow: auto; }
+
+/* ── One-Offs: Array-wise (hybrid) ── */
+.grid-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 6px 0; }
+.grid-row select { min-width: 0; flex: 1 1 100px; }
+.grid-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5em, 1fr)); gap: 6px 10px; margin: 6px 0; }
+.grid-fields label { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; color: #bbb; }
+.grid-fields input, .grid-fields select { min-width: 0; width: 100%; }
+.grid-fields label.grid-check, .grid-check { display: inline-flex; flex-direction: row; align-items: center; gap: 4px;
+  font-size: 0.82rem; color: #bbb; white-space: nowrap; }
+.grid-check input { width: auto; flex: 0 0 auto; }
+.grid-canvas-wrap { position: relative; margin: 6px 0; }
+#grid-canvas { display: block; width: 100%; height: 300px; background: #151515; border: 1px solid #2a2a2a; border-radius: 4px; }
+#grid-canvas.selecting { cursor: crosshair; }
+.grid-hover { position: absolute; right: 6px; bottom: 4px; font: 11px/1.3 monospace; text-align: right; pointer-events: none;
+  background: rgba(21,21,21,.85); padding: 1px 4px; border-radius: 3px; }
+.grid-hover:empty { display: none; }
+.grid-script { position: relative; border: 1px solid #2a2a2a; border-radius: 4px; padding: 30px 8px 6px; margin: 8px 0; }
+.grid-mode { position: absolute; top: 6px; right: 8px; display: inline-flex; }
+.grid-mode .btn { border-radius: 0; padding: 1px 8px; font-size: 0.75rem; }
+.grid-mode .btn:first-child { border-radius: 4px 0 0 4px; }
+.grid-mode .btn:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
+.grid-mode .btn.active, #btn-grid-select.active { background: #264; border-color: #1a3; color: #dfd; }
+.grid-vars { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 0.82rem; }
+.grid-vars th { color: #bbb; font-weight: 500; text-align: left; padding: 2px 4px; }
+.grid-vars td { padding: 2px 4px; }
+.grid-vars td:first-child { font-family: monospace; white-space: nowrap; }
+.grid-vars input { width: 100%; min-width: 0; }
+.grid-sub { font-size: 0.8rem; color: #bbb; margin-top: 10px; border-top: 1px solid #2a2a2a; padding-top: 6px; }
+.grid-detail { border-top: 1px solid #2a2a2a; margin-top: 8px; padding-top: 6px; font-size: 0.82rem; }
+.grid-detail h4 { margin: 0 0 4px; font-size: 0.85rem; font-weight: 600; }
+.grid-run { margin: 8px 0 0; }
+.grid-run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: #bbb; }
+.grid-run-head .tag { padding: 0 6px; border-radius: 3px; background: #222; border: 1px solid #444; font-size: 0.75rem; }
+.grid-run-head .tag.done { border-color: #1a3; color: #8d8; }
+.grid-run-head .tag.stopped, .grid-run-head .tag.error, .grid-run-head .tag.lossy { border-color: #b80; color: #fc6; }
+.grid-steps-wrap { max-height: 14em; overflow: auto; margin-top: 4px; }
+.grid-steps { width: 100%; border-collapse: collapse; font: 11px/1.4 monospace; }
+.grid-steps th { text-align: left; color: #999; font-weight: 500; position: sticky; top: 0; background: #1b1b1b; padding: 1px 6px; }
+.grid-steps td { padding: 1px 6px; border-top: 1px solid #222; }
+.grid-steps tr.own td { color: #9ab; }
+.grid-planned { opacity: 0.5; font-style: italic; }
+.stage-cal { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #2a2a2a; font-size: 0.85rem; color: #bbb; }
+.stage-cal input { width: 7em; }
+.stage-unit { display: inline-flex; margin-left: auto; }
+.stage-unit .btn { border-radius: 0; padding: 1px 8px; font-size: 0.75rem; }
+.stage-unit .btn:first-child { border-radius: 4px 0 0 4px; }
+.stage-unit .btn:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
+.stage-unit .btn.active { background: #264; border-color: #1a3; color: #dfd; }

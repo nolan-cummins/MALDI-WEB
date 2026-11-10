@@ -67,6 +67,14 @@
   let sourceFps = 0;
   let lastSource = null;
   let stageStep = 100;
+  // Stage pane units. Positions are steps on the wire, always. In µm mode they
+  // are shown and typed in microns, and whatever is typed snaps to the nearest
+  // whole step, so the field only ever holds a position the stage can reach.
+  let stageUnit = "steps", stageUps = 0.62, stageLast = null;
+  try { if (localStorage.getItem("maldi.stageUnit") === "um") stageUnit = "um"; } catch (e) { /* default */ }
+  const stageShow = steps => (stageUnit === "um" ? Number(steps) * stageUps : Number(steps)).toFixed(2);
+  const stageRead = text => (stageUnit === "um" ? Math.round(Number(text) / stageUps) : Number(text));
+  const stageUnitName = () => (stageUnit === "um" ? "µm" : "steps");
   let pumpRanges = [];
   let filterOrder = [], filterAvail = [];
   // P13: last split cv2.THRESH_OTSU chose, from GET /api/filters.
@@ -661,6 +669,7 @@ function scheduleCameraInfoRefresh() {
   let stageBuilt = false;
   function renderStage(stage) {
     if (!stage) return;
+    stageLast = stage;
     if (stageBuilt) {
       // P24: update the live values in place. This branch used to look for a
       // [data-stage-pos] wrapper that the P24 rebuild removed, so after the
@@ -671,14 +680,14 @@ function scheduleCameraInfoRefresh() {
         if (!wrap) continue;
         const actualElement = wrap.querySelector(`.stage-actual[data-stage-actual="${ax}"]`);
         if (actualElement) {
-          actualElement.textContent = stage[ax] == null ? "n/a" : Number(stage[ax]).toFixed(2);
+          actualElement.textContent = stage[ax] == null ? "n/a" : stageShow(stage[ax]);
         }
         // The setpoint is the operator's input, so only write to it when they
         // are not editing it. Overwriting a field mid-keystroke is worse than
         // showing a value that is a moment stale.
         const sp = wrap.querySelector(".st-setpoint");
         if (sp && document.activeElement !== sp) {
-          const next = Number(stage.desired?.[ax] ?? 0).toFixed(2);
+          const next = stageShow(stage.desired?.[ax] ?? 0);
           if (sp.value !== next) sp.value = next;
         }
       }
@@ -698,11 +707,14 @@ function scheduleCameraInfoRefresh() {
       <button class="btn btn-sm btn-stop" data-stage-stop-all title="Stop motion on all axes (firmware stop)">Stop</button>
       <button class="btn btn-sm" data-stage-zero-all title="Make the current position 0 on every axis (re-origin, no motion)">Zero All</button>
       <span class="subtle stage-global-note">Stop uses the firmware stop; it is not "speed 0"</span>
+      <span class="stage-unit" role="group" title="Units for Actual, Setpoint and Step. In µm, what you type snaps to the nearest whole step. Speed and accel stay in steps.">
+        <button class="btn btn-sm${stageUnit === "steps" ? " active" : ""}" data-stage-unit="steps">steps</button><button class="btn btn-sm${stageUnit === "um" ? " active" : ""}" data-stage-unit="um">µm</button>
+      </span>
     </div>`;
     for (const ax of ["x", "y", "z"]) {
       const cfg = stage.settings?.[ax] || {};
       const step = Number(cfg.stepsize ?? stageStep ?? 100);
-      const act = stage[ax] == null ? "" : Number(stage[ax]).toFixed(2);
+      const act = stage[ax] == null ? "" : stageShow(stage[ax]);
       html += `<div class="stage-axis" data-ax="${ax}">
         <div class="stage-row">
           <span class="stage-label ax-name">${ax.toUpperCase()}</span>
@@ -711,15 +723,15 @@ function scheduleCameraInfoRefresh() {
               aria-label="${ax.toUpperCase()} actual position">${act || "n/a"}</span></div>
           <label class="stage-cell sp"><span class="stage-tag">Setpoint</span>
             <input type="number" class="stage-value desired st-setpoint" data-stage-desired="${ax}"
-              value="${Number(stage.desired?.[ax] ?? 0).toFixed(2)}" step="any"
-              aria-label="${ax.toUpperCase()} setpoint in micrometres" /></label>
+              value="${stageShow(stage.desired?.[ax] ?? 0)}" step="any"
+              aria-label="${ax.toUpperCase()} setpoint in ${stageUnitName()}" /></label>
           <div class="stage-cell stage-jog">
             <button class="btn btn-sm" data-ax="${ax}" data-jog="-1" aria-label="Step ${ax.toUpperCase()} back">&minus;</button>
             <button class="btn btn-sm" data-ax="${ax}" data-jog="1" aria-label="Step ${ax.toUpperCase()} forward">+</button>
           </div>
-          <label class="stage-cell by"><span class="stage-tag">Steps</span>
-            <input type="number" class="st-step" value="${step}" step="any"
-              aria-label="${ax.toUpperCase()} step size in micrometres" /></label>
+          <label class="stage-cell by"><span class="stage-tag">${stageUnit === "um" ? "Step µm" : "Steps"}</span>
+            <input type="number" class="st-step" value="${stageUnit === "um" ? stageShow(step) : step}" step="any"
+              aria-label="${ax.toUpperCase()} step size in ${stageUnitName()}" /></label>
           <label class="stage-cell vel"><span class="stage-tag">Speed</span>
             <input type="number" class="st-speed" value="${Number(cfg.speed ?? 1000)}" aria-label="${ax.toUpperCase()} speed" /></label>
           <label class="stage-cell acc"><span class="stage-tag">Accel</span>
@@ -737,6 +749,14 @@ function scheduleCameraInfoRefresh() {
     html += `<div id="stage-foot"><span class="subtle">Per-axis Zero on the right · keys: W/A/S/D · Space/Shift (z)</span></div>`;
     els.stageControls.innerHTML = html;
     stageBuilt = true;
+    els.stageControls.querySelectorAll("[data-stage-unit]").forEach(b =>
+      b.addEventListener("click", () => setStageUnit(b.dataset.stageUnit)));
+    // µm mode: what was typed becomes the nearest position the stage can reach.
+    els.stageControls.querySelectorAll(".st-setpoint, .st-step").forEach(inp =>
+      inp.addEventListener("change", () => {
+        if (stageUnit === "um" && inp.value !== "" && Number.isFinite(+inp.value))
+          inp.value = stageShow(stageRead(inp.value));
+      }));
     // P24: the jog buttons read the Steps box AT CLICK TIME. They used to carry a
     // data-d baked in when the row was rendered, so editing Steps did nothing ,
     // the buttons still moved by the value the server last reported, which is
@@ -745,9 +765,9 @@ function scheduleCameraInfoRefresh() {
       b.addEventListener("click", () => {
         const axis = b.dataset.ax;
         const wrap = els.stageControls.querySelector(`.stage-axis[data-ax="${axis}"]`);
-        const step = Number(wrap.querySelector(".st-step").value);
+        const step = stageRead(wrap.querySelector(".st-step").value);
         if (!Number.isFinite(step) || step === 0) {
-          toast("Set a non-zero Steps value first", "err");
+          toast("Set a non-zero step first", "err");
           return;
         }
         wsSend({ command: "move_rel", axis, delta: step * Number(b.dataset.jog) });
@@ -768,7 +788,7 @@ function scheduleCameraInfoRefresh() {
         const body = { axis: ax,
           speed: +wrap.querySelector(".st-speed").value || undefined,
           accel: +wrap.querySelector(".st-accel").value || undefined,
-          stepsize: +wrap.querySelector(".st-step").value || undefined };
+          stepsize: stageRead(wrap.querySelector(".st-step").value) || undefined };
         try {
           // Sequential, not Promise.all: each call is a round trip to the
           // microcontroller over a serial line, and three at once would
@@ -783,7 +803,7 @@ function scheduleCameraInfoRefresh() {
             if (!w) continue;
             if (body.speed) w.querySelector(".st-speed").value = body.speed;
             if (body.accel) w.querySelector(".st-accel").value = body.accel;
-            if (body.stepsize) w.querySelector(".st-step").value = body.stepsize;
+            if (body.stepsize) w.querySelector(".st-step").value = stageUnit === "um" ? stageShow(body.stepsize) : body.stepsize;
           }
           toast(`${ax.toUpperCase()} speed/accel applied to all axes`, "ok");
         } catch (e) { toast(`Apply to all: ${e.message}`, "err"); }
@@ -814,7 +834,7 @@ function scheduleCameraInfoRefresh() {
         const body = { axis,
           speed: +wrap.querySelector(".st-speed").value || undefined,
           accel: +wrap.querySelector(".st-accel").value || undefined,
-          stepsize: +wrap.querySelector(".st-step").value || undefined };
+          stepsize: stageRead(wrap.querySelector(".st-step").value) || undefined };
         // Settings first: the move must not start at a speed the operator just
         // changed, and a failed settings call should abort before motion starts.
         try {
@@ -822,14 +842,26 @@ function scheduleCameraInfoRefresh() {
           if (body.stepsize) stageStep = body.stepsize;
         } catch (e) { toast(`Stage settings: ${e.message}`, "err"); return; }
         if (target !== "") {
+          const steps = stageRead(target);
           try {
-            await api("POST", `/api/stage/move_abs?axis=${axis}&value=${+target}`);
-            toast(`Stage ${axis.toUpperCase()} -> ${+target} µm`, "ok");
+            await api("POST", `/api/stage/move_abs?axis=${axis}&value=${steps}`);
+            toast(`Stage ${axis.toUpperCase()} -> ${stageShow(steps)} ${stageUnitName()}`, "ok");
           } catch (e) { toast(`Stage move: ${e.message}`, "err"); return; }
         } else {
           toast(`Stage ${axis.toUpperCase()} settings applied`, "ok");
         }
       }));
+  }
+
+  // Switching units rebuilds the pane from the last known state, so every
+  // field is redrawn in the new unit from its value in steps.
+  function setStageUnit(unit) {
+    if (unit === stageUnit) return;
+    stageUnit = unit;
+    try { localStorage.setItem("maldi.stageUnit", unit); } catch (e) { /* per-viewer */ }
+    stageBuilt = false;
+    if (stageLast) renderStage(stageLast);
+    loadStageSettings();
   }
 
   let stageSettingsCache = { x: {}, y: {}, z: {} };
@@ -845,7 +877,8 @@ function scheduleCameraInfoRefresh() {
         const speed = wrap.querySelector(".st-speed"), accel = wrap.querySelector(".st-accel"), step = wrap.querySelector(".st-step");
         if (speed.value === "" || document.activeElement !== speed) speed.value = cfg.speed ?? 1000;
         if (accel.value === "" || document.activeElement !== accel) accel.value = cfg.accel ?? 500;
-        if (step.value === "" || document.activeElement !== step) step.value = cfg.stepsize ?? 100;
+        if (step.value === "" || document.activeElement !== step)
+          step.value = stageUnit === "um" ? stageShow(cfg.stepsize ?? 100) : cfg.stepsize ?? 100;
         if (cfg.stepsize) stageStep = Number(cfg.stepsize);
         // P24: Setpoint is a normal editable input now, so do NOT clobber it on
         // every state tick , the operator may be mid-edit, and overwriting a
@@ -853,7 +886,7 @@ function scheduleCameraInfoRefresh() {
         // while it is not focused AND it is empty.
         const sp = wrap.querySelector(".st-setpoint");
         if (sp && sp.value === "" && document.activeElement !== sp) {
-          sp.value = Number(stage.desired?.[ax] ?? 0).toFixed(2);
+          sp.value = stageShow(d.desired?.[ax] ?? 0);
         }
       }
     } catch (e) {}
@@ -1047,6 +1080,13 @@ function scheduleCameraInfoRefresh() {
       // page, which is never what the operator means here.
       extraKeys: { "Ctrl-S": () => $("btn-script-save").click(), "Cmd-S": () => $("btn-script-save").click() },
     });
+    if (CodeMirror.showHint) {
+      scriptCM.on("inputRead", (cm, change) => {
+        if (/[A-Za-z0-9_]$/.test(change.text[0] || ""))
+          cm.showHint({ hint: scriptVarHint, completeSingle: false });
+      });
+    }
+    scriptCM.on("change", syncScriptRun);
     // Handle for tools/phase9_script_editor_check.py. Seeding a document
     // through the real lint pipeline is the only way to assert the annotations
     // without fighting CodeMirror's auto-close brackets on synthetic typing.
@@ -1110,12 +1150,62 @@ function scheduleCameraInfoRefresh() {
     }
     return 0;
   }
+  // ── script variables ──────────────────────────────────────
+  // The editor shows a variable as a bare name (pressure: P). On disk it is the
+  // string "$P", so script files stay valid JSON. varsToDisk is the one place
+  // that knows the difference: Save, the linter and the hint all go through it.
+  // -> { text, vars: [{name, at}], back(i) } ; `at` and back() are editor offsets.
+  function varsToDisk(text) {
+    let out = "", i = 0;
+    const vars = [], starts = [];
+    while (i < text.length) {
+      const ch = text[i];
+      let j = i + 1;
+      if (ch === '"') {
+        while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+        j = Math.min(j + 1, text.length);
+        out += text.slice(i, j);
+      } else if (/[0-9.\-+]/.test(ch)) {
+        while (j < text.length && /[0-9.eE+\-]/.test(text[j])) j++;
+        out += text.slice(i, j);
+      } else if (/[A-Za-z_]/.test(ch)) {
+        while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) j++;
+        const word = text.slice(i, j);
+        if (word === "true" || word === "false" || word === "null") out += word;
+        else { vars.push({ name: word, at: i }); starts.push(out.length); out += `"$${word}"`; }
+      } else out += ch;
+      i = j;
+    }
+    // Each variable adds `"$` before and `"` after its name.
+    const back = idx => idx - starts.reduce((n, s) => n + (idx > s + 1 ? 2 : 0), 0)
+                            - starts.reduce((n, s, k) => n + (idx > s + 2 + vars[k].name.length ? 1 : 0), 0);
+    return { text: out, vars, back };
+  }
+  function varsToEditor(json) { return json.replace(/"\$([A-Za-z_][A-Za-z0-9_]*)"/g, "$1"); }
+  function scriptVarNames(text) { return [...new Set(varsToDisk(text).vars.map(v => v.name))]; }
+
+  // Offer the document's other variables while one is being typed, so the same
+  // name is reused rather than nearly reused.
+  function scriptVarHint(cm) {
+    const cur = cm.getCursor(), line = cm.getLine(cur.line);
+    let s = cur.ch;
+    while (s > 0 && /[A-Za-z0-9_]/.test(line[s - 1])) s--;
+    const prefix = line.slice(s, cur.ch);
+    if (!/^[A-Za-z_]/.test(prefix)) return null;
+    if ((line.slice(0, s).replace(/\\"/g, "").match(/"/g) || []).length % 2) return null;  // inside a string
+    const here = cm.indexFromPos({ line: cur.line, ch: s });
+    const names = new Set(varsToDisk(cm.getValue()).vars.filter(v => v.at !== here).map(v => v.name));
+    const list = [...names].filter(n => n.startsWith(prefix) && n !== prefix).sort();
+    return list.length ? { list, from: { line: cur.line, ch: s }, to: cur } : null;
+  }
+
   function lintScript(text, _opts, cm) {
     if (!text.trim()) return [];
     let data;
-    try { data = JSON.parse(text); }
+    const conv = varsToDisk(text);
+    try { data = JSON.parse(conv.text); }
     catch (e) {
-      const at = cm.posFromIndex(jsonErrorIndex(e.message, text));
+      const at = cm.posFromIndex(conv.back(jsonErrorIndex(e.message, conv.text)));
       return [{ message: e.message.replace(/^JSON\.parse:\s*/, ""), severity: "error",
                 from: at, to: { line: at.line, ch: at.ch + 1 } }];
     }
@@ -1240,8 +1330,10 @@ function scheduleCameraInfoRefresh() {
   async function loadScripts() {
     try {
       const d = await api("GET", "/api/scripts");
-      els.scriptsList.innerHTML = d.scripts.map(s =>
-        `<li class="pane-item" data-name="${s.name}">${s.name}</li>`).join("") || "<li class='pane-item'>none</li>";
+      // A script with variables is a template: "~ name" in italics.
+      els.scriptsList.innerHTML = d.scripts.map(s => (s.vars || []).length
+        ? `<li class="pane-item script-template" data-name="${s.name}" title="Uses variables: ${s.vars.join(", ")}. Runs from Array-wise automatic mode.">~ ${s.name}</li>`
+        : `<li class="pane-item" data-name="${s.name}">${s.name}</li>`).join("") || "<li class='pane-item'>none</li>";
       els.scriptsList.querySelectorAll(".pane-item").forEach(li =>
         li.addEventListener("click", () => openScript(li.dataset.name)));
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
@@ -1253,9 +1345,18 @@ function scheduleCameraInfoRefresh() {
     try {
       const d = await api("GET", `/api/scripts/${name}`);
       els.scriptName.value = name;
-      setScriptText(JSON.stringify(d.script, null, 2));
+      setScriptText(varsToEditor(JSON.stringify(d.script, null, 2)));
       setMsg(els.scriptMsg, "");
+      syncScriptRun();
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
+  }
+
+  // A template cannot run from here: its variables have no values.
+  function syncScriptRun() {
+    const names = scriptVarNames(scriptText());
+    const btn = $("btn-script-run");
+    btn.disabled = names.length > 0;
+    btn.title = names.length ? `Uses variables (${names.join(", ")}): runs from Array-wise automatic mode` : "";
   }
 
   $("script-palette-filter").addEventListener("input", renderScriptPalette);
@@ -1280,13 +1381,14 @@ function scheduleCameraInfoRefresh() {
     if (!name) return setMsg(els.scriptMsg, "Name required", "err");
     const text = scriptText();
     let commands;
-    try { commands = JSON.parse(text); }
+    try { commands = JSON.parse(varsToDisk(text).text); }
     catch (e) { return setMsg(els.scriptMsg, `Invalid JSON: ${e.message}`, "err"); }
     try {
       await api("PUT", `/api/scripts/${name}`, { commands });
       setMsg(els.scriptMsg, "Saved", "ok");
       loadScripts();
       depoRefreshScripts();
+      gridRefreshScripts();
     } catch (e) { setMsg(els.scriptMsg, e.message, "err"); }
   });
 
@@ -1713,7 +1815,8 @@ function scheduleCameraInfoRefresh() {
         openTracker(selectedTracker);
       }
       const sd = await api("GET", "/api/scripts");
-      $("trk-script").innerHTML = sd.scripts.map(s => `<option>${s.name}</option>`).join("");
+      $("trk-script").innerHTML = sd.scripts.filter(s => !(s.vars || []).length)
+        .map(s => `<option>${s.name}</option>`).join("");
       lhsRefreshTrackers();
       depoRefreshTrackers();
       redrawCanvas();
@@ -5012,7 +5115,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
   async function depoRefreshScripts() {
     if (!depoReady) return;
     try {
-      depo.scripts = (await api("GET", "/api/scripts")).scripts.map(s => s.name);
+      depo.scripts = (await api("GET", "/api/scripts")).scripts
+        .filter(s => !(s.vars || []).length).map(s => s.name);
     } catch (e) { return; }
     for (const r of depoSlotRows()) depoFill(r.querySelector("select"), depo.scripts, "Choose script…");
   }
@@ -5210,6 +5314,593 @@ $("btn-tracker-save").addEventListener("click", async () => {
     depoPoll();
   }
 
+  // ── One-Offs: Array-wise (hybrid) ────────────────────────
+  // A grid of cells on the slide (stage X by stage Z; Y is the slide-to-emitter
+  // distance). Scripts run in a cell by hand, or across a selection with
+  // per-cell variable values. Logic: app/oneoffs/gridarray.py.
+  var gridReady = false;   // var: the script Save handler may call in before init
+  const GRID_KEY = "maldi.grid";
+  const GRID_FORM = { dir_x: "grid-dir-x", dir_z: "grid-dir-z", pitch_x_um: "grid-pitch-x",
+    pitch_z_um: "grid-pitch-z", cols: "grid-cols", rows: "grid-rows" };
+  const GRID_WAITS = { settle: "grid-w-settle", cell: "grid-w-cell", row: "grid-w-row", col: "grid-w-col" };
+  const GRID_MARKERS = { offset_um: "grid-m-offset", length_um: "grid-m-length", channel: "grid-m-channel",
+    pressure: "grid-m-pressure", y_um: "grid-m-y" };
+  const GRID_Y = "Y (µm)";       // the vars-table row that is the slide distance, not a script variable
+  const gridS = { data: null, rev: -1, ups: 0.62, status: null, mode: "manual", sel: new Set(),
+    detail: null, selecting: false, scripts: [], ramps: {}, hover: null, plan: null, layout: null,
+    drag: null, folder: null };
+
+  const gridDef = () => gridS.data && gridS.data.grid;
+  const gridKey = (r, c) => `r${r}c${c}`;
+  const gridRuns = key => ((gridS.data && gridS.data.cells[key]) || {}).runs || [];
+  const gridDone = key => gridRuns(key).some(r => r.status === "done");
+  const gridNum = id => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
+  const gridUm = v => Math.abs(v) >= 1000 ? `${+(v / 1000).toFixed(3)} mm` : `${+v.toFixed(1)} µm`;
+  const gridScriptVars = () => (gridS.scripts.find(s => s.name === $("grid-script-sel").value) || {}).vars || [];
+
+  function gridPersist() {
+    const pick = map => Object.fromEntries(Object.entries(map).map(([k, id]) => [k, $(id).value]));
+    try {
+      localStorage.setItem(GRID_KEY, JSON.stringify({
+        mode: gridS.mode, script: $("grid-script-sel").value, ramps: gridS.ramps,
+        waits: pick(GRID_WAITS), markers: pick(GRID_MARKERS), form: pick(GRID_FORM),
+        order: $("grid-order").value, serp: $("grid-serp").checked,
+        speed: $("grid-speed").value, accel: $("grid-accel").value, split: $("grid-split").checked }));
+    } catch (e) { /* per-viewer convenience only */ }
+  }
+
+  function gridRestore(saved) {
+    if (!saved) return;
+    const put = (map, vals) => { for (const [k, id] of Object.entries(map)) if (vals && vals[k] != null) $(id).value = vals[k]; };
+    put(GRID_WAITS, saved.waits); put(GRID_MARKERS, saved.markers); put(GRID_FORM, saved.form);
+    if (saved.order) $("grid-order").value = saved.order;
+    $("grid-serp").checked = saved.serp !== false;
+    $("grid-speed").value = saved.speed || ""; $("grid-accel").value = saved.accel || "";
+    $("grid-split").checked = !!saved.split;
+    gridS.ramps = saved.ramps || {};
+    gridS.mode = saved.mode === "auto" ? "auto" : "manual";
+    $("grid-script-sel").dataset.want = saved.script || "";
+  }
+
+  // A 409 that starts NEEDS_CONFIRM is the server asking first: show why, and
+  // send the same request again with the confirm flag only on a yes.
+  async function gridAsk(send, title) {
+    try { return await send(false); }
+    catch (e) {
+      if (!/^NEEDS_CONFIRM: /.test(e.message)) throw e;
+      const ok = await askConfirm({ title, body: e.message.replace(/^NEEDS_CONFIRM: /, ""), okLabel: "Go ahead" });
+      return ok ? send(true) : null;
+    }
+  }
+
+  function gridApply(payload) {
+    gridS.data = payload.data; gridS.rev = payload.rev; gridS.ups = payload.um_per_step;
+    gridS.folder = payload.folder;
+    const g = gridDef();
+    if (g) {
+      for (const [k, id] of Object.entries(GRID_FORM)) $(id).value = g[k];
+      const o = g.origin_steps;
+      $("grid-origin").textContent = `X ${+o.x.toFixed(0)} · Y ${+o.y.toFixed(0)} · Z ${+o.z.toFixed(0)} steps`;
+    } else $("grid-origin").textContent = "no origin";
+    for (const key of [...gridS.sel]) {
+      const [r, c] = key.slice(1).split("c").map(Number);
+      if (!g || r >= g.rows || c >= g.cols) gridS.sel.delete(key);
+    }
+    gridDraw(); gridRenderDetail(); gridSelCount();
+  }
+
+  async function gridLoad() {
+    if (!gridReady) return;
+    try {
+      gridApply(await api("POST", "/api/oneoffs/grid/load", { folder: $("rec-dir").value.trim() }));
+      setMsg($("grid-msg"), "");
+    } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
+  }
+
+  async function gridDefine(origin) {
+    const g = {};
+    for (const [k, id] of Object.entries(GRID_FORM)) g[k] = Number($(id).value);
+    try {
+      const r = await gridAsk(confirm => api("POST", "/api/oneoffs/grid/define",
+        { grid: g, origin: origin ? "here" : undefined, confirm }), "Start a new grid?");
+      if (r) { gridApply(r); setMsg($("grid-msg"), origin ? "Origin set" : "Grid applied", "ok"); gridPersist(); }
+    } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
+  }
+
+  // The canvas is the slide as the emitter sees it. -X moves the stage right, so
+  // the spots run LEFT; -Z moves it down, so they run UP. Column 0 / row 0 is
+  // therefore wherever the directions put it, not always top-left.
+  function gridLayout() {
+    const cv = $("grid-canvas"), g = gridDef();
+    if (!g) return null;
+    const W = cv.clientWidth || 380, H = cv.clientHeight || 300;
+    const L = 50, R = 24, T = 24, B = 40;
+    const size = Math.max(3, Math.min((W - L - R) / g.cols, (H - T - B) / g.rows, 34));
+    const gw = size * g.cols, gh = size * g.rows;
+    const x0 = L + (W - L - R - gw) / 2, y0 = T + (H - T - B - gh) / 2;
+    const ix = c => (g.dir_x > 0 ? c : g.cols - 1 - c), iy = r => (g.dir_z > 0 ? r : g.rows - 1 - r);
+    const cx = c => x0 + ix(c) * size + size / 2, cy = r => y0 + iy(r) * size + size / 2;
+    // Marker brackets: just outside each corner cell, legs pointing back in.
+    const markers = {};
+    [["a", -1, -1], ["b", 1, -1], ["c", -1, 1], ["d", 1, 1]].forEach(([name, su, sv]) => {
+      const ax = su * Math.sign(g.dir_x), ay = sv * Math.sign(g.dir_z), off = size / 2 + 7;
+      markers[name] = { x: cx(su < 0 ? 0 : g.cols - 1) + ax * off, y: cy(sv < 0 ? 0 : g.rows - 1) + ay * off, ax, ay };
+    });
+    return { W, H, size, x0, y0, gw, gh, ix, iy, cx, cy, g, markers };
+  }
+
+  function gridHit(e) {
+    const lay = gridS.layout;
+    if (!lay) return null;
+    const rect = $("grid-canvas").getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top, g = lay.g;
+    const ci = Math.floor((x - lay.x0) / lay.size), ri = Math.floor((y - lay.y0) / lay.size);
+    const inX = ci >= 0 && ci < g.cols, inY = ri >= 0 && ri < g.rows;
+    const col = lay.ix(ci), row = lay.iy(ri);          // ix/iy are their own inverses
+    if (inX && inY) return { row, col, key: gridKey(row, col) };
+    for (const [name, m] of Object.entries(lay.markers))
+      if (Math.abs(x - m.x) < 9 && Math.abs(y - m.y) < 9) return { marker: name };
+    if (inX && y >= lay.y0 + lay.gh && y < lay.y0 + lay.gh + 18) return { col };
+    if (inY && x < lay.x0 && x > lay.x0 - 24) return { row };
+    return null;
+  }
+
+  function gridDraw() {
+    const cv = $("grid-canvas");
+    if (!cv) return;
+    const dpr = window.devicePixelRatio || 1;
+    const W = cv.clientWidth || 380, H = cv.clientHeight || 300;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+      cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.font = "10px monospace";
+    const lay = gridS.layout = gridLayout();
+    if (!lay) {
+      ctx.fillStyle = "#777"; ctx.textAlign = "center";
+      ctx.fillText("Set origin, then Apply grid", W / 2, H / 2);
+      return;
+    }
+    const { g, size } = lay, auto = gridS.mode === "auto";
+    const gap = size >= 7 ? 1 : 0, current = gridS.status && gridS.status.busy ? gridS.status.cell : null;
+    const selRows = new Set(), selCols = new Set();
+    for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) {
+      const key = gridKey(r, c), runs = gridRuns(key), done = runs.some(q => q.status === "done");
+      const x = lay.cx(c) - size / 2 + gap, y = lay.cy(r) - size / 2 + gap, w = size - 2 * gap;
+      const picked = auto && gridS.sel.has(key);
+      if (picked) { selRows.add(r); selCols.add(c); }
+      ctx.fillStyle = picked ? "#e03030" : done ? "#20a040" : runs.length ? "#7a5a10" : "#2c2c2c";
+      ctx.fillRect(x, y, w, w);
+      if (picked && done && w >= 8) { ctx.fillStyle = "#20a040"; ctx.fillRect(x + w / 2 - 2, y + w / 2 - 2, 4, 4); }
+      if (runs.some(q => q.lossy) && w >= 12) { ctx.fillStyle = "#ffb000"; ctx.textAlign = "center"; ctx.fillText("!", x + w - 4, y + 9); }
+      if (key === current) { ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 2; ctx.strokeRect(x - 1, y - 1, w + 2, w + 2); }
+      else if (key === gridS.detail) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x - 0.5, y - 0.5, w + 1, w + 1); }
+    }
+    // Line numbers; a line holding a selected cell is lit.
+    const every = Math.ceil(13 / size);
+    ctx.textAlign = "center";
+    for (let c = 0; c < g.cols; c += every) {
+      ctx.fillStyle = selCols.has(c) ? "#ff7070" : "#999";
+      ctx.fillText(c, lay.cx(c), lay.y0 + lay.gh + 12);
+    }
+    ctx.textAlign = "right";
+    for (let r = 0; r < g.rows; r += every) {
+      ctx.fillStyle = selRows.has(r) ? "#ff7070" : "#999";
+      ctx.fillText(r, lay.x0 - 5, lay.cy(r) + 3);
+    }
+    // Overall size: width under the grid, height on its left.
+    ctx.fillStyle = "#bbb"; ctx.textAlign = "center";
+    ctx.fillText(`X  ${gridUm((g.cols - 1) * g.pitch_x_um)}`, lay.x0 + lay.gw / 2, lay.y0 + lay.gh + 27);
+    ctx.save(); ctx.translate(lay.x0 - 34, lay.y0 + lay.gh / 2); ctx.rotate(-Math.PI / 2);
+    ctx.fillText(`Z  ${gridUm((g.rows - 1) * g.pitch_z_um)}`, 0, 0); ctx.restore();
+    // Alignment markers: red until sprayed, green after, amber while spraying.
+    const corners = (gridS.data.markers || {}).corners || {};
+    ctx.lineWidth = 2;
+    for (const [name, m] of Object.entries(lay.markers)) {
+      ctx.strokeStyle = current === `marker_${name}` ? "#ffb000" : (corners[name] || {}).done ? "#20e020" : "#e03030";
+      ctx.beginPath();
+      ctx.moveTo(m.x - m.ax * 9, m.y); ctx.lineTo(m.x, m.y); ctx.lineTo(m.x, m.y - m.ay * 9);
+      ctx.stroke();
+    }
+  }
+
+  // Manual lists only scripts without variables; Auto lists all, templates as "~ name".
+  function gridFillScripts() {
+    const sel = $("grid-script-sel"), auto = gridS.mode === "auto";
+    const want = sel.dataset.want || sel.value;
+    const list = gridS.scripts.filter(s => auto || !(s.vars || []).length);
+    sel.innerHTML = `<option value="">Choose script…</option>` + list.map(s =>
+      `<option value="${s.name}">${(s.vars || []).length ? "~ " : ""}${s.name}</option>`).join("");
+    sel.value = list.some(s => s.name === want) ? want : "";
+    gridRenderVars();
+  }
+
+  async function gridRefreshScripts() {
+    if (!gridReady) return;
+    try { gridS.scripts = (await api("GET", "/api/scripts")).scripts; } catch (e) { return; }
+    gridFillScripts();
+  }
+
+  // One row per variable of the chosen script, plus the slide distance.
+  function gridRenderVars() {
+    const body = $("grid-vars");
+    body.textContent = "";
+    for (const name of [...gridScriptVars(), GRID_Y]) {
+      const ramp = gridS.ramps[name] = gridS.ramps[name] || { base: 0, d_col: 0, d_row: 0 };
+      const tr = document.createElement("tr");
+      const th = document.createElement("td");
+      th.textContent = name;
+      if (name === GRID_Y) th.title = "Slide distance, from the origin's Y. Negative is closer.";
+      tr.appendChild(th);
+      for (const k of ["base", "d_col", "d_row"]) {
+        const td = document.createElement("td"), inp = document.createElement("input");
+        inp.type = "number"; inp.step = "any"; inp.value = ramp[k];
+        inp.setAttribute("aria-label", `${name} ${k}`);
+        inp.addEventListener("input", () => {
+          ramp[k] = Number(inp.value) || 0;
+          gridS.plan = null; gridPersist(); gridRenderDetail();
+        });
+        td.appendChild(inp); tr.appendChild(td);
+      }
+      body.appendChild(tr);
+    }
+  }
+
+  function gridRamp(name, r, c) {
+    const q = gridS.ramps[name] || { base: 0, d_col: 0, d_row: 0 };
+    return q.base + q.d_col * c + q.d_row * r;
+  }
+
+  function gridSetMode(mode) {
+    gridS.mode = mode;
+    for (const b of $("grid-mode").querySelectorAll("button")) b.classList.toggle("active", b.dataset.mode === mode);
+    $("grid-auto").hidden = mode !== "auto";
+    if (mode !== "auto") gridSetSelecting(false);
+    gridFillScripts(); gridSyncButtons(); gridDraw(); gridRenderDetail();
+  }
+
+  function gridSetSelecting(on) {
+    gridS.selecting = on;
+    $("btn-grid-select").classList.toggle("active", on);
+    $("grid-canvas").classList.toggle("selecting", on);
+  }
+
+  function gridSelCount() {
+    $("grid-sel-count").textContent = gridS.sel.size ? `${gridS.sel.size} selected` : "";
+  }
+
+  function gridWaitSummary() {
+    const w = Object.fromEntries(Object.entries(GRID_WAITS).map(([k, id]) => [k, gridNum(id) || 0]));
+    const rowsFirst = $("grid-order").value === "rows", serp = $("grid-serp").checked;
+    const along = w.cell + (rowsFirst ? w.col : w.row);
+    const turn = w.cell + (rowsFirst ? w.row : w.col) + (serp ? 0 : (rowsFirst ? w.col : w.row));
+    $("grid-wait-sum").textContent =
+      `${along} ms between cells, ${turn} ms at the end of a ${rowsFirst ? "row" : "column"}`
+      + (w.settle ? `, ${w.settle} ms settle on arrival` : "");
+  }
+
+  function gridRecordRequest() { return { fps: +els.recFps.value || 30 }; }
+
+  function gridAutoRequest() {
+    const vars = {};
+    for (const name of gridScriptVars()) vars[name] = gridS.ramps[name] || {};
+    return { cells: [...gridS.sel], script: $("grid-script-sel").value, vars, y_um: gridS.ramps[GRID_Y] || {},
+      order: { first: $("grid-order").value, serpentine: $("grid-serp").checked },
+      waits_ms: Object.fromEntries(Object.entries(GRID_WAITS).map(([k, id]) => [k, gridNum(id) || 0])),
+      stage: { speed: gridNum("grid-speed"), accel: gridNum("grid-accel") },
+      split: $("grid-split").checked, record: gridRecordRequest() };
+  }
+
+  function gridShowHover(hit) {
+    const g = gridDef(), el = $("grid-hover");
+    if (!g || !hit || hit.key == null) { el.textContent = ""; return; }
+    let text = `r${hit.row} c${hit.col} · X ${gridUm(hit.col * g.pitch_x_um)} · Z ${gridUm(hit.row * g.pitch_z_um)}`;
+    if (gridS.mode === "auto") {
+      text += ` · Y ${gridUm(gridRamp(GRID_Y, hit.row, hit.col))}`;
+      for (const name of gridScriptVars()) text += ` · ${name} = ${+gridRamp(name, hit.row, hit.col).toFixed(4)}`;
+    }
+    el.textContent = text;
+  }
+
+  // Select: a click toggles; a drag adds (or, started on a selected cell,
+  // removes) the rectangle; a line number toggles its whole line. Cells that
+  // already have a run are skipped by drags and lines; a click on one asks.
+  async function gridSelectHit(hit, from) {
+    const g = gridDef();
+    if (hit.key != null && from && from.key !== hit.key) {
+      const add = !gridS.sel.has(from.key) || gridDone(from.key);
+      for (let r = Math.min(from.row, hit.row); r <= Math.max(from.row, hit.row); r++)
+        for (let c = Math.min(from.col, hit.col); c <= Math.max(from.col, hit.col); c++) {
+          const k = gridKey(r, c);
+          if (!add) gridS.sel.delete(k); else if (!gridDone(k)) gridS.sel.add(k);
+        }
+    } else if (hit.key != null) {
+      if (gridS.sel.has(hit.key)) gridS.sel.delete(hit.key);
+      else if (!gridDone(hit.key) || await askConfirm({ title: "Select a cell that already has a run?",
+        body: `${hit.key} has been run. Another run there is added to its record; nothing is overwritten.`,
+        okLabel: "Select it" })) gridS.sel.add(hit.key);
+    } else if (hit.row != null || hit.col != null) {
+      const keys = [];
+      for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++)
+        if ((hit.row == null || hit.row === r) && (hit.col == null || hit.col === c) && !gridDone(gridKey(r, c)))
+          keys.push(gridKey(r, c));
+      const all = keys.every(k => gridS.sel.has(k));
+      for (const k of keys) all ? gridS.sel.delete(k) : gridS.sel.add(k);
+    }
+    gridSelCount(); gridDraw();
+  }
+
+  // perf_counter restarts with the server, so each run carries the pair that
+  // turns its t_ns into a clock time.
+  function gridClock(run, t_ns) {
+    if (t_ns == null || !run.clock) return "";
+    const d = new Date((run.clock.unix_time + (t_ns - run.clock.perf_counter_ns) / 1e9) * 1000);
+    const p = (n, w = 2) => String(n).padStart(w, "0");
+    return `${d.getHours()}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+  }
+
+  function gridStepsTable(steps, run) {
+    const wrap = document.createElement("div");
+    wrap.className = "grid-steps-wrap" + (run ? "" : " grid-planned");
+    const cell = v => (v == null || v === "" ? "--" : typeof v === "number" ? +v.toFixed(4) : v);
+    wrap.innerHTML = `<table class="grid-steps"><thead><tr><th>time</th><th>cmd</th><th>target</th><th>value</th></tr></thead><tbody></tbody></table>`;
+    const body = wrap.querySelector("tbody");
+    for (const s of steps) {
+      const tr = document.createElement("tr");
+      if (s.source) { tr.className = "own"; tr.title = s.source === "stop" ? "Issued by Stop" : "Issued by the run, not the script"; }
+      if (s.sent === false) tr.title = "Not sent: the hardware is absent or refused it";
+      for (const v of [run ? gridClock(run, s.t_ns) : "", s.cmd + (s.sent === false ? " *" : ""), cell(s.target), cell(s.value)]) {
+        const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+      }
+      body.appendChild(tr);
+    }
+    return wrap;
+  }
+
+  function gridLoadAuto(runId) {
+    const e = (gridS.data.auto_runs || []).find(a => a.id === runId);
+    if (!e) return toast("That run's settings are not in this file", "err");
+    $("grid-script-sel").dataset.want = e.script;
+    gridS.ramps = { ...gridS.ramps, ...structuredClone(e.vars || {}), [GRID_Y]: structuredClone(e.y_um) };
+    for (const [k, id] of Object.entries(GRID_WAITS)) $(id).value = e.waits_ms[k];
+    $("grid-order").value = e.order.first; $("grid-serp").checked = !!e.order.serpentine;
+    $("grid-speed").value = e.stage.speed ?? ""; $("grid-accel").value = e.stage.accel ?? "";
+    $("grid-split").checked = !!e.split_recording;
+    gridS.plan = null;
+    gridSetMode("auto"); gridWaitSummary(); gridPersist();
+    toast(`Loaded the settings of ${e.id}`, "ok");
+  }
+
+  function gridRunBlock(run) {
+    const div = document.createElement("div");
+    div.className = "grid-run";
+    const head = document.createElement("div");
+    head.className = "grid-run-head";
+    const tag = (text, cls) => { const s = document.createElement("span"); s.className = "tag " + (cls || ""); s.textContent = text; return s; };
+    head.append(tag(run.mode), document.createTextNode(run.script || ""),
+      document.createTextNode(gridClock(run, run.t_start_ns)), tag(run.status, run.status));
+    const vars = Object.entries(run.vars || {});
+    if (vars.length) head.append(document.createTextNode(vars.map(([k, v]) => `${k} = ${+(+v).toFixed(4)}`).join(", ")));
+    if (run.clip) head.append(tag(run.clip_state === "done" ? "clip saved" : `clip ${run.clip_state || ""}`), document.createTextNode(run.clip));
+    if (run.lossy) head.append(tag(`${run.frames_dropped} frames dropped`, "lossy"));
+    if (run.error) head.append(document.createTextNode(run.error));
+    const b = document.createElement("button");
+    b.className = "btn btn-sm";
+    if (run.mode === "auto") {
+      b.textContent = "Load auto settings"; b.title = "Fill the automatic fields with what this run used";
+      b.addEventListener("click", () => gridLoadAuto(run.run_id));
+    } else {
+      b.textContent = "Load script"; b.title = "Select this run's script";
+      b.addEventListener("click", () => { $("grid-script-sel").dataset.want = run.script; gridSetMode("manual"); gridPersist(); });
+    }
+    head.append(b);
+    div.append(head, gridStepsTable(run.steps || [], run));
+    return div;
+  }
+
+  async function gridFetchPlan(key) {
+    const req = gridAutoRequest();
+    if (!req.script) return;
+    try {
+      const p = await api("POST", "/api/oneoffs/grid/plan", { ...req, cell: key });
+      if (gridS.detail === key) { gridS.plan = p; gridRenderDetail(); }
+    } catch (e) { if (gridS.detail === key) { gridS.plan = { cell: key, error: e.message }; gridRenderDetail(); } }
+  }
+
+  function gridRenderDetail() {
+    const box = $("grid-detail"), g = gridDef(), key = gridS.detail;
+    if (!box) return;
+    box.hidden = !g || !key;
+    if (box.hidden) return;
+    box.textContent = "";
+    const head = document.createElement("div");
+    head.className = "grid-row";
+    const h = document.createElement("h4");
+    head.appendChild(h);
+    if (key.startsWith("marker_")) {
+      const name = key.slice(7), rec = ((gridS.data.markers || {}).corners || {})[name];
+      h.textContent = `Marker ${name.toUpperCase()}` + (rec ? ` · ${rec.status}` : " · not sprayed");
+      if (rec && rec.done) {
+        const b = document.createElement("button");
+        b.className = "btn btn-sm"; b.textContent = "Respray";
+        b.addEventListener("click", () => gridMarkers([name]));
+        head.appendChild(b);
+      }
+      box.appendChild(head);
+      if (rec) box.appendChild(gridStepsTable(rec.steps || [], rec));
+      return;
+    }
+    const [r, c] = key.slice(1).split("c").map(Number);
+    h.textContent = `Row ${r}, column ${c} · X ${gridUm(c * g.pitch_x_um)} · Z ${gridUm(r * g.pitch_z_um)}`;
+    const move = document.createElement("button");
+    move.className = "btn btn-sm"; move.textContent = "Move to"; move.title = "Move the stage's X and Z to this cell";
+    move.addEventListener("click", async () => {
+      try { await api("POST", "/api/oneoffs/grid/move", { cell: key }); } catch (e) { toast(e.message, "err"); }
+      gridPoll();
+    });
+    head.appendChild(move);
+    box.appendChild(head);
+    const runs = gridRuns(key);
+    for (const run of [...runs].reverse()) box.appendChild(gridRunBlock(run));
+    // In automatic mode, what WILL happen here, greyed.
+    if (gridS.mode === "auto" && $("grid-script-sel").value) {
+      const p = gridS.plan && gridS.plan.cell === key ? gridS.plan : null;
+      if (!p) { gridFetchPlan(key); return; }
+      const note = document.createElement("div");
+      note.className = "subtle grid-planned";
+      note.textContent = p.error ? `Cannot run here: ${p.error}`
+        : `Planned · Y ${gridUm(p.y_um)}` + Object.entries(p.vars).map(([k, v]) => ` · ${k} = ${+v.toFixed(4)}`).join("");
+      box.appendChild(note);
+      if (!p.error) box.appendChild(gridStepsTable(p.steps, null));
+    }
+  }
+
+  function gridSyncButtons() {
+    const s = gridS.status || {}, busy = !!s.busy, auto = gridS.mode === "auto";
+    const run = $("btn-grid-run");
+    run.textContent = busy && s.job !== "markers" ? "Stop" : auto ? "Start Scripts" : "Run Script";
+    run.classList.toggle("btn-go", !busy); run.classList.toggle("btn-stop", busy && s.job !== "markers");
+    run.disabled = busy && s.job === "markers";
+    const mk = $("btn-grid-markers");
+    mk.textContent = busy && s.job === "markers" ? "Stop" : "Spray markers";
+    mk.disabled = busy && s.job !== "markers";
+    for (const id of ["btn-grid-origin", "btn-grid-apply"]) $(id).disabled = busy;
+    const where = s.cell ? ` · ${s.cell.replace("marker_", "marker ")}` : "";
+    setMsg($("grid-status"), s.error ? s.error
+      : busy ? `${s.job}${where}${s.total > 1 ? ` · ${s.done}/${s.total}` : ""}` : "", s.error ? "err" : "ok");
+  }
+
+  async function gridPoll() {
+    const visible = document.querySelector('.mini-pane[data-pane="oneoffs"]')?.classList.contains("active");
+    if (!gridReady || (!visible && !(gridS.status && gridS.status.busy))) return;
+    let s;
+    try { s = await api("GET", "/api/oneoffs/grid/status"); } catch (e) { return; }
+    const moved = !gridS.status || gridS.status.cell !== s.cell || gridS.status.busy !== s.busy;
+    gridS.status = s;
+    if (s.rev !== gridS.rev) {
+      try { gridApply(await api("GET", "/api/oneoffs/grid/data")); } catch (e) { /* next tick */ }
+    } else if (moved) gridDraw();
+    gridSyncButtons();
+  }
+
+  async function gridRun() {
+    try {
+      if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
+      else if (gridS.mode === "auto") {
+        const req = gridAutoRequest();
+        if (!req.script) return toast("Choose a script first", "err");
+        if (!req.cells.length) return toast("Select the cells to run on first", "err");
+        const r = await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/auto/start",
+          { ...req, confirm_rerun }), "Run again on finished cells?");
+        if (r) { gridS.sel.clear(); gridSelCount(); gridSetSelecting(false); }
+      } else {
+        const script = $("grid-script-sel").value, cell = gridS.detail;
+        if (!cell || cell.startsWith("marker_")) return toast("Click a cell first", "err");
+        if (!script) return toast("Choose a script first", "err");
+        await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/run",
+          { cell, script, split: $("grid-split").checked, record: gridRecordRequest(), confirm_rerun }),
+          "Run again in this cell?");
+      }
+    } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
+    gridPoll();
+  }
+
+  async function gridMarkers(corners) {
+    const settings = Object.fromEntries(Object.entries(GRID_MARKERS).map(([k, id]) => [k, gridNum(id)]));
+    try {
+      if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
+      else await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/markers/start",
+        { settings, corners, confirm_rerun }), "Spray this marker again?");
+    } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
+    gridPoll();
+  }
+
+  // Stage tab: microns per motor step, the one number that turns the grid's
+  // microns into moves.
+  async function loadStageCal() {
+    const inp = $("stage-um-step");
+    if (!inp) return;
+    // The µm view of the stage pane is drawn from this number: redraw on change.
+    const use = v => {
+      inp.value = v;
+      if (v === stageUps) return;
+      stageUps = v;
+      if (stageUnit === "um") { stageBuilt = false; if (stageLast) renderStage(stageLast); loadStageSettings(); }
+    };
+    try { use((await api("GET", "/api/stage/calibration")).um_per_step); } catch (e) { /* default shows blank */ }
+    if (inp.dataset.bound) return;
+    inp.dataset.bound = "1";
+    inp.addEventListener("change", async () => {
+      try {
+        use((await api("POST", "/api/stage/calibration", { um_per_step: inp.value })).um_per_step);
+        toast(`Stage: ${inp.value} µm per step`, "ok");
+      } catch (e) { toast(e.message, "err"); loadStageCal(); }
+    });
+  }
+
+  async function gridInit() {
+    if (!$("grid-box")) return;
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(GRID_KEY) || "null"); } catch (e) { /* none */ }
+    gridReady = true;
+    gridRestore(saved);
+    await gridRefreshScripts();
+    gridSetMode(gridS.mode);
+    gridWaitSummary();
+
+    $("btn-grid-origin").addEventListener("click", () => gridDefine(true));
+    $("btn-grid-apply").addEventListener("click", () => gridDefine(false));
+    $("btn-grid-run").addEventListener("click", gridRun);
+    $("btn-grid-markers").addEventListener("click", () => gridMarkers(null));
+    for (const b of $("grid-mode").querySelectorAll("button"))
+      b.addEventListener("click", () => { gridSetMode(b.dataset.mode); gridPersist(); });
+    $("grid-script-sel").addEventListener("change", e => {
+      e.target.dataset.want = e.target.value;
+      gridS.plan = null; gridRenderVars(); gridRenderDetail(); gridPersist();
+    });
+    $("btn-grid-select").addEventListener("click", () => gridSetSelecting(!gridS.selecting));
+    $("btn-grid-none").addEventListener("click", () => { gridS.sel.clear(); gridSelCount(); gridDraw(); });
+    $("btn-grid-all").addEventListener("click", () => {
+      const g = gridDef();
+      if (!g) return;
+      for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++)
+        if (!gridDone(gridKey(r, c))) gridS.sel.add(gridKey(r, c));
+      gridSelCount(); gridDraw();
+    });
+    const settings = [...Object.values(GRID_WAITS), ...Object.values(GRID_MARKERS), "grid-order",
+      "grid-serp", "grid-speed", "grid-accel", "grid-split"];
+    for (const id of settings) $(id).addEventListener("change", () => { gridWaitSummary(); gridPersist(); });
+
+    const cv = $("grid-canvas");
+    cv.addEventListener("mousemove", e => gridShowHover(gridHit(e)));
+    cv.addEventListener("mouseleave", () => gridShowHover(null));
+    cv.addEventListener("mousedown", e => { gridS.drag = gridHit(e); });
+    cv.addEventListener("mouseup", e => {
+      const from = gridS.drag, hit = gridHit(e);
+      gridS.drag = null;
+      if (!hit) return;
+      if (hit.marker) { gridS.detail = `marker_${hit.marker}`; gridDraw(); gridRenderDetail(); return; }
+      if (gridS.mode === "auto" && gridS.selecting) { gridSelectHit(hit, from && from.key != null ? from : null); return; }
+      if (hit.key == null) return;
+      gridS.detail = hit.key; gridS.plan = null;
+      gridDraw(); gridRenderDetail();
+    });
+
+    // The workspace is the Recording tab's Folder: follow it.
+    let folderTimer = null;
+    $("rec-dir").addEventListener("input", () => { clearTimeout(folderTimer); folderTimer = setTimeout(gridLoad, 600); });
+    document.querySelector('.mini-tab[data-pane="oneoffs"]')?.addEventListener("click", () => {
+      gridRefreshScripts(); requestAnimationFrame(gridDraw); gridPoll();
+    });
+    window.addEventListener("resize", gridDraw);
+    $("grid-box").closest("details")?.addEventListener("toggle", () => requestAnimationFrame(gridDraw));
+    setInterval(gridPoll, 500);
+    await gridLoad();
+    gridPoll();
+  }
+
   window.PaneSettings.init({
     api,
     reload: (what) => {
@@ -5236,6 +5927,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
   loadEncoderInfo();
   lhsInit();
   depoInit();
+  gridInit();
+  loadStageCal();
   connect();
   connectTrackers();
   setupConsole();

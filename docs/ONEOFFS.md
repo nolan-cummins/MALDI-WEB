@@ -294,3 +294,166 @@ python3 tools/oneoffs_deposition_check.py          # the loop, offline (fake scr
 python3 tools/oneoffs_deposition_browser_check.py  # the pane, against a running server
 python3 tools/deposition_results_check.py          # results files beside a recording, against a running server
 ```
+
+## Array-wise (hybrid)
+
+A grid of cells on the slide. A script is run in one cell by hand, or across a
+selection of cells with a different value in each. Every cell keeps a record of
+what was done there, so an experiment can be found again on the slide.
+
+`app/oneoffs/gridarray.py` holds the logic; `app/cliprec.py` the clip recorder.
+
+### Axes
+
+The grid lies in the stage's **X-Z** plane. Seen from the emitter, `-X` moves
+the stage right (so the spots run left on the slide) and `-Z` moves it down (so
+the spots run up). **Y is the slide-to-emitter distance** (`-Y` closer, `+Y`
+further) and is a parameter, never a grid axis. The canvas draws the slide as
+the emitter sees it.
+
+Distances are in microns. They become stage steps through **µm / step** in the
+Stage tab (default 0.62, one value for all axes, kept in `config.json` as
+`stage_calibration.um_per_step`).
+
+### Workflow
+
+1. **Folder.** The Recording tab's Folder is the workspace. `grid_data.json`
+   lives there, one grid per folder, and loads when the folder is chosen.
+2. **Set origin.** Stores the stage's X, Y, Z as cell 0,0. This is a soft
+   origin: the stage's own zero is not touched.
+3. **Directions, pitch, columns, rows, Apply grid.** The total width is shown
+   under the grid and the total height on its left.
+4. **Click a cell** for its details; **Move to** moves X and Z there.
+5. **Run Script** (Manual) runs the chosen script in the selected cell. The
+   stage must be at the cell.
+
+The details list every call with its time, including waits:
+
+| time | cmd | target | value |
+|---|---|---|---|
+| 1:23:30.120 | set_pressure | 2 | 600 |
+| 1:23:30.121 | wait | -- | 250 |
+
+A `*` after a command means the hardware did not take it (absent, or it
+refused). Rows the run issued itself, not the script, are tinted.
+
+### Automatic
+
+The switch at the top right of the script box turns Manual into Auto.
+
+- **Select cells** on: click toggles a cell, a drag selects a rectangle, a row
+  or column number toggles its line. Off: a click inspects a cell. Selected
+  cells are red; cells with a finished run are green and are skipped by drags,
+  lines and All (a click on one asks first).
+- **Script.** Auto lists every script; templates are marked `~` (see
+  [script variables](CONSOLE.md#script-variables)).
+- **Values.** One row per variable, plus `Y (µm)`: the value at a cell is
+  `Start + (per col x column) + (per row x row)`. Hover a cell to see its
+  values at the bottom right of the grid. Click one (Select cells off) to see
+  the exact calls it will get, greyed.
+- **Order.** Row by row or column by column; Serpentine reverses every other
+  line.
+- **Waits.** They add, so none hides another: every cell gets *Cell wait*; a
+  move to another row adds *+ Row*; a move to another column adds *+ Column*.
+  *Settle* is waited on arrival, before the script. The line under the fields
+  says what that comes to.
+- **Speed / Accel.** Applied to all axes for the run and put back after.
+- **Start Scripts** runs the selection. The whole plan is checked first: if any
+  cell would get a value the script cannot take (a negative pressure, say),
+  nothing moves.
+
+Per cell: move (X, Z, then Y) and wait until the stage reports it is exactly
+on the target (the stage reports about 4 times a second once it stops, so this
+can add up to a quarter second to the travel);
+settle; script; wait. Tracker script actions are held off while a job runs.
+
+### Stop
+
+Stop, and any failure (a script error, a stage that never arrives), does the
+same thing in this order: stop the script, **zero every pump channel**, stop
+the stage where it is. Nothing is re-zeroed and nothing moves. The cell in hand
+is recorded as stopped and stays pending; the zero orders are in its timeline.
+
+### Re-runs and editing the grid
+
+- A cell that has a finished run asks before another; the new run is added to
+  its record. Nothing is overwritten.
+- **Load script** / **Load auto settings** on a past run puts back what it
+  used (the script; or the script, values, order, waits, speed and split).
+- Growing the grid keeps every cell. Changing the origin, a direction, the
+  pitch or µm/step under recorded cells asks first, then archives the file as
+  `grid_data_<time>.json` and starts a new grid.
+
+### Split recording
+
+Unticked, nothing is recorded by the one-off (a normal recording running at the
+time is noted in each run). Ticked, each cell gets its own clip:
+
+```
+<folder>/
+  grid_data.json
+  run_<time>_auto/            or run_<time>_manual/
+    clip_0001_r0c0/
+      raw.mkv  raw.frames.csv
+      data.csv  data_frames.csv  data_hardware.csv  data.events.jsonl
+      clip.json
+```
+
+- Manual: the clip covers the script, start to end. Auto: from arrival until
+  just before the stage leaves, so the waits are recorded too.
+- **No dead time.** The next clip's encoder is started ahead of time and
+  idles. Opening and closing a clip is a switch on the capture thread; a
+  finished clip encodes in the background while the run goes on. Only travel
+  separates clips. (The first manual run after ticking the box waits once for
+  its encoder to start.)
+- A clip is a normal session folder without `processed.mkv`, so
+  `tools/align_session.py` reads it as-is. `data_frames.csv` has
+  `perf_counter_ns` for every frame (the grab time); `data_hardware.csv` has
+  the pump and stage read-back at 100 Hz, while the clip is open.
+- **The run never waits for the recorder.** If frames ever outrun memory they
+  are dropped and counted; the clip is marked lossy, in `clip.json`, in the
+  run, and with a `!` on the cell.
+- Split recording and the Record button are one or the other.
+
+### Alignment markers
+
+An L at each corner of the grid, to find it under a microscope. The corner
+sits *Offset* outside the corner cells; each leg is *Length* long and runs back
+along the grid's edge. Per corner: move to the end of one leg, set *Pump* to
+*Pressure*, travel to the corner and on to the end of the other leg, then put
+the pump back to what it was. Brackets are red until sprayed, green after.
+Click one for its timeline or to respray it.
+
+### `grid_data.json`
+
+- `grid`: origin (steps), directions, pitches, rows, columns, µm/step.
+- `auto_runs`: one entry per automatic run with everything it was started with
+  (script and its body, per-variable start and increments, Y, order, waits,
+  stage, split, cells in visiting order, status).
+- `cells.<rRcC>.runs[]`: mode, script, the script as run (numbers in), the
+  variable values, target and actual stage position, status, `steps`
+  (`t_ns`, `cmd`, `target`, `value`, `sent`), `t_start_ns`, `t_end_ns`, and for
+  automatic runs `t_move_ns`, `t_arrived_ns`; with split recording
+  `t_clip_open_ns`, `t_clip_close_ns`, `clip`, `clip_state`, `lossy`.
+- `markers`: the settings and each corner's path and timeline.
+
+Every time is `perf_counter_ns`, the clock `data_frames.csv` uses.
+`perf_counter` restarts with the server, so each run carries a `clock` pair
+(`perf_counter_ns`, `unix_time`) read together: wall time =
+`unix_time + (t_ns - perf_counter_ns) / 1e9`.
+
+### Checks
+
+```bash
+python3 tools/oneoffs_grid_check.py          # logic, offline (fake stage, pumps, scripts, clock)
+python3 tools/oneoffs_grid_server_check.py   # through the API of a running server with NO hardware
+```
+
+The second moves the stage and sets pressures, so it refuses to run when a
+stage or pumps are connected. Give it a server of its own that cannot reach
+them (a second server would otherwise attach to the live pumps):
+
+```bash
+uv run maldi-web --no-hardware --port 8799
+python3 tools/oneoffs_grid_server_check.py http://127.0.0.1:8799
+```

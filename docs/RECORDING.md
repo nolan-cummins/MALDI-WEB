@@ -70,7 +70,7 @@ by `tools/build_overlay_font.py`.
 |---|---|
 | `raw.mkv` | The science copy. Lossless, every captured frame. |
 | `processed.mkv` | Operator visual reference, sampled at 30 fps with ROI, gates, and droplet contours drawn in at high quality (HEVC NVENC p4/cq 15 or x264 medium/crf 16). |
-| `data.csv` | Per-frame telemetry at **capture** rate: timestamp, `source_frame`, `perf_counter_ns`, pumps, stage XYZ, every filter's state, every tracker's fields. |
+| `data.csv` | Per-frame telemetry at **capture** rate: timestamp and `perf_counter_ns` (both the moment the frame was grabbed, not when its row was written), `source_frame`, pumps, stage XYZ, every filter's state, every tracker's fields. |
 | `raw.frames.csv` | `video_frame, source_frame` — the join key from `raw.mkv` to `data.csv`. |
 | `processed.frames.csv` | Same for `processed.mkv`. |
 | `manifest.json` | Geometry, fps, `magnification` and `um_per_px` (the camera panel's objective at record start; `null` if uncalibrated), per-output encoder/pix_fmt/lossless/dropped, `csv_rows`, **`feeds_refused`**, `no_frames_dropped`, and what was *requested* vs *used*. |

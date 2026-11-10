@@ -1,6 +1,6 @@
 """Shared command registry, validation, parsing, and device dispatch."""
 from __future__ import annotations
-import json, math, shlex
+import json, math, re, shlex
 from difflib import get_close_matches
 from typing import Any
 from .logging_bus import log_event
@@ -80,11 +80,54 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _coerce(spec, value, path):
+# ── Script variables ────────────────────────────────────────────
+# A variable is the string "$name" where a number goes. A script that has one
+# is a template: it is saved and listed, but only runs once every variable has
+# a value (bind_vars). Array-wise automatic mode is what supplies them.
+_VAR_RE = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def is_var(value) -> bool:
+    return isinstance(value, str) and bool(_VAR_RE.match(value))
+
+
+def script_vars(script) -> list[str]:
+    """Every variable name in a script, in order of first use."""
+    names: list[str] = []
+    def walk(v):
+        if is_var(v):
+            if v[1:] not in names: names.append(v[1:])
+        elif isinstance(v, dict):
+            for x in v.values(): walk(x)
+        elif isinstance(v, list):
+            for x in v: walk(x)
+    walk(script)
+    return names
+
+
+def bind_vars(script, values: dict):
+    """A copy of `script` with every variable replaced by its number, then
+    validated like any other script (so a bound pressure below 0 is refused)."""
+    def sub(v):
+        if is_var(v):
+            if v[1:] not in values: raise CommandError(f"Variable {v[1:]} has no value")
+            n = values[v[1:]]
+            return int(n) if isinstance(n, float) and n.is_integer() else n
+        if isinstance(v, dict): return {k: sub(x) for k, x in v.items()}
+        if isinstance(v, list): return [sub(x) for x in v]
+        return v
+    return validate_script(sub(script))
+
+
+def _coerce(spec, value, path, allow_vars=False):
     kind = spec.get("type", "number")
     if kind == "commands":
         if not isinstance(value, list): raise CommandError(f"{path} must be an array")
-        validate_script(value)
+        validate_script(value, allow_vars)
+        return value
+    if is_var(value):
+        if kind not in ("integer", "number"): raise CommandError(f"{path} cannot be a variable")
+        if not allow_vars: raise CommandError(f"Variable {value[1:]} has no value")
         return value
     if kind == "choice" and value not in spec.get("choices", []):
         raise CommandError(f"{path} must be one of {', '.join(spec['choices'])}")
@@ -102,7 +145,7 @@ def _coerce(spec, value, path):
     return value
 
 
-def validate_command(command):
+def validate_command(command, allow_vars=False):
     if not isinstance(command, dict) or len(command) != 1:
         raise CommandError("Each command must be an object with exactly one key")
     name, raw = next(iter(command.items()))
@@ -110,22 +153,23 @@ def validate_command(command):
         suggestion = _suggest(name)
         raise CommandError(f'Unknown command "{name}".' + (f' Did you mean "{suggestion}"?' if suggestion else ""))
     params = COMMANDS[name]["params"]
-    if name in ("wait", "pred_wait") and _is_number(raw): raw = {"ms": raw}
-    if name.startswith("move_") and name not in ("move_abs", "move_rel", "move_wait") and _is_number(raw): raw = {"distance": raw}
+    bare = _is_number(raw) or is_var(raw)
+    if name in ("wait", "pred_wait") and bare: raw = {"ms": raw}
+    if name.startswith("move_") and name not in ("move_abs", "move_rel", "move_wait") and bare: raw = {"distance": raw}
     if not isinstance(raw, dict): raise CommandError(f"{name} parameters must be an object")
     unknown = set(raw) - set(params)
     if unknown: raise CommandError(f"Unknown parameter(s) for {name}: {', '.join(sorted(unknown))}")
     value = {}
     for key, spec in params.items():
-        if key in raw: value[key] = _coerce(spec, raw[key], key)
+        if key in raw: value[key] = _coerce(spec, raw[key], key, allow_vars)
         elif spec.get("required"): raise CommandError(f"{name}.{key} is required")
         elif "default" in spec: value[key] = spec["default"]
     return name, value
 
 
-def validate_script(script):
+def validate_script(script, allow_vars=False):
     if not isinstance(script, list): raise CommandError("Script must be a JSON array of commands")
-    for command in script: validate_command(command)
+    for command in script: validate_command(command, allow_vars)
     return script
 
 
