@@ -4,10 +4,12 @@ Maps the stable-dripping corridor of a pressure-driven T-junction (water main
 channel, oil injected at the junction) on the P_w x P_o plane:
 
 1. The operator measures the corridor by hand: 4 water pressures, each with the
-   lowest and highest oil pressure that still drips. That is 8 vertices.
-2. `generate()` fills the polygon they bound with N Latin Hypercube points.
+   lowest and highest oil pressure that still drips. That is 8 vertices. The
+   operator only judges each one yes/no ("a good vertex"); nothing is measured.
+2. `generate()` fills the polygon they bound with N sample points.
 3. `LhsRunner` visits every point: set both pumps, settle, reset the tracker,
-   record, and write a results.json beside the standard session files.
+   record, and write a results.json beside the standard session files. The 8
+   vertices come FIRST, so they are characterized like every other point.
 
 Everything a run needs is persisted in the chosen folder (config.json plus
 lhs_points.csv), and each point is marked done as it completes, so a run that
@@ -28,21 +30,28 @@ from typing import Awaitable, Callable
 
 import numpy as np
 
+from ..atomic import atomic_write, atomic_write_text
+
 PROGRAM = "lhs_spontaneous"
 SCHEMA = 1
 CONFIG_NAME = "config.json"
 POINTS_CSV = "lhs_points.csv"
 RESULTS_NAME = "results.json"
 N_ROWS = 4
+KIND_VERTEX, KIND_SAMPLE = "vertex", "sample"
+# Two coordinates (rounded to 0.01 mBar) this close are the same setpoint.
+SAME_POINT_MBAR = 0.011
 MAX_POINTS = 20_000
 METHOD = ("area-uniform LHS: P_w = A^-1(u * A_total) over the corridor's "
           "cumulative area, P_o = L(P_w) + v * (U(P_w) - L(P_w)); u, v "
           "stratified into N strata each")
 
-CSV_FIELDS = ["i", "P_w", "P_o", "done", "folder", "completed_at", "duration_s",
+CSV_FIELDS = ["i", "kind", "P_w", "P_o", "done", "folder", "completed_at", "duration_s",
               "droplet_count", "arrivals", "avg_size_px", "avg_velocity_px_s", "frequency_hz",
               "P_w_read", "P_o_read", "size_source", "avg_pair_size_px", "partial_discards",
-              "frequency_method"]
+              "frequency_method", "avg_size_um", "avg_velocity_um_s", "avg_pair_size_um",
+              "um_per_px", "magnification", "channel_width_px", "channel_width_um", "depth_um",
+              "flow_rate_um3_s", "flow_rate_nl_min", "avg_volume_nl"]
 
 
 class LhsError(ValueError):
@@ -88,6 +97,31 @@ def polygon(rows) -> list[list[float]]:
     return lower + upper
 
 
+def vertex_points(rows) -> list[list[float]]:
+    """The 8 corridor vertices as setpoints, in the order they are recorded:
+    for each water pressure (ascending), the low oil pressure then the high."""
+    out = []
+    for r in validate_rows(rows):
+        out.append([round(r["P_w"], 2), round(r["P_o_low"], 2)])
+        out.append([round(r["P_w"], 2), round(r["P_o_high"], 2)])
+    return out
+
+
+def with_vertices(sample, rows) -> tuple[list[list[float]], int]:
+    """The run list: the 8 vertices first, then the sample.
+
+    A sample point that IS a vertex (the boundary design places one on every
+    vertex) is dropped from the sample, so no setpoint is recorded twice. The
+    sample's own order is kept (it is random on purpose). Returns
+    (points, number_of_vertices_at_the_front).
+    """
+    verts = vertex_points(rows)
+    rest = [[float(p[0]), float(p[1])] for p in sample
+            if not any(abs(p[0] - v[0]) < SAME_POINT_MBAR and abs(p[1] - v[1]) < SAME_POINT_MBAR
+                       for v in verts)]
+    return verts + rest, len(verts)
+
+
 def point_in_polygon(pt, poly) -> bool:
     """Even-odd ray cast, inclusive of the boundary within a tiny tolerance."""
     x, y = float(pt[0]), float(pt[1])
@@ -111,6 +145,9 @@ DESIGNS = ("cvt", "lhs")
 CVT_MAX_POINTS = 5000
 CVT_METHOD = ("space-filling CVT: Lloyd / k-means centroids of a dense uniform "
               "sample of the corridor, initialised from an area-uniform LHS")
+CVT_BOUNDARY_METHOD = ("space-filling CVT with the boundary: points spaced along the "
+                       "corridor outline (every vertex included) are fixed generators, "
+                       "and Lloyd's iteration places the rest around them")
 
 
 def _corridor(rows):
@@ -174,6 +211,119 @@ def _cvt(to_corridor, rng, n, seed, poly):
     return centres[rng.permutation(n)]
 
 
+def _boundary_points(poly, n):
+    """Points along the corridor outline at the spacing an n-point CVT has.
+
+    A boundary generator owns about half a cell, so with hexagonal cells of
+    area (sqrt(3)/2) h^2 the corridor area A = (sqrt(3)/2) h^2 (n - P/(2h)) for
+    perimeter P; that quadratic gives the spacing h. Every vertex is kept, so
+    the measured corners are always sampled, and each edge is split evenly.
+    Returns (points, h), or (None, h) when the outline alone would use up n.
+    """
+    poly = np.asarray(poly, dtype=np.float64)
+    nxt = np.roll(poly, -1, axis=0)
+    lengths = np.hypot(*(nxt - poly).T)
+    x, y = poly[:, 0], poly[:, 1]
+    area = abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / 2
+    perim = float(lengths.sum())
+    r3 = np.sqrt(3.0)
+    h = ((r3 / 4) * perim + np.sqrt((3 / 16) * perim ** 2 + 2 * r3 * n * area)) / (r3 * n)
+    pts = []
+    for a, b, length in zip(poly, nxt, lengths):
+        if length < 1e-9:
+            continue
+        k = max(1, int(round(length / h)))
+        pts.extend(a + (b - a) * (j / k) for j in range(k))
+    if len(pts) >= n:
+        return None, h
+    return np.array(pts), h
+
+
+def _nearest(sample, gens, sample_sq):
+    """Index of the nearest generator for every sample (exact, chunked)."""
+    g = gens.astype(np.float32)
+    g_sq = (g ** 2).sum(axis=1)
+    out = np.empty(len(sample), np.int64)
+    step = max(1024, 16_000_000 // max(1, len(g)))
+    for s0 in range(0, len(sample), step):
+        blk = sample[s0:s0 + step]
+        d = sample_sq[s0:s0 + step, None] - 2.0 * (blk @ g.T) + g_sq[None, :]
+        out[s0:s0 + step] = d.argmin(axis=1)
+    return out
+
+
+def _cvt_boundary(to_corridor, rng, n, seed, poly, iters: int = 12):
+    """A CVT that includes the corridor's outline.
+
+    A plain CVT keeps every point about half a spacing inside the boundary, so
+    the measured edges of the dripping regime -- often where the response
+    changes fastest -- are never sampled. Here points are spaced along the
+    outline first and held FIXED as Voronoi generators; Lloyd's iteration then
+    moves only the interior points, each to the centroid of the region nearest
+    it. The interior arranges itself around the boundary row at the same
+    spacing, so the whole set is near-hexagonal right up to the edge.
+
+    Warm start: OpenCV k-means on the corridor minus a strip of the width the
+    boundary cells take (sqrt(3)/4 h), which is nearly the answer already; the
+    exact fixed-boundary iterations then settle the rows next to the edge.
+    Returns None when n is too small to have an interior.
+    """
+    import cv2
+    bnd, h = _boundary_points(poly, n)
+    if bnd is None:
+        return None
+    n_in = n - len(bnd)
+    m = max(40_000, 40 * n)
+    sample = to_corridor(rng.random(m), rng.random(m))
+    # Centre the coordinates: the distance expansion below is in float32, and
+    # raw mBar values in the hundreds would cost it precision.
+    origin = sample.mean(axis=0)
+    sample = (sample - origin).astype(np.float32)
+    bnd_c = bnd - origin
+    sample_sq = (sample ** 2).sum(axis=1)
+    near_b = np.full(m, np.inf)
+    b32 = bnd_c.astype(np.float32)
+    for s0 in range(0, m, 8192):
+        d = ((sample[s0:s0 + 8192, None, :] - b32[None, :, :]) ** 2).sum(axis=2)
+        near_b[s0:s0 + 8192] = np.sqrt(d.min(axis=1))
+    inner = sample[near_b > (np.sqrt(3.0) / 4) * h]
+    if len(inner) < n_in:
+        return None
+    cv2.setRNGSeed(int(seed) % (2 ** 31))
+    init = (to_corridor(*_lhs_unit(rng, n_in)) - origin).astype(np.float32)
+    labels = _nearest(inner, init, (inner ** 2).sum(axis=1)).astype(np.int32).reshape(-1, 1)
+    crit = (cv2.TERM_CRITERIA_MAX_ITER + cv2.TERM_CRITERIA_EPS, 40, 1e-3)
+    if n_in > 1:
+        _, _, centres = cv2.kmeans(inner, n_in, labels, crit, 1, cv2.KMEANS_USE_INITIAL_LABELS)
+    else:
+        centres = inner.mean(axis=0, keepdims=True)
+    interior = centres.astype(np.float64)
+    nb = len(bnd_c)
+    for _ in range(iters):
+        lab = _nearest(sample, np.vstack([bnd_c, interior]), sample_sq) - nb
+        own = lab >= 0
+        counts = np.bincount(lab[own], minlength=n_in)
+        sx = np.bincount(lab[own], weights=sample[own, 0], minlength=n_in)
+        sy = np.bincount(lab[own], weights=sample[own, 1], minlength=n_in)
+        has = counts > 0
+        moved = np.column_stack([sx[has] / counts[has], sy[has] / counts[has]])
+        shift = np.abs(moved - interior[has]).max() if has.any() else 0.0
+        interior[has] = moved
+        if shift < 1e-3 * h:
+            break
+    interior += origin
+    # The same snap as _cvt: a centroid on a concave stretch can fall outside.
+    sample_abs = sample.astype(np.float64) + origin
+    lab = _nearest(sample, np.vstack([bnd_c, interior - origin]), sample_sq) - nb
+    for k in range(n_in):
+        if not point_in_polygon(interior[k], poly):
+            members = sample_abs[lab == k]
+            if len(members):
+                interior[k] = members[int(((members - interior[k]) ** 2).sum(axis=1).argmin())]
+    pts = np.vstack([bnd, interior])
+    return pts[rng.permutation(n)]
+
+
 def coverage(points, rows, samples: int = 20_000) -> dict:
     """How well the points cover the corridor, in mBar.
 
@@ -202,7 +352,8 @@ def coverage(points, rows, samples: int = 20_000) -> dict:
             "gap_max_mbar": round(gap, 3)}
 
 
-def generate(rows, n: int, seed: int | None = None, design: str = "cvt") -> dict:
+def generate(rows, n: int, seed: int | None = None, design: str = "cvt",
+             boundary: bool = True) -> dict:
     """N points, every one inside the corridor.
 
     `design`:
@@ -215,6 +366,16 @@ def generate(rows, n: int, seed: int | None = None, design: str = "cvt") -> dict
             placement is random, so it clumps; its strength (non-collapsing
             projections when some factors turn out inactive) matters more in
             higher dimensions.
+
+    `boundary` (CVT only, default on): also sample the corridor's outline --
+    the measured edges and every vertex -- at the same spacing, instead of
+    keeping every point half a spacing inside it. Ignored when N is too small
+    to leave any interior points.
+
+    The result also carries `run_points`: the 8 measured vertices followed by
+    these points (a point that lands on a vertex is not repeated), and
+    `n_vertices`. The vertices are recorded first and characterized like any
+    other point.
 
     Both map the unit square onto the corridor through its cumulative area
     rather than rejection-sampling the bounding box, so the result is exactly
@@ -240,16 +401,24 @@ def generate(rows, n: int, seed: int | None = None, design: str = "cvt") -> dict
     rng = np.random.default_rng(seed)
     to_corridor = _corridor(rows)
     poly = polygon(rows)
+    with_boundary = False
     if design == "cvt" and n >= 2:
-        pts = _cvt(to_corridor, rng, n, seed, poly)
-        method = CVT_METHOD
+        pts = _cvt_boundary(to_corridor, rng, n, seed, poly) if boundary else None
+        with_boundary = pts is not None
+        if pts is None:
+            pts = _cvt(to_corridor, rng, n, seed, poly)
+        method = CVT_BOUNDARY_METHOD if with_boundary else CVT_METHOD
     else:
         pts = to_corridor(*_lhs_unit(rng, n))
         method = METHOD
     pts = np.round(pts, 2)
+    run, n_vertices = with_vertices(pts.tolist(), rows)
     return {"rows": rows, "polygon": poly, "seed": seed, "n": n,
-            "design": design, "method": method,
-            "points": pts.tolist(), **coverage(pts, rows)}
+            "design": design, "method": method, "boundary": with_boundary,
+            # `points` is the sampling design (exactly N); `run_points` is what
+            # is recorded: the vertices first, then the design.
+            "points": pts.tolist(), "run_points": run, "n_vertices": n_vertices,
+            **coverage(np.array(run), rows)}
 
 
 # ── Persistence ──────────────────────────────────────────────────────────
@@ -259,9 +428,7 @@ def _now_iso() -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, text)
 
 
 def new_config(root: Path, gen: dict, *, water_channel: int, oil_channel: int,
@@ -272,14 +439,17 @@ def new_config(root: Path, gen: dict, *, water_channel: int, oil_channel: int,
         "root": str(root),
         "pumps": {"water_channel": int(water_channel), "oil_channel": int(oil_channel)},
         "rows": gen["rows"], "polygon": gen["polygon"],
-        "lhs": {"n": gen["n"], "seed": gen["seed"],
+        "lhs": {"n": gen["n"], "n_vertices": int(gen.get("n_vertices") or 0),
+                "seed": gen["seed"],
                 "design": gen.get("design", "lhs"), "method": gen.get("method", METHOD),
+                "boundary": bool(gen.get("boundary", False)),
                 "nn_min_mbar": gen.get("nn_min_mbar"),
                 "nn_mean_mbar": gen.get("nn_mean_mbar"),
                 "gap_max_mbar": gen.get("gap_max_mbar")},
         "record": record, "tracker": tracker,
         "sessions": [],
-        "points": [{"i": i, "P_w": p[0], "P_o": p[1], "done": False,
+        "points": [{"i": i, "kind": KIND_VERTEX if i < int(gen.get("n_vertices") or 0)
+                    else KIND_SAMPLE, "P_w": p[0], "P_o": p[1], "done": False,
                     "folder": None, "completed_at": None, "results": None}
                    for i, p in enumerate(gen["points"])],
     }
@@ -290,17 +460,18 @@ def save_config(root: Path, cfg: dict) -> None:
     few thousand rows that is milliseconds, and it keeps them consistent."""
     cfg["updated"] = _now_iso()
     _atomic_write(root / CONFIG_NAME, json.dumps(cfg, indent=2))
-    tmp = root / (POINTS_CSV + ".tmp")
-    with open(tmp, "w", newline="", encoding="utf-8") as f:
+
+    def write_csv(f):
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
         for p in cfg["points"]:
             res = p.get("results") or {}
             writer.writerow({
-                "i": p["i"], "P_w": p["P_w"], "P_o": p["P_o"], "done": int(bool(p["done"])),
+                "i": p["i"], "kind": p.get("kind") or KIND_SAMPLE, "P_w": p["P_w"], "P_o": p["P_o"], "done": int(bool(p["done"])),
                 "folder": p.get("folder") or "", "completed_at": p.get("completed_at") or "",
-                **{k: ("" if res.get(k) is None else res.get(k)) for k in CSV_FIELDS[6:]}})
-    tmp.replace(root / POINTS_CSV)
+                **{k: ("" if res.get(k) is None else res.get(k)) for k in CSV_FIELDS[7:]}})
+
+    atomic_write(root / POINTS_CSV, write_csv, newline="")
 
 
 def load_config(path) -> tuple[Path, dict]:
@@ -323,6 +494,7 @@ def load_config(path) -> tuple[Path, dict]:
     root = path.parent
     cfg["root"] = str(root)
     for p in cfg["points"]:
+        p.setdefault("kind", KIND_SAMPLE)      # configs from before vertices were recorded
         if p.get("done"):
             folder = p.get("folder")
             if not folder or not (root / folder / RESULTS_NAME).is_file():
@@ -396,7 +568,10 @@ class LhsRunner:
                 "index": self.current, "total": len(pts),
                 "done_count": sum(1 for p in pts if p.get("done")),
                 "done": [p["i"] for p in pts if p.get("done")],
-                "current": None if cur is None else {"i": cur["i"], "P_w": cur["P_w"], "P_o": cur["P_o"]},
+                "vertices_done": sum(1 for p in pts if p.get("done") and p.get("kind") == KIND_VERTEX),
+                "vertices_total": sum(1 for p in pts if p.get("kind") == KIND_VERTEX),
+                "current": None if cur is None else {"i": cur["i"], "P_w": cur["P_w"], "P_o": cur["P_o"],
+                                                     "kind": cur.get("kind") or KIND_SAMPLE},
                 "remaining_s": remaining, "error": self.error,
                 "last_result": self.last_result}
 
@@ -431,7 +606,10 @@ class LhsRunner:
         rec = cfg["record"]
         duration, settle = float(rec["duration_s"]), float(rec["settle_s"])
         try:
-            for p in cfg["points"]:
+            # The vertices go first, whatever order the file lists them in (a
+            # stable sort keeps every group's own, random, order).
+            order = sorted(cfg["points"], key=lambda q: q.get("kind") != KIND_VERTEX)
+            for p in order:
                 if p.get("done"):
                     continue
                 if self._stop.is_set():
@@ -443,7 +621,7 @@ class LhsRunner:
                 if not await self._wait(settle):
                     break
                 if not hooks.reset_tracker():
-                    raise LhsError(f"tracker {cfg['tracker'].get('name')!r} no longer exists")
+                    raise LhsError(f"tracker {(cfg.get('tracker') or {}).get('name')!r} no longer exists")
                 started = time.monotonic()
                 read_a = hooks.read_pressures()
                 folder = _point_folder(root, pw, po)
@@ -461,22 +639,41 @@ class LhsRunner:
                 if stop_resp and stop_resp.get("ok") is False:
                     raise LhsError(f"recording failed at point {p['i']}: "
                                    f"{stop_resp.get('error') or 'unknown error'}")
-                results = {"i": p["i"], "P_w": pw, "P_o": po,
+                results = {"i": p["i"], "kind": p.get("kind") or KIND_SAMPLE,
+                           "P_w": pw, "P_o": po,
                            "duration_s": round(elapsed, 3),
                            "droplet_count": stats.get("droplet_count"),
                            "arrivals": stats.get("arrivals"),
+                           # The measurements stay in px as the tracker saw them,
+                           # with the same values in um beside them at the um/px
+                           # used (null when that objective is uncalibrated).
                            "avg_size_px": stats.get("avg_size_px"),
+                           "avg_size_um": stats.get("avg_size_um"),
                            "avg_velocity_px_s": stats.get("avg_velocity_px_s"),
+                           "avg_velocity_um_s": stats.get("avg_velocity_um_s"),
                            "frequency_hz": stats.get("frequency_hz"),
                            "frequency_method": stats.get("frequency_method"),
                            "size_source": stats.get("size_source"),
                            "avg_pair_size_px": stats.get("avg_pair_size_px"),
+                           "avg_pair_size_um": stats.get("avg_pair_size_um"),
+                           "magnification": stats.get("magnification"),
+                           "um_per_px": stats.get("um_per_px"),
+                           "channel_width_px": stats.get("channel_width_px"),
+                           "channel_width_um": stats.get("channel_width_um"),
+                           "depth_um": stats.get("depth_um"),
+                           "flow_rate_um3_s": stats.get("flow_rate_um3_s"),
+                           "flow_rate_nl_min": stats.get("flow_rate_nl_min"),
+                           "avg_volume_nl": stats.get("avg_volume_nl"),
                            "partial_discards": stats.get("partial_discards"),
                            "P_w_read": _mean_read(read_a, read_b, 0),
                            "P_o_read": _mean_read(read_a, read_b, 1),
-                           "units": {"pressure": "mBar", "size": "px",
-                                     "velocity": "px/s", "frequency": "Hz"},
-                           "tracker": cfg["tracker"].get("name")}
+                           "units": {"pressure": "mBar", "size_px": "px",
+                                     "velocity_px_s": "px/s", "size_um": "um",
+                                     "velocity_um_s": "um/s", "frequency": "Hz",
+                                     "channel_width": "um", "depth": "um",
+                                     "flow_rate_um3_s": "um^3/s",
+                                     "flow_rate_nl_min": "nL/min", "volume_nl": "nL"},
+                           "tracker": (cfg.get("tracker") or {}).get("name")}
                 _atomic_write(folder / RESULTS_NAME, json.dumps(results, indent=2))
                 p.update(done=True, folder=folder.name, completed_at=_now_iso(),
                          results=results)

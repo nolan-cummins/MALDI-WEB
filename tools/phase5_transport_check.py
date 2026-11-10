@@ -69,7 +69,7 @@ check("recordings stay confined to recordings/", "relative_to" in body_of(MAIN, 
 print("--- frontend: transport UI lives in the camera pane ---")
 check("camera pane exists", CAMERA_PANE is not None)
 pane = CAMERA_PANE.group(1) if CAMERA_PANE else ""
-for control in ("video-select", "btn-load-video", "btn-video-toggle",
+for control in ("btn-load-video", "btn-video-toggle",
                 "btn-video-restart", "btn-camera-live", "transport-status"):
     check(f"camera pane has #{control}", f'id="{control}"' in pane)
 check("transport is not left in the config tab", 'id="cfg-video-select"' not in HTML,

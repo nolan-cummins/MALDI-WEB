@@ -48,6 +48,9 @@ class DeviceStatus:
 @dataclass
 class AppState:
     recording: bool = False
+    # The open Array-wise clip, or None. Read once per frame by the capture
+    # thread; set and cleared by app/cliprec.py. Not part of to_dict().
+    rec_clip: object = None
     record_progress: float = 0.0
     # P21: recording is lossless, so stopping means "finish encoding what is
     # already captured", which takes real time at 2.35 MB/frame. This is the
@@ -378,8 +381,13 @@ def _payload_bytes(frame) -> int:
     return 1 * _REC_BYTES_PER_MB
 
 
-def rec_feed_put(feed, frame, source_frame_n):
+def rec_feed_put(feed, frame, source_frame_n, t_grab_ns=None):
     """Hand a frame to the recorder. Returns False only if the feed was FULL.
+
+    `t_grab_ns` is `time.perf_counter_ns()` taken by the capture thread when
+    the frame arrived. It rides with the frame so data.csv states when the
+    frame was CAPTURED, not when the recorder thread got round to it: under a
+    backlog those differ by however long the frame queued.
 
     A False here is a hard failure, not a policy decision: it is counted so it
     shows up in the manifest and the UI rather than being absorbed. The frame is
@@ -394,7 +402,7 @@ def rec_feed_put(feed, frame, source_frame_n):
             return False
         _rec_feed_bytes[feed] += size
     try:
-        q.put_nowait((frame, source_frame_n, size))
+        q.put_nowait((frame, source_frame_n, size, t_grab_ns))
         return True
     except queue.Full:
         with _rec_feed_lock:
@@ -417,6 +425,41 @@ def rec_feed_stats():
     return {"raw_backlog": Q_rec_raw.qsize(), "filtered_backlog": Q_rec_filt.qsize(),
             "raw_backlog_mb": mb["raw"], "filtered_backlog_mb": mb["filtered"],
             "raw_full": full["raw"], "filtered_full": full["filtered"]}
+
+
+# ── Clip feed (Array-wise split recording) ──────────────────────
+# A second, separate path from capture to disk, for recordings cut into one
+# clip per grid cell. `state.rec_clip` is the gate: the capture thread sends a
+# frame here only while it holds a clip, so opening and closing a clip is one
+# attribute write and never waits on an encoder. See app/cliprec.py.
+Q_rec_clip: queue.Queue = queue.Queue()
+_rec_clip_bytes = 0
+
+
+def rec_clip_put(clip, frame, source_frame_n, t_grab_ns) -> bool:
+    """Queue a frame for `clip`. Never blocks: past the byte bound the frame is
+    dropped and counted on the clip, which is then reported as lossy."""
+    global _rec_clip_bytes
+    size = _payload_bytes(frame)
+    with _rec_feed_lock:
+        if _rec_clip_bytes + size > REC_FEED_MAX_BYTES:
+            clip.dropped += 1
+            return False
+        _rec_clip_bytes += size
+    Q_rec_clip.put_nowait((clip, frame, source_frame_n, t_grab_ns, size))
+    return True
+
+
+def rec_clip_end(clip) -> None:
+    """Mark the end of `clip` in the feed. It travels the same FIFO as the
+    frames, so whoever drains it knows every frame of the clip came first."""
+    Q_rec_clip.put_nowait((clip, None, None, None, 0))
+
+
+def rec_clip_release(size: int) -> None:
+    global _rec_clip_bytes
+    with _rec_feed_lock:
+        _rec_clip_bytes = max(0, _rec_clip_bytes - size)
 
 
 def rec_feed_reset():
@@ -690,6 +733,10 @@ _last_fanned_version = -1
 _source_frame_n = 0
 
 
+def get_current_source_frame_n() -> int:
+    return _source_frame_n
+
+
 def next_source_frame_n() -> int:
     """Stamp and return the capture index for the frame being grabbed NOW.
 
@@ -702,7 +749,25 @@ def next_source_frame_n() -> int:
     """
     global _source_frame_n
     _source_frame_n += 1
-    return _source_frame_n
+    n = _source_frame_n
+    # The moment of the grab, kept for a short while so a consumer several hops
+    # downstream can still ask when its frame was captured. Measuring velocity
+    # needs the time BETWEEN frames, and the time a frame reaches the tracker
+    # (after the filters, the pool and a 2 ms poll) is not that.
+    _capture_times[n] = time.perf_counter()
+    _capture_times.pop(n - _CAPTURE_TIMES_KEPT, None)
+    return n
+
+
+_CAPTURE_TIMES_KEPT = 1024
+_capture_times: dict[int, float] = {}
+
+
+def frame_capture_time(source_frame_n) -> float | None:
+    """perf_counter() at the grab of `source_frame_n`, or None if it has aged out."""
+    if source_frame_n is None:
+        return None
+    return _capture_times.get(source_frame_n)
 
 
 def broadcast_frame(frame_bgr, source_frame_n=None):

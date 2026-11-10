@@ -32,6 +32,10 @@ the ROI would silently change what a filter does to the rest of the image.
 ROI-scoped filters copy the unmodified frame before writing, so the source
 outside the ROI is left intact.
 
+The ROI belongs to the server session, like the trackers: it is not saved, so
+after a restart there is none and `roi` filters run on the full frame until one
+is drawn.
+
 ## Adding a filter
 
 1. Add a `("name", "Label", [params])` entry to the built-in registry in

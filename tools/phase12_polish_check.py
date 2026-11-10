@@ -74,6 +74,8 @@ def main():
 
         # ── 1. the caret ──
         page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         page.goto(BASE, wait_until="domcontentloaded")
@@ -97,6 +99,8 @@ def main():
 
         # ── 2. histogram highlight is below the line ──
         page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(BASE, wait_until="domcontentloaded")
         page.click('.mini-tab[data-pane="trackers"]')
@@ -228,6 +232,8 @@ def main():
         page.close()
         # ── 5, 6, 7. layout + placeholder ──
         page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        # Sections start closed (they are remembered per session); open them as they appear.
+        page.add_init_script('new MutationObserver(() => document.querySelectorAll("details.collapsible:not([open])").forEach(d => d.open = true)).observe(document, {childList: true, subtree: true})')
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(BASE, wait_until="domcontentloaded")
         page.click('.mini-tab[data-pane="camera"]')
@@ -249,18 +255,8 @@ def main():
         check("Refresh Camera lives in the transport row", transport["inTransport"], str(transport))
         check("Refresh Camera is the Camera pane's only control",
               transport["siblings"] == ["btn-restart-camera"], str(transport["siblings"]))
-        ph = page.evaluate("""() => {
-            const o = document.querySelector('#video-select option[value=""]');
-            if (!o) return null;
-            const s = getComputedStyle(o);
-            return { text: o.textContent, color: s.color, italic: s.fontStyle,
-                     disabled: o.disabled, selected: o.selected };
-        }""")
-        check("recording picker has a placeholder", ph is not None, str(ph))
-        if ph:
-            lum = ph["color"].replace("rgb(", "").split(",")[0]
-            check("the placeholder is greyed out", float(lum) < 170, ph["color"])
-            check("the placeholder is the selected entry", ph["selected"], str(ph))
+        check("the recording picker dropdown is gone (Load opens a file dialog)",
+              page.locator("#video-select").count() == 0)
 
         # ── 7. height-aware layout ──
         for height in (1000, 700, 560):

@@ -80,7 +80,6 @@ def main():
         inverted=os.environ.get("P11_INV", "1") == "1",
         start_gate=LineGate(name="Start", point_a=tuple(START_A), point_b=tuple(START_B)),
         end_gate=LineGate(name="End", point_a=tuple(END_A), point_b=tuple(END_B)))
-    tr.set_roi(start_mid, end_mid)
     for frame_no in FRAMES:
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
         ok, frame = cap.read()
@@ -106,6 +105,9 @@ def main():
             drawn_fallback += 1
         # The gates must BE the quad edges, and a droplet box must span the full
         # channel height — both were reported as visual bugs.
+        # Fit is explicit now (nothing snaps the gates on its own); press it on
+        # each sampled frame, as the operator would, then evaluate.
+        tr.snap_gates(gray)
         tr.evaluate(frame, frame_idx=frame_no)
         q = tr._quad
         if not q or not (start_gate_at(tr, q, 0, 1) and end_gate_at(tr, q, 3, 2)):
@@ -127,7 +129,7 @@ def main():
     print(f"frames tested {tested}, detected {len(widths)}, missed {len(missed)}")
     check("channel detected on every sampled frame", not missed,
           f"missed {len(missed)}/{tested}: {missed[:8]}")
-    check("the gates are rewritten to the channel edges on every frame",
+    check("after Fit the gates are the channel edges",
           not gates_off_quad, f"off-quad on frames {gates_off_quad[:8]}")
     if widths:
         ws = [w[0] for w in widths]

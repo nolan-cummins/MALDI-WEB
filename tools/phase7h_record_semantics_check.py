@@ -108,7 +108,7 @@ FILT = (ROOT / "app" / "filters.py").read_text(encoding="utf-8")
 check("capture fans out to the raw feed", 'rec_feed_put("raw"' in CAM)
 check("the filter fans out to the filtered feed", 'rec_feed_put("filtered"' in FILT)
 check("capture enqueues the raw feed with the SAME stamped index",
-      'rec_feed_put("raw", img, source_frame_n)' in CAM)
+      'rec_feed_put("raw", img, source_frame_n, t_grab_ns)' in CAM)
 check("recording is no longer a bus subscriber",
       "def _on_frame_produced(" not in MAIN
       and 'bus.on("frame", _on_frame_produced)' not in MAIN)

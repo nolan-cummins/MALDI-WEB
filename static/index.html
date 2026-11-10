@@ -63,6 +63,10 @@
     <path d="M3.5 6.5h5l2 2.5h10v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z"
           fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
   </symbol>
+  <symbol id="icon-pencil" viewBox="0 0 24 24">
+    <path d="M15.5 4.5 19.5 8.5 8.5 19.5H4.5V15.5zM13 7l4 4" fill="none" stroke="currentColor"
+          stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
   <symbol id="icon-fullscreen" viewBox="0 0 24 24">
     <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none"
           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -108,8 +112,7 @@
                handler still points at the same element. -->
           <div id="cam-bar" aria-label="Camera controls">
             <div id="cam-bar-inner">
-              <select id="video-select" aria-label="Recording" title="Recording"><option value="">Load recording…</option></select>
-              <button id="btn-load-video" class="btn btn-sm" title="Load the selected recording">Load</button>
+              <button id="btn-load-video" class="btn btn-sm" title="Load a recording from anywhere">Load</button>
               <span class="cam-bar-sep" role="separator"></span>
               <button id="btn-video-toggle" class="btn-icon" title="Pause" aria-label="Pause">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pause"/></svg>
@@ -197,6 +200,20 @@
               <select id="cam-bitdepth"><option value="8">8-bit</option><option value="12">12-bit</option></select>
               <button id="btn-bd-apply" class="btn btn-sm">Apply</button>
             </div>
+            <!-- The objective on the scope and its calibration. A system setting:
+                 saved in the root config.json (not a recording) by /api/optics,
+                 and written into every recording's manifest.json. -->
+            <div class="mag-row">
+              <label for="cam-mag">Magnification</label>
+              <select id="cam-mag"><option>20x</option><option>10x</option><option>4x</option></select>
+              <span id="cam-mag-scale" class="mag-scale" title="Calibration for this magnification"></span>
+              <input id="cam-mag-input" class="mag-input" type="number" step="any" min="0"
+                     placeholder="µm/px" hidden>
+              <button id="btn-mag-edit" class="btn-icon" title="Edit µm/px for this magnification"
+                      aria-label="Edit µm/px for this magnification">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-pencil"/></svg>
+              </button>
+            </div>
             <span id="cam-status" class="msg"></span>
           </fieldset>
         </div>
@@ -260,7 +277,7 @@
                 Ax <input id="trk-ax" type="number" /> Ay <input id="trk-ay" type="number" />
                 Bx <input id="trk-bx" type="number" /> By <input id="trk-by" type="number" />
                 <button id="btn-trk-fit-gate" class="btn btn-sm"
-                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only , a hand-placed gate (at the needle tip, say) is never moved unless you ask. The channel is detected once and held; only this button re-detects it.">Fit to walls</button>
+                  title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only , a hand-placed gate (at the needle tip, say) is never moved unless you ask.">Fit to walls</button>
               </div>
               <div id="trk-array-fields" class="array-fields" hidden>
                 <div class="array-gate-row">
@@ -276,9 +293,17 @@
                   <button id="btn-trk-edit-end" class="btn btn-sm">Redraw</button>
                 </div>
                 <div class="array-gate-row">
-                  <span class="subtle" style="flex:1" title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Held geometry</span>
+                  <span class="subtle" style="flex:1" title="The channel is the four-sided shape the Start and End lines make, straightened into a rectangle to read the profile. It is exactly what you drew; nothing is detected automatically. Fit is optional: it looks for the channel walls and snaps both lines to them.">Channel = your two lines</span>
                   <button id="btn-trk-recalibrate" class="btn btn-sm"
-                    title="Re-detect the channel walls from the current frame. The channel is detected once and held; the gates are re-cut to its edges. Only needed if the stage has drifted , threshold, edge and save changes deliberately leave the geometry alone.">Recalibrate</button>
+                    title="Optional. Detect the channel walls on the current frame and snap the Start and End lines to them (wall to wall, square to the flow). Use it if drawing the lines by hand is awkward; check the result with Show wall detection. If no channel is found the lines stay exactly as drawn.">Fit to walls</button>
+                </div>
+                <div class="array-gate-row">
+                  <label class="subtle" style="flex:1" title="Draw what the channel-wall detection saw on the stream, to tell whether a bad fit is the walls not being found or something else. Magenta: the outlines of the thresholded corridor. Orange: a method's wall lines (lime: the pair in use). Cyan dots: where the profile fit read the channel's edges (red: rejected as outliers). Yellow dots: where the contour method found the bright run."><input type="checkbox" id="trk-show-walls" /> Show wall detection</label>
+                </div>
+                <pre id="trk-wall-notes" class="wall-notes" hidden></pre>
+                <div class="array-gate-row">
+                  <label for="trk-depth" class="subtle" style="flex:1" title="The channel's depth, which the camera cannot measure. With the channel width (the gate length) and the objective's µm/px it turns the mean droplet velocity into a flow rate: velocity × elliptical cross-section (π/4 × width × depth). Saved with the tracker and with every recording.">Channel depth (µm)</label>
+                  <input id="trk-depth" type="number" min="0" step="any" placeholder="µm" style="width:90px" />
                 </div>
               </div>
               <div class="gate-grid">
@@ -290,7 +315,7 @@
               <div class="gate-grid">
                 On <select id="trk-edge"><option>rising</option><option>falling</option><option>both</option></select>
                 Run script <select id="trk-script"></select>
-                <label><input type="checkbox" id="trk-act-enabled" checked /> Enabled</label>
+                <label><input type="checkbox" id="trk-act-enabled" /> Enabled</label>
               </div>
               <div class="tracker-plot-controls"><label for="trk-window">View</label><input id="trk-window" type="range" min="0.1" max="5" step="0.1" value="1" /><output id="trk-window-value">1.0 s</output></div>
               <canvas id="trk-history" width="380" height="80"></canvas>
@@ -317,11 +342,23 @@
             <legend>Recording</legend>
             <div class="rec-row">
               <label for="rec-location">Name</label>
-              <input id="rec-location" placeholder="my_experiment (saved as recordings/NAME_timestamp/)" />
+              <input id="rec-location" placeholder="my_experiment (saved as FOLDER/NAME_timestamp/)" />
+            </div>
+            <div class="rec-row rec-dir">
+              <label for="rec-dir">Folder</label>
+              <input id="rec-dir" placeholder="recordings/ (default); type a path or browse" spellcheck="false"
+                     title="Where the session folder is created. Blank uses the app's recordings/ folder. A folder that does not exist yet is created." />
+              <button id="btn-rec-dir" class="btn btn-sm" type="button" title="Browse for the output folder">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"/></svg></button>
             </div>
             <div class="rec-row">
               <label for="rec-fps">Target FPS</label>
               <input id="rec-fps" type="number" value="30" min="1" max="120" />
+            </div>
+            <div class="rec-row">
+              <label for="rec-hw-hz" title="How often pump pressures and the stage position are logged (data_hardware.csv). Applies at once, kept as the default.">HW poll (Hz)</label>
+              <input id="rec-hw-hz" type="number" min="1" max="1000" step="any" value="100" />
+              <span id="rec-hw-measured" class="subtle" title="Polls actually completed in the last second"></span>
             </div>
             <label class="rec-check" title="Always FFV1 lossless. This is the science copy.">
               <input type="checkbox" id="rec-save-raw" checked />Save raw (unfiltered)</label>
@@ -439,16 +476,18 @@
                 <option value="cvt">Space-filling (CVT)</option>
                 <option value="lhs">Latin hypercube</option>
               </select>
+              <label class="lhs-check" title="Space-filling only: also place points along the corridor outline (the measured edges and every vertex) at the same spacing, instead of keeping every point half a spacing inside it.">
+                <input id="lhs-boundary" type="checkbox" checked /> Include boundary</label>
             </div>
             <div class="lhs-row">
-              <label for="lhs-n">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
+              <label for="lhs-n" title="Sample points inside the corridor. The 8 vertices are recorded first, in addition (a sample point that lands on a vertex is not repeated).">N</label><input id="lhs-n" type="number" min="1" max="20000" value="1000" />
               <label for="lhs-seed">Seed</label><input id="lhs-seed" type="number" placeholder="random" />
               <button id="btn-lhs-generate" class="btn btn-sm" disabled title="Fill in all 12 vertex values first">Generate</button>
             </div>
             <span id="lhs-gen-info" class="subtle"></span>
             <canvas id="lhs-plot" width="380" height="300" aria-label="P_water vs P_oil sampling plot"></canvas>
             <div class="lhs-legend subtle">
-              <span><i class="dot dot-blue"></i>vertex</span>
+              <span title="The 8 corridor vertices are recorded first, like any other point"><i class="dot dot-blue"></i>vertex (first)</span>
               <span><i class="dot dot-red"></i>pending</span>
               <span><i class="dot dot-green"></i>recorded</span>
               <span><i class="dot dot-amber"></i>current</span>
@@ -469,10 +508,154 @@
             </div>
             <span id="lhs-status" class="msg"></span>
             <div class="lhs-buttons">
+              <button id="btn-lhs-save" class="btn" disabled title="Write config.json to the folder without recording, so Load config can bring this plan back">Save config</button>
               <button id="btn-lhs-load" class="btn">Load config</button>
               <button id="btn-lhs-record" class="btn btn-go" disabled>Record</button>
               <button id="btn-lhs-stop" class="btn btn-stop" disabled>Stop</button>
             </div>
+          </fieldset>
+
+          <fieldset class="groupbox" id="depo-box">
+            <legend>On-Demand Deposition (manual)</legend>
+            <p class="hint subtle">Each button runs the script chosen beside it. Generate a droplet, push water until the tip tracker flips, move the stage, repeat; or let the loop do that.</p>
+            <div class="depo-slots">
+            <div class="depo-slot" data-slot="push_water">
+              <button class="btn depo-run" data-label="Push water">Push water</button>
+              <select class="depo-script" aria-label="Script for Push water"></select>
+            </div>
+            <div class="depo-slot" data-slot="push_oil">
+              <button class="btn depo-run" data-label="Push oil">Push oil</button>
+              <select class="depo-script" aria-label="Script for Push oil"></select>
+            </div>
+            <div class="depo-slot" data-slot="generate">
+              <button class="btn depo-run" data-label="Generate droplet">Generate droplet</button>
+              <select class="depo-script" aria-label="Script for Generate droplet"></select>
+            </div>
+            <div class="depo-slot" data-slot="move_water">
+              <button class="btn depo-run" data-label="Move stage (water)">Move stage (water)</button>
+              <select class="depo-script" aria-label="Script for Move stage (water)"></select>
+            </div>
+            <div class="depo-slot" data-slot="move_oil">
+              <button class="btn depo-run" data-label="Move stage (oil)">Move stage (oil)</button>
+              <select class="depo-script" aria-label="Script for Move stage (oil)"></select>
+            </div>
+            </div>
+            <div class="lhs-row">
+              <label for="depo-droplet" title="Array tracker placed at the T-junction injection point">Droplet (array)</label><select id="depo-droplet"></select>
+              <label for="depo-tip" title="Line tracker placed at the emitter tip">Tip (line)</label><select id="depo-tip"></select>
+            </div>
+            <div class="depo-live">
+              <div id="depo-tip-badge" class="depo-badge" title="What is at the emitter tip now">&ndash;</div>
+              <label class="lhs-check" title="Swap what light and dark mean. Default: light is water, dark is oil."><input id="depo-invert" type="checkbox" /> Invert (light = oil)</label>
+              <table class="readout-table depo-readout">
+                <tr><th>Droplet size</th><td id="depo-size">&ndash;</td><td id="depo-size-mean" class="subtle"></td></tr>
+                <tr><th>Volume</th><td id="depo-volume">&ndash;</td><td id="depo-volume-mean" class="subtle"></td></tr>
+                <tr><th>Droplets</th><td id="depo-count">&ndash;</td><td class="subtle">mean of last 5 at right</td></tr>
+              </table>
+            </div>
+            <div class="depo-timing">
+              <label title="The tip must read the same for this long before it is believed. Lower is quicker; higher ignores flicker.">Debounce (ms)<input id="depo-debounce" type="number" min="0" step="any" value="100" /></label>
+              <label title="Extra wait after the Generate script ends, before the droplet is measured and the tip is checked.">Settle after generate (ms)<input id="depo-settle-gen" type="number" min="0" step="any" value="500" /></label>
+              <label title="Extra wait after each Push water script, before the tip is checked again.">Settle after push (ms)<input id="depo-settle-push" type="number" min="0" step="any" value="300" /></label>
+              <label title="The loop stops with an error after this many pushes with no change at the tip.">Max pushes<input id="depo-max-pushes" type="number" min="1" step="1" value="10" /></label>
+              <label title="Time allowed for pushing in one cycle.">Timeout (s)<input id="depo-timeout" type="number" min="1" step="any" value="60" /></label>
+            </div>
+            <ol id="depo-flow" class="depo-flow" aria-label="Loop stage">
+              <li data-stage="check">Check tip</li>
+              <li data-stage="generate">Generate droplet</li>
+              <li data-stage="push">Push water <span id="depo-pushes"></span></li>
+              <li data-stage="move">Move stage</li>
+            </ol>
+            <div class="depo-loopstat">
+              <span id="depo-phase" class="depo-badge depo-badge-sm" title="What the tip read at the start of this cycle"></span>
+              <span id="depo-cycle" class="subtle"></span>
+            </div>
+            <span id="depo-status" class="msg"></span>
+            <div class="lhs-buttons">
+              <button id="btn-depo-loop" class="btn btn-go" data-label="Start loop">Start loop</button>
+              <button id="btn-depo-save" class="btn" title="Save every setting here to a .json file, opened in the recording folder">Save</button>
+              <button id="btn-depo-load" class="btn" title="Load settings from a saved .json file">Load</button>
+            </div>
+            <div class="depo-history-wrap">
+              <table class="readout-table depo-history"><thead><tr><th>#</th><th>Phase</th><th>Pushes</th><th>Size</th><th>Volume</th></tr></thead><tbody id="depo-history"></tbody></table>
+            </div>
+          </fieldset>
+          <fieldset class="groupbox" id="grid-box">
+            <legend>Array-wise (hybrid)</legend>
+            <div class="grid-row">
+              <button id="btn-grid-origin" class="btn btn-sm" title="Use the stage position now as cell 0,0. The stage's own zero is not changed.">Set origin</button>
+              <span id="grid-origin" class="subtle" title="Origin in stage steps">no origin</span>
+            </div>
+            <div class="grid-fields">
+              <label title="Stage direction for the next column. Seen from the emitter, &minus;X moves the stage right, so the spots run left on the slide.">Columns<select id="grid-dir-x"><option value="-1">&minus;X (spots run left)</option><option value="1">+X (spots run right)</option></select></label>
+              <label title="Stage direction for the next row. &minus;Z moves the stage down, so the spots run up the slide.">Rows<select id="grid-dir-z"><option value="-1">&minus;Z (spots run up)</option><option value="1">+Z (spots run down)</option></select></label>
+              <label>Pitch X (&micro;m)<input id="grid-pitch-x" type="number" min="0" step="any" value="500" /></label>
+              <label>Pitch Z (&micro;m)<input id="grid-pitch-z" type="number" min="0" step="any" value="500" /></label>
+              <label>Columns<input id="grid-cols" type="number" min="1" max="200" step="1" value="8" /></label>
+              <label>Rows<input id="grid-rows" type="number" min="1" max="200" step="1" value="6" /></label>
+            </div>
+            <div class="grid-row">
+              <button id="btn-grid-apply" class="btn btn-sm" title="Generate the grid from these values">Apply grid</button>
+              <button id="btn-grid-reset" class="btn btn-sm" title="No grid, no origin. A file with runs or markers is kept as grid_data_<time>.json.">Reset grid</button>
+              <span id="grid-msg" class="msg"></span>
+            </div>
+            <div class="grid-row">
+              <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell" disabled>Move to</button>
+              <span id="grid-move-cell" class="subtle">click a cell</span>
+            </div>
+            <div class="grid-canvas-wrap">
+              <canvas id="grid-canvas" title="To scale, triangle marker top-left. Blue ring: the emitter. Purple outline: one auto run. Double-click: move there."></canvas>
+              <div id="grid-hover" class="grid-hover subtle"></div>
+            </div>
+
+            <div class="grid-script">
+              <div id="grid-mode" class="grid-mode" role="group" title="Manual: one cell at a time. Auto: a selection of cells, with per-cell values.">
+                <button class="btn btn-sm active" data-mode="manual">Manual</button><button class="btn btn-sm" data-mode="auto">Auto</button>
+              </div>
+              <div class="grid-row">
+                <button id="btn-grid-run" class="btn btn-go">Run Script</button>
+                <select id="grid-script-sel" aria-label="Script"></select>
+              </div>
+              <div id="grid-auto" hidden>
+                <div class="grid-row">
+                  <button id="btn-grid-select" class="btn btn-sm" title="On: click or drag cells to select them; click a row or column number for the whole line. Off: click a cell to inspect it.">Select cells</button>
+                  <button id="btn-grid-all" class="btn btn-sm" title="Every cell without a run">All</button>
+                  <button id="btn-grid-none" class="btn btn-sm">None</button>
+                  <span id="grid-sel-count" class="subtle"></span>
+                </div>
+                <table class="grid-vars">
+                  <thead><tr><th></th><th title="Value at cell 0,0">Start</th><th title="Added for each column">+ / col</th><th title="Added for each row">+ / row</th></tr></thead>
+                  <tbody id="grid-vars"></tbody>
+                </table>
+                <div class="grid-fields">
+                  <label title="Which line is finished first">Order<select id="grid-order"><option value="rows">Row by row</option><option value="cols">Column by column</option></select></label>
+                  <label class="grid-check" title="Reverse every other line, so the stage never flies back"><input id="grid-serp" type="checkbox" checked /> Serpentine</label>
+                  <label title="After arriving, before the script">Settle (ms)<input id="grid-w-settle" type="number" min="0" step="any" value="0" /></label>
+                  <label title="After every cell's script">Cell wait (ms)<input id="grid-w-cell" type="number" min="0" step="any" value="0" /></label>
+                  <label title="Added when the next cell is in another row">+ Row (ms)<input id="grid-w-row" type="number" min="0" step="any" value="0" /></label>
+                  <label title="Added when the next cell is in another column">+ Column (ms)<input id="grid-w-col" type="number" min="0" step="any" value="0" /></label>
+                  <label title="Stage speed during the run. Blank: as set in the Stage tab.">Speed<input id="grid-speed" type="number" min="1" step="any" placeholder="as set" /></label>
+                  <label title="Stage acceleration during the run. Blank: as set in the Stage tab.">Accel<input id="grid-accel" type="number" min="1" step="any" placeholder="as set" /></label>
+                </div>
+                <div id="grid-wait-sum" class="subtle"></div>
+              </div>
+              <div class="grid-row">
+                <label class="grid-check" title="One raw clip per cell, not one long recording. Uses the Recording tab's Folder and settings."><input id="grid-split" type="checkbox" /> Split recording</label>
+                <span id="grid-status" class="msg"></span>
+              </div>
+            </div>
+            <div class="grid-sub">Alignment markers</div>
+            <div class="grid-fields">
+              <label title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
+              <label title="Length of each leg. The top-left marker is closed into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
+              <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
+              <label>Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" value="0" /></label>
+              <label title="Slide distance while spraying, from the origin's Y">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
+            </div>
+            <div class="grid-row">
+              <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done">Spray markers</button>
+            </div>
+            <div id="grid-detail" class="grid-detail" hidden></div>
           </fieldset>
           </div><!-- /oneoffs pane -->
 
@@ -480,6 +663,10 @@
             <fieldset class="groupbox">
               <legend>Stage Controls</legend>
               <div id="stage-controls"></div>
+              <div class="stage-cal">
+                <label for="stage-um-step" title="Microns of travel per motor step. Array-wise uses it for pitch and offsets.">&micro;m / step</label>
+                <input id="stage-um-step" type="number" min="0" step="any" />
+              </div>
             </fieldset>
           </div>
         </div><!-- /mini-panes -->

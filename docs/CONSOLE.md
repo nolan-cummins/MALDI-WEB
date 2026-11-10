@@ -16,6 +16,39 @@ completion and error messages. The registry is exposed at `/api/commands`.
 
 The same commands run inside JSON scripts (Scripts tab).
 
+### Waits
+
+`wait` and `pred_wait` do not end early. `asyncio.sleep` alone can, by up to
+one 15.6 ms tick of the Windows clock (a 30 ms wait measured 12 to 32 ms in the
+running server), so the tail of every wait is slept on a worker thread
+(`sleep_exact` in `app/scripts.py`). A wait now measures its value plus under
+a millisecond.
+
+### Script variables
+
+Where a command takes a number, a script may have a **variable**: a bare name,
+with no quotes.
+
+```
+[
+  {"set_pressure": {"channel": 2, "pressure": P}},
+  {"wait": T},
+  {"zero_pressure": {"channel": 2}}
+]
+```
+
+- A name is letters, digits and `_`, not starting with a digit. While one is
+  typed, the editor offers the variables already in the script.
+- A script with variables is a template. It is listed as *~ name* in italics,
+  cannot be run from the Scripts tab, the console, a tracker action or another
+  one-off, and is left out of their script lists.
+- Array-wise automatic mode is what gives the variables their values, per
+  cell. See [ONEOFFS.md](ONEOFFS.md#array-wise-hybrid).
+- On disk a variable is the string `"$P"`, so script files stay valid JSON.
+  The editor converts both ways.
+- A variable can stand for any number, including a channel or a loop count,
+  but not for a choice such as an axis.
+
 ## Mini console
 
 The button in the lower right opens a compact console that stays over the

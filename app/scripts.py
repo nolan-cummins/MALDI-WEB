@@ -3,12 +3,33 @@ from __future__ import annotations
 import json, asyncio, time
 from pathlib import Path
 from typing import Any
-from .commands import CommandError, execute_hardware_command, validate_command, validate_script
+from .atomic import atomic_write
+from .commands import (CommandError, execute_hardware_command, script_vars,
+                       validate_command, validate_script)
 from .logging_bus import log_event
 
 
 class ScriptError(Exception):
     """Raised on script execution error."""
+
+
+async def sleep_exact(seconds: float) -> None:
+    """Sleep that does not return early.
+
+    asyncio.sleep can. Its clock (time.monotonic) ticks every 15.6 ms on
+    Windows, and the loop runs any timer due within one tick as soon as it
+    wakes for anything else, which in this server is constantly. Measured here:
+    a 30 ms `wait` took anywhere from 12 to 32 ms, and a 10 ms one took 0.5 ms.
+
+    The bulk still goes through asyncio. The remainder is slept on a worker
+    thread, which releases the GIL; spinning on the loop for it would not, and
+    the capture thread needs the GIL every couple of milliseconds.
+    """
+    end = time.perf_counter() + seconds
+    await asyncio.sleep(seconds)
+    remaining = end - time.perf_counter()
+    if remaining > 0.0002:
+        await asyncio.get_running_loop().run_in_executor(None, time.sleep, remaining)
 
 
 class ScriptEngine:
@@ -30,6 +51,10 @@ class ScriptEngine:
         # queueing delay between the edge and the task being scheduled, which is
         # exactly the latency pred_wait exists to remove.
         self._trigger: float | None = None
+        # Called as on_step(name, value, perf_counter_ns) just before each
+        # command acts (waits included; a loop's children, not the loop).
+        # Set by whoever wants the run's timeline, cleared by them after.
+        self.on_step = None
 
     def mark_trigger(self, at: float | None = None) -> None:
         """Start the step clock. Called by the edge handler, before run()."""
@@ -38,6 +63,11 @@ class ScriptEngine:
     async def run(self, script: list[dict]) -> None:
         if self.running:
             raise ScriptError("Script already running")
+        # The one guard for templates: every way of running a script ends here.
+        unbound = script_vars(script)
+        if unbound:
+            raise ScriptError(f"Script uses variables ({', '.join(unbound)}); "
+                              "run it from Array-wise automatic mode")
         try:
             script = validate_script(script)
         except CommandError as exc:
@@ -67,11 +97,13 @@ class ScriptEngine:
             name, value = validate_command(cmd)
         except CommandError as exc:
             raise ScriptError(str(exc)) from exc
+        if self.on_step is not None and name != "loop":
+            self.on_step(name, value, time.perf_counter_ns())
         if name == "wait":
             # A plain `wait` is measured from the moment this line runs, so the
             # gap from the PREVIOUS action is ms plus whatever the previous step
             # cost. Clear the trigger: the step clock ends here.
-            await asyncio.sleep(float(value["ms"]) / 1000.0)
+            await sleep_exact(float(value["ms"]) / 1000.0)
             self._trigger = None
         elif name == "pred_wait":
             # P24: measure from the trigger, not from now.
@@ -81,13 +113,13 @@ class ScriptEngine:
             # for, so this degrades to an ordinary wait instead of sleeping a
             # negative interval.
             if self._trigger is None:
-                await asyncio.sleep(float(value["ms"]) / 1000.0)
+                await sleep_exact(float(value["ms"]) / 1000.0)
             else:
                 target = float(value["ms"]) / 1000.0
                 elapsed = time.perf_counter() - self._trigger
                 # Clamp at zero: when the pipeline cost more than the requested
                 # interval the honest answer is "act now", not a negative sleep.
-                await asyncio.sleep(max(0.0, target - elapsed))
+                await sleep_exact(max(0.0, target - elapsed))
             self._trigger = None
         elif name == "loop":
             for _ in range(int(value["count"])):
@@ -104,13 +136,31 @@ class ScriptEngine:
                 self.mark_trigger()
         else:
             execute_hardware_command({name: value}, self.pumps, self.stage)
-            if name == "move_wait": await asyncio.sleep(0.15)
+            if name == "move_wait": await sleep_exact(0.15)
 
 
 # ── Script file CRUD ────────────────────────────────────────────
 
+_VARS_CACHE: dict[str, tuple[tuple, list[str]]] = {}
+
+
+def _vars_of(path: Path, stat) -> list[str]:
+    """The script's variable names. Reading the file is the cost the list
+    otherwise avoids, so it is paid once per version of the file."""
+    key = (stat.st_mtime_ns, stat.st_size)
+    hit = _VARS_CACHE.get(str(path))
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        names = script_vars(json.loads(path.read_text()))
+    except (OSError, ValueError):
+        names = []
+    _VARS_CACHE[str(path)] = (key, names)
+    return names
+
+
 def list_scripts(scripts_dir: Path) -> list[dict]:
-    """Return list of {name, size, modified} for .json scripts."""
+    """Return list of {name, size, modified, vars} for .json scripts."""
     if not scripts_dir.is_dir():
         return []
     result = []
@@ -121,6 +171,7 @@ def list_scripts(scripts_dir: Path) -> list[dict]:
                 "name": f.stem,
                 "size": stat.st_size,
                 "modified": stat.st_mtime,
+                "vars": _vars_of(f, stat),
             })
     return result
 
@@ -135,7 +186,7 @@ def load_script(scripts_dir: Path, name: str) -> list[dict]:
     if not isinstance(data, list):
         raise ValueError("Script must be a JSON array of commands")
     try:
-        return validate_script(data)
+        return validate_script(data, allow_vars=True)
     except CommandError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -145,15 +196,12 @@ def save_script(scripts_dir: Path, name: str, commands: list[dict]) -> None:
     if not isinstance(commands, list):
         raise ValueError("Script must be a JSON array of commands")
     try:
-        commands = validate_script(commands)
+        commands = validate_script(commands, allow_vars=True)
     except CommandError as exc:
         raise ValueError(str(exc)) from exc
     scripts_dir.mkdir(parents=True, exist_ok=True)
     path = scripts_dir / f"{name}.json"
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(commands, f, indent=2)
-    tmp.replace(path)
+    atomic_write(path, lambda f: json.dump(commands, f, indent=2))
 
 
 def delete_script(scripts_dir: Path, name: str) -> None:

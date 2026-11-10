@@ -1,6 +1,6 @@
 """FastAPI application: routes, WebSocket, device orchestration."""
 from __future__ import annotations
-import json, time, asyncio, threading, re, queue
+import json, math, time, asyncio, threading, re, queue, os, signal
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
@@ -16,22 +16,28 @@ import numpy as np
 from .state import (state, state_lock, bus, register_frame_queue, unregister_frame_queue,
                     broadcast_frame, get_raw16_frame, get_raw_frame,
                     register_frame_consumer, unregister_frame_consumer,
-                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset, dumps_strict)
+                    Q_raw, Q_filt, rec_feed_stats, rec_feed_reset, dumps_strict,
+                    frame_capture_time)
 
 from .filters import (FilterPipeline, get_pipeline, NEEDS_8BIT, as_gray,
                       start_filter_thread, stop_filter_thread)
 from .pumps import create_pump_controller
 from .stage import create_stage_controller
-from .scripts import ScriptEngine, list_scripts, load_script, save_script, delete_script, ScriptError
+from .atomic import atomic_write
+from .scripts import (ScriptEngine, list_scripts, load_script, save_script, delete_script,
+                      ScriptError, sleep_exact)
 from .trackers import TrackerEngine, ChannelTracker
 from .datalogger import DataLogger
+from .hardware_poller import HardwarePoller
 from .video import (VideoSaver, build_command, default_encoder_settings,
                    _validate, ffmpeg_exe, ENCODERS, NVENC_PRESETS, NVENC_TUNES,
                    RATE_CONTROLS, MULTIPASS, BIT_DEPTHS, SPOOL_BACKENDS, RAW_CODECS)
 from .watchdog import DeviceWatchdog, DeviceState
 from .session_logger import SessionLogger
 from .state import get_latest_frame, peek_latest_frame, get_display_snapshot
-from .commands import CommandError, execute_hardware_command, parse_console_input, registry_payload, validate_script
+from .state import json_safe
+from .commands import (CommandError, bind_vars, execute_hardware_command, parse_console_input,
+                       registry_payload, script_vars, validate_script)
 from .logging_bus import log_clear, log_event, log_history
 from . import timings
 
@@ -75,6 +81,7 @@ async def unhandled_exception_handler(request, exc):
 _camera_thread: threading.Thread | None = None
 _pump: any = None
 _datalogger: DataLogger | None = None
+_hardware_poller: HardwarePoller | None = None
 _stage: any = None
 _script_engine: ScriptEngine | None = None
 _filter_pipeline = get_pipeline()  # singleton shared with camera/sim producers
@@ -105,7 +112,8 @@ def _load_config():
     try:
         with open(CONFIG_PATH) as f:
             cfg = json.load(f)
-        for legacy in ("sim", "sim_source", "sim_clip"):
+        # histogram_roi: the ROI is per session now and is never read back.
+        for legacy in ("sim", "sim_source", "sim_clip", "histogram_roi"):
             cfg.pop(legacy, None)
         return cfg
     except Exception:
@@ -120,10 +128,7 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return base
 
 def _save_config(cfg: dict):
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    tmp.replace(CONFIG_PATH)
+    atomic_write(CONFIG_PATH, lambda f: json.dump(cfg, f, indent=2))
 
 def _apply_startup_defaults(cfg: dict) -> None:
     """Push the saved startup defaults for the non-camera panes into the live app.
@@ -138,7 +143,9 @@ def _apply_startup_defaults(cfg: dict) -> None:
     saved = filters.get("filters") or {}
     for name, spec in saved.items():
         try:
-            _filter_pipeline.set(name, bool(spec.get("enabled")), spec.get("params") or {})
+            # Parameters only. Every filter starts OFF, whatever a hand-edited or
+            # older config.json says: the operator turns on what they need.
+            _filter_pipeline.set(name, False, spec.get("params") or {})
         except (KeyError, TypeError, ValueError) as e:
             log_event("SYSTEM", f"startup default for filter {name} ignored: {e}")
     for axis, spec in (cfg.get("stage", {}) or {}).items():
@@ -159,11 +166,22 @@ def _device_label(obj) -> str:
     return "connected" if obj is not None else "unavailable"
 
 
+def _poll_hz(cfg: dict) -> float:
+    """The hardware poll rate kept in config.json (Recording tab); 100 Hz if unset."""
+    try:
+        v = float(cfg.get("hardware_poll_hz", 100.0))
+    except (TypeError, ValueError):
+        return 100.0
+    return v if math.isfinite(v) and v > 0 else 100.0
+
+
 def _start_all_devices(cfg: dict | None = None):
     """Re-create real camera, pump, stage, and script engine from defaults."""
-    global _camera_thread, _pump, _stage, _script_engine
+    global _camera_thread, _pump, _stage, _script_engine, _hardware_poller
     cfg = cfg if cfg is not None else _load_config()
     _stop_camera_sources()
+    if _hardware_poller is not None:
+        _hardware_poller.stop()
     for device in (_pump, _stage):
         if device is not None and hasattr(device, "close"):
             device.close()
@@ -173,12 +191,23 @@ def _start_all_devices(cfg: dict | None = None):
         exposure=camera_cfg.get("exposure", 100), gain=camera_cfg.get("gain", 0),
         width=camera_cfg.get("width", 1936), height=camera_cfg.get("height", 1216),
         bit_depth=camera_cfg.get("bit_depth", 8))
-    _camera_thread.start()
-    _pump = create_pump_controller()
-    _stage = create_stage_controller()
-    _script_engine = ScriptEngine(_pump, _stage)
+    # "connecting" is set BEFORE the thread starts. It used to be set further
+    # down, after the pumps and the stage had connected (the stage alone takes
+    # two seconds), by which time the camera was already streaming: its
+    # "streaming" was overwritten and the badge said "connecting" for good.
     with state_lock:
         state.devices.camera = "connecting"
+    _camera_thread.start()
+    # MALDI_NO_HARDWARE=1 (`maldi-web --no-hardware`): a second server started
+    # for a check must not attach to the pumps the real one is driving.
+    no_hw = os.environ.get("MALDI_NO_HARDWARE") == "1"
+    _pump = None if no_hw else create_pump_controller()
+    _stage = None if no_hw else create_stage_controller()
+    _script_engine = ScriptEngine(_pump, _stage)
+    _hardware_poller = HardwarePoller(lambda: _pump, lambda: _stage, state, state_lock, _watchdog,
+                                      lambda: _hardware_logger(), target_hz=_poll_hz(cfg))
+    _hardware_poller.start()
+    with state_lock:
         state.devices.pumps = _device_label(_pump)
         state.devices.stage = _device_label(_stage)
         state.source_type = "live"
@@ -189,8 +218,35 @@ def _start_all_devices(cfg: dict | None = None):
     log_event("SYSTEM", f"Devices requested: pumps={state.devices.pumps}, stage={state.devices.stage}")
 
 
+_stopping = False      # Ctrl+C was pressed: responses that never end must end
+
+
+def _end_streams_on_exit() -> None:
+    """Ctrl+C: uvicorn waits for every open response to finish before it shuts
+    down, and the video stream never finishes, so the server hung for as long as
+    a page was open. Tell the streams first, then hand the signal to uvicorn."""
+    if threading.current_thread() is not threading.main_thread():
+        return                                   # signals can only be set there
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        prev = signal.getsignal(sig)
+
+        def on_exit(signum, frame, prev=prev):
+            global _stopping
+            _stopping = True
+            try:
+                loop.call_soon_threadsafe(bus.emit, "shutdown")   # wake the streams
+            except RuntimeError:
+                pass                             # the loop is already closed
+            if callable(prev):
+                prev(signum, frame)
+
+        signal.signal(sig, on_exit)
+
+
 @app.on_event("startup")
 async def startup():
+    _end_streams_on_exit()
     cfg = _load_config()
     # P7C: the filter thread outlives individual sources -- a source switch
     # empties the pool rather than replacing the consumer. Started BEFORE the
@@ -211,12 +267,19 @@ async def startup():
     _watchdog.start_monitoring()
     # Trackers are per server session: they are not loaded from (or saved to)
     # trackers.json any more. A characterization run brings its own back from
-    # its config.json (see lhs_load).
-    _roi_restore()          # P20: the ROI survives a restart
+    # its config.json (see lhs_load). The histogram ROI is per session too.
+    _tracker_engine.set_um_per_px(_optics()["current_um_per_px"])
 
 def _on_device_state(name, new_state, message):
     with state_lock:
-        state.last_error = f"{name}: {new_state.value}: {message}"
+        # A recovery is not an error: it clears that device's error instead of
+        # replacing it with "camera: healthy: Heartbeat restored", which the
+        # page showed as an error banner that never went away.
+        if new_state == DeviceState.HEALTHY:
+            if state.last_error.startswith(f"{name}: "):
+                state.last_error = ""
+        else:
+            state.last_error = f"{name}: {new_state.value}: {message}"
     if _session_logger:
         _session_logger.log_event("watchdog", {"device": name, "state": new_state.value, "message": message})
 
@@ -229,6 +292,10 @@ async def shutdown():
     # into a saver that is closing.
     stop_filter_thread()
     stop_tracker_thread()
+    global _hardware_poller
+    if _hardware_poller is not None:
+        _hardware_poller.stop()
+        _hardware_poller = None
     if hasattr(_pump, "close"):
         _pump.close()
     if hasattr(_stage, "close"):
@@ -260,6 +327,31 @@ def _asset_token() -> str:
     return str(int(newest))
 
 
+def _first_paint(html: str) -> str:
+    """Fill in the device chips and the frame shape as of now. The page used to
+    wait for its first /ws state for both: for that moment the chips were
+    missing and the video was drawn at a default 16:10, stretched. The page's
+    renderChips() and updateUI() take over from the first state message."""
+    import html as _html
+    with state_lock:
+        st = json.loads(state.to_json())
+    w, h = st.get("frame_w") or 0, st.get("frame_h") or 0
+    if w and h:
+        html = html.replace('<html lang="en">',
+                            f'<html lang="en" style="--stream-ar: {w / h:.6f}; --stream-aspect: {w} / {h}">', 1)
+    # The same classes as renderChips() in app.js.
+    ok, warn = {"streaming", "connected", "video", "live"}, {"connecting", "stopped", "starting"}
+    chips = []
+    for name, status in (st.get("devices") or {}).items():
+        wd = ((st.get("watchdog") or {}).get(name) or {}).get("state", "")
+        cls = ("chip-ok" if status in ok else "chip-warn" if status in warn
+               else "chip-idle" if status in ("unavailable", "disconnected") else "chip-err")
+        if wd and wd != "healthy":
+            cls = "chip-warn" if wd in ("degraded", "unresponsive", "recovering") else "chip-err"
+        chips.append(f'<span class="device-chip {cls}">{_html.escape(f"{name}: {status}")}</span>')
+    return html.replace('<div id="device-status"></div>', f'<div id="device-status">{"".join(chips)}</div>', 1)
+
+
 @app.get("/")
 async def index():
     """Serve index.html with cache-busted asset URLs.
@@ -273,6 +365,7 @@ async def index():
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     token = _asset_token()
     html = _ASSET_RE.sub(lambda m: f'{m.group("attr")}/static/{m.group("name")}?v={token}', html)
+    html = _first_paint(html)
     return Response(content=html, media_type="text/html",
                     headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
@@ -283,6 +376,9 @@ async def get_config():
 
 @app.post("/api/config")
 async def post_config(data: dict):
+    # The page merges into a cached copy of the whole file, so its body can
+    # carry a stale "optics" block. /api/optics owns that one: drop it here.
+    data = {k: v for k, v in data.items() if k not in ("optics", "histogram_roi")}
     def write():
         cfg = _deep_merge(_load_config(), data)
         _save_config(cfg)
@@ -717,6 +813,11 @@ async def get_stage():
     x, y, z = _stage.get_position()
     with state_lock:
         state.stage_x, state.stage_y, state.stage_z = x, y, z
+        # desired comes from the firmware's own setpoints (P: telemetry carries
+        # them), not a host-side echo: a firmware stop snaps its setpoints to
+        # the current position, and the UI must show that, not a stale target.
+        sx, sy, sz = _stage.get_setpoints()
+        state.stage_desired_x, state.stage_desired_y, state.stage_desired_z = sx, sy, sz
         desired = {axis: getattr(state, f"stage_desired_{axis}") for axis in ("x", "y", "z")}
         settings = state.stage_settings
     return {"x": x, "y": y, "z": z, "desired": desired, "settings": settings}
@@ -751,11 +852,12 @@ async def stage_stop(axis: str = Query(None)):
     """
     value = axis or "all"
     if value not in ("x", "y", "z", "all"): raise HTTPException(400, "Axis must be x, y, z, or all")
-    axes = ["x", "y", "z"] if value == "all" else [value]
+    # The firmware stop ('S') has no axis argument: it halts every axis. Send it
+    # once and report that, rather than claiming a single-axis stop.
+    axes = ["x", "y", "z"]
     if _stage is not None:
-        for ax in axes:
-            try: _stage.jog_stop(ax)
-            except Exception as e: raise HTTPException(500, f"Stop failed: {e}")
+        try: _stage.jog_stop(value)
+        except Exception as e: raise HTTPException(500, f"Stop failed: {e}")
     return {"ok": True, "axis": value, "stopped": axes, "hardware_sent": _stage is not None}
 
 @app.post("/api/stage/settings")
@@ -846,27 +948,32 @@ def _start_configured_source():
     with state_lock: state.source_type = "live"
 
 
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov"}
+
+
 @app.get("/api/recordings")
 async def list_recordings():
     """List loadable video files under recordings/ (for test playback)."""
     RECORDINGS_DIR.mkdir(exist_ok=True)
-    exts = {".mkv", ".mp4", ".avi", ".mov"}
     return sorted(str(p.relative_to(ROOT)) for p in RECORDINGS_DIR.iterdir()
-                  if p.is_file() and p.suffix.lower() in exts)
+                  if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
 
 
 @app.post("/api/camera/start")
 async def camera_start(filepath: str = Query(None)):
     global _camera_thread
-    _stop_camera_sources()
+    candidate = None
     if filepath:
+        # Any video file, from anywhere: the operator picks it in a native
+        # dialog. Checked BEFORE the current source is stopped, so a bad path
+        # leaves whatever is playing alone.
         candidate = (ROOT / filepath).resolve() if not Path(filepath).is_absolute() else Path(filepath).resolve()
-        try:
-            candidate.relative_to(RECORDINGS_DIR.resolve())
-        except ValueError:
-            raise HTTPException(400, "Recordings must be loaded from the recordings directory")
+        if candidate.suffix.lower() not in VIDEO_EXTS:
+            raise HTTPException(400, f"Not a video file ({', '.join(sorted(VIDEO_EXTS))})")
         if not candidate.is_file():
             raise HTTPException(404, "Recording not found")
+    _stop_camera_sources()
+    if candidate is not None:
         from .camera import VideoLoader
         _camera_thread = VideoLoader(str(candidate))
         _camera_thread.start()
@@ -1145,40 +1252,17 @@ async def set_filter(data: dict):
     return {"ok": True, "filter": {k: f[k] for k in ("name", "enabled", "params", "scope")}}
 
 # ── Histogram ROI (Qt pre-processing parity) ────────────────────
+# Per server session, like the trackers: it is not saved to config.json, so a
+# restart starts with no ROI (and every roi-scoped filter acting globally).
 _histogram_roi: list | None = None  # [x1, y1, x2, y2] in frame px
-
-def _roi_restore():
-    """Re-apply a persisted ROI at startup.
-
-    P20: the ROI was a module global only, so it vanished on every server
-    restart. That was survivable when three filters quietly fell back to global;
-    now that every filter has an explicit scope switch, an ROI that vanishes
-    makes nine switches inert with no indication why. Persisted in config.json
-    alongside the other operator choices.
-    """
-    global _histogram_roi
-    roi = _load_config().get("histogram_roi")
-    if not (isinstance(roi, list) and len(roi) == 4):
-        return
-    try:
-        x1, y1, x2, y2 = (int(v) for v in roi)
-    except Exception:
-        return
-    if x2 - x1 < 4 or y2 - y1 < 4:
-        return
-    _histogram_roi = [x1, y1, x2, y2]
-    get_pipeline().roi = tuple(_histogram_roi)
 
 @app.post("/api/histogram/roi")
 async def set_histogram_roi(data: dict):
     global _histogram_roi
     roi = data.get("roi")
-    cfg = _load_config()
     if roi is None:
         _histogram_roi = None
         get_pipeline().roi = None
-        cfg["histogram_roi"] = None
-        _save_config(cfg)
         return {"ok": True, "roi": None}
     try:
         x1, y1, x2, y2 = (int(v) for v in roi)
@@ -1190,8 +1274,6 @@ async def set_histogram_roi(data: dict):
     # Filters with scope == "roi" apply inside the ROI; everything else stays
     # global. Which is which is per-filter state, not a hardcoded set.
     get_pipeline().roi = tuple(_histogram_roi)
-    cfg["histogram_roi"] = _histogram_roi
-    _save_config(cfg)
     return {"ok": True, "roi": _histogram_roi}
 
 @app.get("/api/histogram")
@@ -1206,6 +1288,79 @@ async def get_histogram():
     source = _filter_pipeline.histogram_frame()
     return {"bins": _filter_pipeline.histogram(source if source is not None else frame, _histogram_roi),
             "roi": _histogram_roi}
+
+# ── Optics: objective magnification and its µm/px ───────────────
+# A system setting (which objective is on the scope), so it lives in the root
+# config.json and survives restarts. Calibrations are per magnification; one
+# that has not been measured yet is null.
+MAGNIFICATIONS = ("20x", "10x", "4x")
+_OPTICS_DEFAULT = {"magnification": "20x",
+                   "um_per_px": {"20x": 0.531447395, "10x": 0.3776319968, "4x": None}}
+
+def _optics() -> dict:
+    """The saved optics merged over the defaults, for every magnification."""
+    saved = _load_config().get("optics")
+    saved = saved if isinstance(saved, dict) else {}
+    cal = dict(_OPTICS_DEFAULT["um_per_px"])
+    for mag, v in (saved.get("um_per_px") or {}).items():
+        if mag in cal:
+            try:
+                cal[mag] = float(v) if v is not None and float(v) > 0 else None
+            except (TypeError, ValueError):
+                pass
+    mag = saved.get("magnification")
+    if mag not in MAGNIFICATIONS:
+        mag = _OPTICS_DEFAULT["magnification"]
+    return {"magnification": mag, "um_per_px": cal,
+            "current_um_per_px": cal[mag], "magnifications": list(MAGNIFICATIONS)}
+
+@app.get("/api/optics")
+async def get_optics():
+    return await asyncio.to_thread(_optics)
+
+@app.post("/api/optics")
+async def set_optics(data: dict):
+    """Select a magnification and/or set calibrations: {magnification?,
+    um_per_px?: {"20x": 0.53, "4x": null}}. A null (or empty) value clears it."""
+    mag = data.get("magnification")
+    if mag is not None and mag not in MAGNIFICATIONS:
+        raise HTTPException(400, f"magnification must be one of {', '.join(MAGNIFICATIONS)}")
+    updates = {}
+    for k, v in (data.get("um_per_px") or {}).items():
+        if k not in MAGNIFICATIONS:
+            raise HTTPException(400, f"unknown magnification {k!r}")
+        if v is None or v == "":
+            updates[k] = None
+            continue
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"µm/px for {k} must be a number")
+        if not (math.isfinite(v) and v > 0):
+            raise HTTPException(400, f"µm/px for {k} must be greater than 0")
+        updates[k] = v
+
+    # A recording's manifest and a characterization's results state one um/px
+    # for the whole run, so the objective in use cannot change under it.
+    cur = await asyncio.to_thread(_optics)
+    in_use = mag or cur["magnification"]
+    changes_current = (in_use != cur["magnification"]
+                       or (cur["magnification"] in updates
+                           and updates[cur["magnification"]] != cur["um_per_px"][cur["magnification"]]))
+    if changes_current and (_record_session is not None or _lhs_runner.running):
+        raise HTTPException(409, "The magnification or its um/px cannot change while "
+                                 "recording or while a characterization is running")
+
+    def write():
+        cur = _optics()
+        cfg = _load_config()
+        cfg["optics"] = {"magnification": mag or cur["magnification"],
+                         "um_per_px": {**cur["um_per_px"], **updates}}
+        _save_config(cfg)
+        return _optics()
+    result = await asyncio.to_thread(write)
+    _tracker_engine.set_um_per_px(result["current_um_per_px"])
+    return result
 
 # ── Scripts ─────────────────────────────────────────────────────
 SCRIPTS_DIR = ROOT / "scripts"
@@ -1261,12 +1416,24 @@ async def run_script(name: str):
         raise HTTPException(404, f"Script '{name}' not found")
     except Exception as e:
         raise HTTPException(400, str(e))
+    unbound = script_vars(commands)
+    if unbound:
+        raise HTTPException(400, f"Script uses variables ({', '.join(unbound)}); "
+                                 "run it from Array-wise automatic mode")
     async def _run():
+        global _current_script
+        if _script_engine.running:
+            with state_lock:
+                state.last_error = "Script already running"
+            return
+        _current_script = name
         try:
             await _script_engine.run(commands)
         except ScriptError as e:
             with state_lock:
                 state.last_error = str(e)
+        finally:
+            _current_script = None
     task = asyncio.create_task(_run())
     if not hasattr(app, "_bg_tasks"):
         app._bg_tasks = set()
@@ -1315,14 +1482,19 @@ async def console_ws(websocket: WebSocket):
             queue.put_nowait(entry)
         try: loop.call_soon_threadsafe(enqueue)
         except RuntimeError: pass
+    wake = lambda: receive(None)        # noqa: E731  Ctrl+C: end the wait below
     bus.on("log", receive)
+    bus.on("shutdown", wake)
     try:
         for entry in log_history(250): await websocket.send_json(entry)
-        while True: await websocket.send_json(await queue.get())
+        while not _stopping:
+            entry = await queue.get()
+            if entry is not None: await websocket.send_json(entry)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         bus.off("log", receive)
+        bus.off("shutdown", wake)
 
 # ── Trackers ────────────────────────────────────────────────────
 @app.get("/api/trackers")
@@ -1347,22 +1519,30 @@ async def reset_tracker(name: str):
     t.reset_state()
     return {"ok": True}
 
+@app.get("/api/trackers/{name}/walls")
+async def tracker_walls(name: str):
+    """What the channel-wall detection saw, and why each method worked or did
+    not. Backs the tracker pane's "Show wall detection" overlay."""
+    t = _tracker_engine.get_tracker(name)
+    if not t:
+        raise HTTPException(404, f"Tracker '{name}' not found")
+    with _tracker_engine._lock:
+        return json_safe(t.wall_debug())
+
+
 @app.post("/api/trackers/{name}/recalibrate")
 async def recalibrate_tracker(name: str, snap: bool = False):
-    """Re-detect the channel walls on the next frame.
+    """Fit the tracker's gates to the detected channel walls (the Fit button).
 
-    The channel is static for a run, so this is deliberately the ONLY thing that
-    forces a re-detect. Threshold, edge and save changes must never move it.
+    Optional and never automatic. An array's channel is the four-sided polygon
+    its two drawn gates make, rectified as drawn; this snaps those gates to the
+    detected walls, which can be wrong on a busy frame, so the operator asks for
+    it and can see what it did ("Show wall detection"). A miss leaves the gates
+    exactly as drawn.
 
-    For an array the gates are re-derived from the detected channel on every
-    frame, so the red gate lines always ARE the edges of the blue channel
-    rectangle; the hand-drawn lines only decide where along the channel to look.
-
-    P25: a LINE gate gets the same treatment, as an opt-in "fit to walls". It has
-    no start/end pair to re-derive from, so the fit rewrites the one gate in
-    place to span the walls and sit square to the flow. It is never automatic: a
-    line gate is usually placed deliberately (the needle tip), and moving one
-    without being asked would change what is being measured.
+    P25: a LINE gate gets the same treatment, rewritten in place to span the
+    walls and sit square to the flow. Moving one without being asked would
+    change what is being measured, so it is never automatic either.
     """
     t = _tracker_engine.get_tracker(name)
     if not t:
@@ -1400,7 +1580,7 @@ async def trackers_ws(websocket: WebSocket):
     cursors: dict[str, int] = {}
     sequence = 0
     try:
-        while True:
+        while not _stopping:
             sequence += 1
             frames = _tracker_engine.telemetry(cursors)
             for frame in frames:
@@ -1436,13 +1616,42 @@ async def record_start(data: dict = None):
     if state.recording or state.record_draining:
         raise HTTPException(409, "Already recording" if state.recording
                             else "Previous recording is still encoding")
-    RECORDINGS_DIR.mkdir(exist_ok=True)
-    # Trust boundary: only a filename, forced under recordings/. A supplied name
-    # is the folder's stem and never a path.
+    parent = _resolve_output_dir(data.get("output_dir"))
+    # A supplied name is the session folder's stem and never a path: the place
+    # it lands is chosen by `output_dir` alone.
     raw_name = str(data.get("save_location") or "").strip()
     stem = Path(raw_name).stem if raw_name else "recording"
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "recording"
-    return await _start_recording(data, _unique_session_dir(RECORDINGS_DIR, stem))
+    return await _start_recording(data, _unique_session_dir(parent, stem))
+
+
+def _resolve_output_dir(raw) -> Path:
+    """The folder a recording's session folder is created in.
+
+    Blank means the default, recordings/ beside the app. Anything else is the
+    operator's choice (typed or picked with the native dialog), absolute or
+    relative to the app folder. It is created if it does not exist yet, and a
+    folder that cannot be written to is refused here with a clear message,
+    rather than failing later inside the encoder with a half-started session.
+    """
+    text = str(raw or "").strip().strip('"')
+    if not text:
+        parent = RECORDINGS_DIR
+    else:
+        if "\0" in text:
+            raise HTTPException(400, "Output folder is not a valid path")
+        parent = Path(text).expanduser()
+        if not parent.is_absolute():
+            parent = ROOT / parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(400, f"Cannot use output folder {str(parent)!r}: {exc.strerror or exc}")
+    if not parent.is_dir():
+        raise HTTPException(400, f"Output folder {str(parent)!r} is not a folder")
+    if not os.access(parent, os.W_OK):
+        raise HTTPException(400, f"Output folder {str(parent)!r} is not writable")
+    return parent.resolve()
 
 
 def _unique_session_dir(parent: Path, stem: str) -> Path:
@@ -1470,6 +1679,11 @@ async def _start_recording(data: dict, session: Path) -> dict:
     if state.recording or state.record_draining:
         raise HTTPException(409, "Already recording" if state.recording
                             else "Previous recording is still encoding")
+    # One or the other: a run that is cutting clips owns the recorder. An idle
+    # manual session only holds a spare armed clip, which is let go here.
+    if state.rec_clip is not None or _grid.recording_clips:
+        raise HTTPException(409, "Array-wise split recording is running; stop it first")
+    await _grid.end_manual_session()
     h, w = frame.shape[:2]
     session.mkdir(parents=True)
 
@@ -1575,14 +1789,14 @@ async def _start_recording(data: dict, session: Path) -> dict:
             _raw_saver = None
             raise HTTPException(500, err or "raw encoder failed to start")
         started["raw"] = str(session / "raw.mkv")
+    proc_fps = 30.0 if (src_fps <= 0 or src_fps >= 30.0) else src_fps
     from .filters import reset_rec_filt_clock
-    reset_rec_filt_clock()
+    reset_rec_filt_clock(proc_fps)
     _proc_saver = VideoSaver("processed")
     # Option B: processed.mkv is the visual operator reference video, sampled
-    # and encoded at 30 fps. Target FPS from the UI / nominal sets raw.mkv and
-    # data.csv at full capture speed (565+ fps).
-    _proc_saver.rec_mode = "bgr24"
-    proc_fps = 30.0
+    # and encoded at 30 fps (or min(30, src_fps)). Target FPS from the UI / nominal
+    # sets raw.mkv and data.csv at full capture speed (565+ fps).
+    _proc_saver.rec_mode = "bgr24" 
     _proc_saver.set_fps(proc_fps, proc_fps)
     if not _proc_saver.start(session / "processed.mkv", fps=proc_fps, width=w, height=h,
                              is_16bit=False, settings=settings,
@@ -1669,6 +1883,12 @@ async def _start_recording(data: dict, session: Path) -> dict:
                     "started": time.time(), "spool_limit_bytes": spool_limit,
                     "encoder_fallback": encoder_fallback,
                     "overlay_scale": _overlay_scale,
+                    "optics": _optics(),
+                    # Every tracker as configured when recording started: gates
+                    # (the channel width), threshold, polarity and the depth the
+                    # operator entered, which the flow rate needs and a video
+                    # cannot supply.
+                    "trackers": _tracker_engine.as_dict(),
                     # P7H: pool drops at the moment recording started, so the
                     # stop can report the DELTA. raw.mkv and data.csv are fed
                     # straight from the capture thread and are therefore
@@ -1683,7 +1903,10 @@ async def _start_recording(data: dict, session: Path) -> dict:
                         "raw": state.pool_drops_raw,
                         "filtered": state.pool_drops_filtered,
                     }}
+    _optics_now = _record_meta["optics"]
     _datalogger.on_command({"type": "record_start", "session": str(session), "fps": fps,
+                            "magnification": _optics_now["magnification"],
+                            "um_per_px": _optics_now["current_um_per_px"],
                             "measured_fps": state.fps_measured, "bit_depth": bit_depth,
                             "raw_encoder": "ffv1",
                             "processed_encoder": settings["encoder"]})
@@ -1692,6 +1915,7 @@ async def _start_recording(data: dict, session: Path) -> dict:
             "session": str(session), "size": f"{w}x{h}", "fps": fps,
             "bit_depth": bit_depth, "processed_encoder": settings["encoder"]})
     return {"ok": True, "session": str(session), "files": started, "csv": csv_path,
+            "frames_csv": _datalogger.frames_path, "hardware_csv": _datalogger.hardware_path,
             "events": _datalogger.events_path, "fps": fps, "bit_depth": bit_depth,
             "raw_saved": save_raw, "draw_roi": draw_roi,
             "encoder_settings": settings}
@@ -1875,14 +2099,18 @@ async def _finalize_recording_inner():
     failures = {name: st.get("error") for name, st in stats.items()
                 if st.get("error") or (frames > 0 and st.get("written", 0) == 0)}
     rows = 0
+    datalogger_stats = {}
     if _datalogger is not None:
         try:
             bus.off("command", _datalogger.on_command)
-            # The session folder records its own ending: frames, rows, and whether
-            # any output failed. Previously this line carried only a wall_time, so
-            # "did this end cleanly?" could only be answered from the global
-            # rotating log, which does not survive.
+            datalogger_stats = {
+                "frame_rows": _datalogger.frame_rows_written,
+                "hardware_rows": _datalogger.hardware_rows_written,
+                "events": _datalogger._events_written,
+            }
             _datalogger.close({"frames": frames, "rows": _datalogger.rows_written,
+                               "frame_rows": _datalogger.frame_rows_written,
+                               "hardware_rows": _datalogger.hardware_rows_written,
                                "ok": not failures, "failures": failures,
                                "reason": "error" if failures else "stop"})
             rows = _datalogger.rows_written
@@ -1892,7 +2120,7 @@ async def _finalize_recording_inner():
     manifest = None
     if _record_session is not None:
         manifest = _write_manifest(_record_session, _record_meta, stats, rows,
-                                   refused=refused)
+                                   refused=refused, datalogger_stats=datalogger_stats)
     with state_lock:
         state.record_draining = False
         state.record_backlog = 0
@@ -1901,7 +2129,7 @@ async def _finalize_recording_inner():
     _raw_saver = _proc_saver = None
     if _session_logger:
         await asyncio.to_thread(_session_logger.log_event, "record_stop",
-                                {"frames": frames, "rows": rows, "failures": failures})
+                                {"frames": frames, "rows": rows, "failures": failures, **datalogger_stats})
     resp = {"ok": not failures, "frames": frames, "csv_rows": rows, "outputs": stats,
             "manifest": manifest, "failures": failures,
             # PHASE 1: surfaced at the top level because this is the number the UI
@@ -1909,7 +2137,8 @@ async def _finalize_recording_inner():
             "feeds_refused": refused,
             "no_frames_dropped": not failures and refused == 0
             and all(st.get("dropped", 0) == 0 for st in stats.values()),
-            "session": str(_record_session) if _record_session else None}
+            "session": str(_record_session) if _record_session else None,
+            **datalogger_stats}
     if failures:
         resp["error"] = ("recording produced no video: " + "; ".join(
             f"{n}: {e or 'encoder wrote 0 frames'}" for n, e in failures.items()))
@@ -1917,7 +2146,7 @@ async def _finalize_recording_inner():
     return resp
 
 
-def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
+def _write_manifest(session, meta, stats, rows, refused: int = 0, datalogger_stats: dict | None = None) -> str:
     """A recording that can explain itself: what was captured, how it was encoded
     as ACTUALLY used (not as requested , the old code could silently fall back to
     x264), and whether any frame was lost.
@@ -1945,8 +2174,17 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
         # Frame px per CSS px the overlay was drawn at (the operator's view at
         # record start); null means the 1560 px default view was assumed.
         "overlay_scale": (meta or {}).get("overlay_scale"),
+        # The objective and its calibration at record start. um_per_px is null
+        # when that magnification has not been calibrated.
+        "magnification": ((meta or {}).get("optics") or {}).get("magnification"),
+        "um_per_px": ((meta or {}).get("optics") or {}).get("current_um_per_px"),
+        # data.csv and the videos are in px; um/px converts them. Depth is per
+        # tracker, and the channel width is its gates' length.
+        "trackers": (meta or {}).get("trackers"),
         "outputs": stats,
         "csv_rows": rows,
+        "frame_rows": (datalogger_stats or {}).get("frame_rows", rows),
+        "hardware_rows": (datalogger_stats or {}).get("hardware_rows", 0),
         # P7H: the recorder's own feed health. A non-zero *_full means the
         # recording thread could not keep up with capture and frames were
         # refused at the queue bound -- real loss, and it must be visible here
@@ -2017,17 +2255,27 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0) -> str:
 @app.get("/api/record/encoder-info")
 async def record_encoder_info():
     """What the UI offers: valid values plus what this machine can actually do.
-    Offered blind, a preset list is a guess , NVENC may not exist at all."""
+    Offered blind, a preset list is a guess , NVENC may not exist at all.
+
+    On a worker thread: finding ffmpeg launches every ffmpeg.exe on PATH, which
+    took 5-15 s here. Run on the event loop, it froze the whole server on every
+    page load: the state websocket (device chips, frame size) waited behind it."""
+    return await asyncio.to_thread(_encoder_info)
+
+
+def _encoder_info() -> dict:
     import shutil as _sh
     # `ffmpeg: bool(which("ffmpeg"))` claimed the encoder was available while every
     # launch failed with STATUS_DLL_NOT_FOUND, so the UI offered NVENC presets that
     # silently produced no video. Report the binary we actually validated instead,
-    # and fail loudly when nothing on PATH can start.
-    exe = ffmpeg_exe(refresh=True)
+    # and fail loudly when nothing on PATH can start. Validated once per PATH (the
+    # cache in ffmpeg_exe); a failed search is retried on the next page load.
+    exe = ffmpeg_exe() or ffmpeg_exe(refresh=True)
     return {"encoders": ENCODERS, "presets": NVENC_PRESETS, "tunes": NVENC_TUNES,
             "rate_controls": RATE_CONTROLS, "multipass": MULTIPASS,
             "bit_depths": BIT_DEPTHS,
             "defaults": default_encoder_settings(),
+            "default_output_dir": str(RECORDINGS_DIR),
             "ffmpeg": exe is not None,
             "ffmpeg_path": exe,
             "ffmpeg_on_path": bool(_sh.which("ffmpeg")),
@@ -2173,7 +2421,7 @@ from .oneoffs import lhs_spontaneous as lhs
 _lhs_runner = lhs.LhsRunner()
 
 
-def _pick_path(kind: str) -> str:
+def _pick_path(kind: str, initial: str = "") -> str:
     """Open a native folder/file dialog ON THE SERVER and return the choice.
 
     The files are written by the server, so the path has to be one the server
@@ -2189,36 +2437,500 @@ def _pick_path(kind: str) -> str:
         root.withdraw()
         root.attributes("-topmost", True)
         if kind == "dir":
+            start = initial if initial and Path(initial).is_dir() else None
             return filedialog.askdirectory(parent=root, title="Select output folder",
-                                           mustexist=False) or ""
+                                           initialdir=start, mustexist=False) or ""
+        start = initial if initial and Path(initial).is_dir() else None
+        if kind == "video":
+            return filedialog.askopenfilename(
+                parent=root, title="Load recording", initialdir=start,
+                filetypes=[("Video", " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))),
+                           ("All files", "*.*")]) or ""
+        if kind == "save":
+            return filedialog.asksaveasfilename(
+                parent=root, title="Save config", initialdir=start,
+                defaultextension=".json", filetypes=[("JSON", "*.json")]) or ""
         return filedialog.askopenfilename(
-            parent=root, title="Load characterization config",
-            filetypes=[("Characterization config", "config.json"), ("JSON", "*.json"),
-                       ("All files", "*.*")]) or ""
+            parent=root, title="Load config", initialdir=start,
+            filetypes=[("Config", "*.json"), ("All files", "*.*")]) or ""
     finally:
         root.destroy()
 
 
-async def _pick(kind: str) -> dict:
+async def _pick(kind: str, initial: str = "") -> dict:
     try:
         import tkinter  # noqa: F401
     except ImportError:
         raise HTTPException(501, "No native dialog on this server; type the path instead")
     try:
-        path = await asyncio.to_thread(_pick_path, kind)
+        path = await asyncio.to_thread(_pick_path, kind, initial)
     except Exception as exc:   # e.g. no display on a headless box
         raise HTTPException(501, f"Native dialog unavailable ({exc}); type the path instead")
     return {"path": path}
 
 
 @app.post("/api/oneoffs/pick-dir")
-async def oneoffs_pick_dir():
-    return await _pick("dir")
+@app.post("/api/pick-dir")
+async def pick_dir(data: dict | None = None):
+    """Native folder dialog on the server, opened at `start` when it exists.
+    Shared by the Recording pane and the One-Offs."""
+    return await _pick("dir", str((data or {}).get("start") or "").strip())
 
 
 @app.post("/api/oneoffs/pick-file")
-async def oneoffs_pick_file():
-    return await _pick("file")
+async def oneoffs_pick_file(data: dict | None = None):
+    """Native open dialog, opened at `start` when it exists."""
+    return await _pick("file", str((data or {}).get("start") or "").strip())
+
+
+@app.post("/api/pick-video")
+async def pick_video(data: dict | None = None):
+    """Native open dialog for a recording to play back, from anywhere. Opens in
+    `start` when it exists, else the recordings folder."""
+    start = str((data or {}).get("start") or "").strip()
+    if not start or not Path(start).is_dir():
+        start = str(RECORDINGS_DIR)
+    return await _pick("video", start)
+
+
+@app.post("/api/oneoffs/pick-save")
+async def oneoffs_pick_save(data: dict | None = None):
+    """Native save dialog (the operator types the name), opened at `start`."""
+    return await _pick("save", str((data or {}).get("start") or "").strip())
+
+
+# ── On-Demand Deposition (manual) ───────────────────────────────
+from .oneoffs import deposition as depo
+
+_current_script: str | None = None   # the script a button or the loop started
+
+
+async def _run_named_script(name: str) -> None:
+    """Run a saved script and wait for it to end. The loop's way of calling
+    what POST /api/scripts/{name}/run starts and forgets."""
+    global _current_script
+    if not _script_engine:
+        raise depo.DepositionError("Script engine not initialized")
+    try:
+        commands = await asyncio.to_thread(load_script, SCRIPTS_DIR, name)
+    except FileNotFoundError:
+        raise depo.DepositionError(f"Script '{name}' not found")
+    _current_script = name
+    try:
+        await _script_engine.run(commands)
+    except ScriptError as exc:
+        raise depo.DepositionError(f"Script '{name}': {exc}")
+    finally:
+        _current_script = None
+
+
+def _tracker_live(name: str) -> dict | None:
+    tracker = _tracker_engine.get_tracker(name) if name else None
+    return None if tracker is None else tracker.live_state()
+
+
+def _depo_log(message: str) -> None:
+    log_event("DEPOSITION", message)
+
+
+def _deposition_snapshot() -> dict:
+    """Where the stage is, what each pump is set to, and the recording folder
+    (None unless recording), taken at the moment a droplet is deposited."""
+    with state_lock:
+        pos = {}
+        for axis in "xyz":
+            actual = getattr(state, f"stage_{axis}")
+            pos[axis] = actual if actual is not None else getattr(state, f"stage_desired_{axis}")
+        return {"position": pos, "pressures": [round(float(p), 3) for p in state.pump_setpoints],
+                "record_dir": str(_record_session) if (state.recording and _record_session) else None}
+
+
+_deposition = depo.DepositionRunner(
+    _run_named_script, _tracker_live,
+    stop_script=lambda: _script_engine.stop() if _script_engine else None,
+    log=_depo_log, snapshot=_deposition_snapshot)
+bus.on("command", _deposition.on_command)
+
+
+@app.post("/api/oneoffs/deposition/start")
+async def deposition_start(data: dict):
+    if _script_engine and _script_engine.running:
+        raise HTTPException(409, "A script is running; stop it first")
+    try:
+        _deposition.start(data)
+    except depo.DepositionError as exc:
+        raise HTTPException(400, str(exc))
+    _depo_log("Started")
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/deposition/stop")
+async def deposition_stop():
+    await _deposition.stop()
+    return {"ok": True}
+
+
+@app.get("/api/oneoffs/deposition/status")
+async def deposition_status():
+    return {**_deposition.status(),
+            "script": _current_script,
+            "script_running": bool(_script_engine and _script_engine.running)}
+
+
+@app.post("/api/oneoffs/deposition/save")
+async def deposition_save(data: dict):
+    try:
+        return await asyncio.to_thread(depo.save_config, str(data.get("path") or ""),
+                                       data.get("config"))
+    except (depo.DepositionError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/oneoffs/deposition/load")
+async def deposition_load(data: dict):
+    try:
+        cfg = await asyncio.to_thread(depo.load_config, str(data.get("path") or ""))
+    except depo.DepositionError as exc:
+        raise HTTPException(400, str(exc))
+    scripts = {s["name"] for s in await asyncio.to_thread(list_scripts, SCRIPTS_DIR)}
+    cfg, notes = depo.drop_missing(cfg, scripts, set(_tracker_engine.trackers))
+    return {"config": cfg, "notes": notes}
+
+
+# ── Array-wise (hybrid) ─────────────────────────────────────────
+# The logic is app/oneoffs/gridarray.py; this section wires it to the script
+# engine, the stage, the pumps and the clip recorder.
+from .oneoffs import gridarray as grid
+from . import cliprec
+
+STAGE_UM_PER_STEP_DEFAULT = 0.62
+
+
+def _um_per_step() -> float:
+    """Microns per stage step: one value for all axes, kept in config.json.
+    ponytail: per-axis values if the axes ever differ, same key as a dict."""
+    try:
+        v = float((_load_config().get("stage_calibration") or {}).get("um_per_step"))
+    except (TypeError, ValueError):
+        return STAGE_UM_PER_STEP_DEFAULT
+    return v if math.isfinite(v) and v > 0 else STAGE_UM_PER_STEP_DEFAULT
+
+
+def _grid_log(message: str) -> None:
+    log_event("GRID", message)
+
+
+async def _grid_run_script(body: list, on_step) -> None:
+    global _current_script
+    if not _script_engine:
+        raise grid.GridError("Script engine not initialized")
+    _script_engine.on_step = on_step
+    _current_script = "array-wise"
+    try:
+        await _script_engine.run(body)
+    except ScriptError as exc:
+        raise grid.GridError(f"Script: {exc}")
+    finally:
+        _script_engine.on_step = None
+        _current_script = None
+
+
+def _grid_position() -> dict:
+    """Reported position; the commanded one when there is no stage."""
+    if _stage is not None:
+        x, y, z = _stage.get_position()
+        return {"x": x, "y": y, "z": z}
+    with state_lock:
+        return {a: float(getattr(state, f"stage_desired_{a}")) for a in "xyz"}
+
+
+def _grid_stage_stop() -> None:
+    if _stage is not None:
+        try:
+            _stage.jog_stop("all")
+        except Exception as exc:
+            _grid_log(f"Stage stop failed: {exc}")
+
+
+_grid_store = grid.GridStore(log=_grid_log)
+_grid = grid.GridRunner(_grid_store, grid.GridHooks(
+    run_script=_grid_run_script,
+    stop_script=lambda: _script_engine.stop() if _script_engine else None,
+    command=lambda cmd: execute_hardware_command(cmd, _pump, _stage),
+    position=_grid_position,
+    has_stage=lambda: _stage is not None,
+    stage_settings=lambda: {a: dict(s) for a, s in state.stage_settings.items()},
+    pump_setpoints=lambda: list(state.pump_setpoints),
+    stage_stop=_grid_stage_stop,
+    recording_folder=lambda: str(_record_session) if (state.recording and _record_session) else None,
+    clips=lambda run_dir, record: _grid_clips(run_dir, record),
+    sleep=sleep_exact, log=_grid_log))
+bus.on("command", _grid.on_command)
+
+
+def _hardware_logger():
+    """Where the poller's pump and stage rows go: the recording's data logger,
+    else the open Array-wise clip's."""
+    if _datalogger is not None:
+        return _datalogger
+    clip = state.rec_clip
+    return clip.logger if clip is not None else None
+
+
+def _grid_build_clip(folder: Path, request: dict) -> "cliprec.Clip":
+    """One armed clip: raw.mkv's encoder running and idle, and the data files
+    open. It launches ffmpeg, so it runs on a worker thread, never the loop.
+    The saver is set up as _start_recording sets up raw.mkv."""
+    import shutil
+    frame = get_latest_frame()
+    if frame is None:
+        raise cliprec.ClipError("No camera frame: split recording needs a video source")
+    h, w = frame.shape[:2]
+    fps = max(1, int(request.get("fps") or state.fps_nominal or state.fps or 30))
+    is16 = state.camera_bit_depth == 12 and get_raw16_frame() is not None
+    src_fps = float(getattr(state, "fps_measured", 0) or 0) or float(
+        getattr(state, "fps_nominal", 0) or 0)
+    settings = _validate(request.get("encoder_settings") or {})
+    settings.update({"encoder": "ffv1", "bit_depth": "source"})
+    raw_codec = request.get("raw_codec") or "ffv1"
+    if raw_codec not in RAW_CODECS:
+        raise cliprec.ClipError(f"raw_codec must be one of {RAW_CODECS}")
+    folder.mkdir(parents=True)
+    saver = VideoSaver("raw")
+    saver.rec_mode = "gray16" if is16 else "gray8"
+    saver.set_fps(fps, src_fps)
+    if not saver.start(folder / "raw.mkv", fps=fps, width=w, height=h, is_16bit=is16,
+                       settings=settings, spool_dir=folder / ".spool_raw",
+                       limit_bytes=int(request.get("spool_limit_bytes") or 0),
+                       spool_backend="ram", raw_codec=raw_codec):
+        err = saver.error
+        shutil.rmtree(folder, ignore_errors=True)
+        raise cliprec.ClipError(err or "The raw encoder failed to start")
+    logger = DataLogger(str(folder / "data.csv"), _stage, _filter_pipeline, _tracker_engine,
+                        state, state_lock)
+    optics = _optics()
+    meta = {"run": folder.parent.name, "fps": fps, "size": [w, h],
+            "bit_depth": 12 if is16 else 8, "raw_codec": raw_codec,
+            "magnification": optics["magnification"], "um_per_px": optics["current_um_per_px"],
+            "trackers": _tracker_engine.as_dict()}
+    return cliprec.Clip(folder, saver, logger, _raw_frame_for_saver, meta)
+
+
+def _grid_clips(run_dir: Path, record: dict):
+    """A clip recorder for one run. Split recording and a normal recording are
+    kept apart: one or the other."""
+    if state.recording or state.record_draining:
+        raise grid.GridError("A recording is running: stop it, or untick Split recording")
+    return cliprec.ClipSession(run_dir, lambda folder: _grid_build_clip(folder, record))
+
+
+def _grid_fail(exc: Exception) -> HTTPException:
+    """BUSY and NEEDS_CONFIRM are 409 (the UI retries the second with confirm
+    set); everything else is the operator's input."""
+    msg = str(exc)
+    return HTTPException(409 if msg.startswith(("BUSY", "NEEDS_CONFIRM")) else 400, msg)
+
+
+def _grid_payload() -> Response:
+    """The data as last saved, spliced in as text: re-encoding a big
+    grid_data.json here took ~7 ms of event loop per fetch, mid-cell."""
+    rest = json.dumps({**_grid.status(), "um_per_step": _um_per_step()})
+    return Response('{"data": ' + _grid_store.text + ", " + rest[1:], media_type="application/json")
+
+
+async def _grid_script(name) -> list:
+    name = str(name or "").strip()
+    if not name:
+        raise HTTPException(400, "Choose a script first")
+    try:
+        return await asyncio.to_thread(load_script, SCRIPTS_DIR, name)
+    except FileNotFoundError:
+        raise HTTPException(404, f"Script '{name}' not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+def _grid_can_start(data: dict | None = None) -> None:
+    if _script_engine and _script_engine.running:
+        raise HTTPException(409, "A script is running; stop it first")
+    if (data or {}).get("split"):
+        if state.recording or state.record_draining:
+            raise HTTPException(409, "A recording is running: stop it, or untick Split recording")
+        if get_latest_frame() is None:
+            raise HTTPException(409, "No camera frame: split recording needs a video source")
+
+
+
+@app.get("/api/hardware/poll")
+async def get_hardware_poll():
+    p = _hardware_poller
+    return {"hz": p.target_hz if p else _poll_hz(_load_config()),
+            "measured_hz": round(p.measured_hz, 1) if p else 0.0,
+            "min": HardwarePoller.MIN_HZ, "max": HardwarePoller.MAX_HZ}
+
+
+@app.post("/api/hardware/poll")
+async def set_hardware_poll(data: dict):
+    """How often pumps and stage are read into data_hardware.csv. Applied at
+    once and kept in config.json."""
+    try:
+        hz = float(data.get("hz"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Hz must be a number")
+    if not (math.isfinite(hz) and HardwarePoller.MIN_HZ <= hz <= HardwarePoller.MAX_HZ):
+        raise HTTPException(400, f"Hz must be {HardwarePoller.MIN_HZ:g} to {HardwarePoller.MAX_HZ:g}")
+    if _hardware_poller is not None:
+        _hardware_poller.set_rate(hz)
+
+    def write():
+        cfg = _load_config()
+        cfg["hardware_poll_hz"] = hz
+        _save_config(cfg)
+    await asyncio.to_thread(write)
+    return await get_hardware_poll()
+
+
+@app.get("/api/stage/calibration")
+async def get_stage_calibration():
+    return {"um_per_step": await asyncio.to_thread(_um_per_step)}
+
+
+@app.post("/api/stage/calibration")
+async def set_stage_calibration(data: dict):
+    try:
+        v = float(data.get("um_per_step"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "µm/step must be a number")
+    if not (math.isfinite(v) and v > 0):
+        raise HTTPException(400, "µm/step must be greater than 0")
+    # A grid's cell positions are computed from it, so it cannot change mid-run.
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+
+    def write():
+        cfg = _load_config()
+        cfg["stage_calibration"] = {"um_per_step": v}
+        _save_config(cfg)
+    await asyncio.to_thread(write)
+    return {"um_per_step": v}
+
+
+@app.get("/api/oneoffs/grid/status")
+async def grid_status():
+    return {**_grid.status(), "position": _grid_position(), "has_stage": _stage is not None,
+            "script_running": bool(_script_engine and _script_engine.running)}
+
+
+@app.get("/api/oneoffs/grid/data")
+async def grid_data():
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/load")
+async def grid_load(data: dict):
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    folder = str(data.get("folder") or "").strip()
+    try:
+        # Blank is the default recordings folder, as it is for Record.
+        await asyncio.to_thread(_grid_store.load, folder or str(RECORDINGS_DIR))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    await _grid.end_manual_session()
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/define")
+async def grid_define(data: dict):
+    """Set the grid. `origin: "here"` takes the stage's position now."""
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    raw = dict(data.get("grid") or {})
+    raw["um_per_step"] = await asyncio.to_thread(_um_per_step)
+    if data.get("origin") == "here":
+        raw["origin_steps"] = _grid_position()
+    elif _grid_store.grid is not None and "origin_steps" not in raw:
+        raw["origin_steps"] = _grid_store.grid["origin_steps"]
+    try:
+        await asyncio.to_thread(_grid_store.define, raw, bool(data.get("confirm")))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/reset")
+async def grid_reset():
+    """No grid, no origin. A grid_data.json with runs or markers is archived."""
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    await _grid.end_manual_session()
+    try:
+        await asyncio.to_thread(_grid_store.reset)
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/move")
+async def grid_move(data: dict):
+    try:
+        _grid.start_move(str(data.get("cell") or ""))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/grid/run")
+async def grid_run(data: dict):
+    _grid_can_start(data)
+    name = str(data.get("script") or "").strip()
+    body = await _grid_script(name)
+    try:
+        _grid.start_manual(str(data.get("cell") or ""), name, body, split=bool(data.get("split")),
+                           record=data.get("record") or {},
+                           confirm_rerun=bool(data.get("confirm_rerun")))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    _grid_log(f"Manual: {name} in {data.get('cell')}")
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/grid/plan")
+async def grid_plan(data: dict):
+    body = await _grid_script(data.get("script"))
+    try:
+        return _grid.plan(data, body)
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+
+
+@app.post("/api/oneoffs/grid/auto/start")
+async def grid_auto_start(data: dict):
+    _grid_can_start(data)
+    body = await _grid_script(data.get("script"))
+    try:
+        run_id = _grid.start_auto(data, body)
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    _grid_log(f"Automatic: {data.get('script')} over {len(data.get('cells') or [])} cells ({run_id})")
+    return {"ok": True, "run": run_id}
+
+
+@app.post("/api/oneoffs/grid/markers/start")
+async def grid_markers_start(data: dict):
+    _grid_can_start()
+    try:
+        _grid.start_markers(data)
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    _grid_log("Markers: started")
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/grid/stop")
+async def grid_stop():
+    await _grid.stop()
+    return {"ok": True}
 
 
 @app.post("/api/oneoffs/lhs/generate")
@@ -2226,7 +2938,8 @@ async def lhs_generate(data: dict):
     try:
         # CVT is a few seconds of k-means; keep it off the event loop.
         return await asyncio.to_thread(lhs.generate, data.get("rows"), data.get("n", 1000),
-                                       data.get("seed"), data.get("design") or "cvt")
+                                       data.get("seed"), data.get("design") or "cvt",
+                                       data.get("boundary", True) is not False)
     except lhs.LhsError as exc:
         raise HTTPException(400, str(exc))
 
@@ -2258,7 +2971,9 @@ async def lhs_load(data: dict):
 def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
     water = int(cfg["pumps"]["water_channel"])
     oil = int(cfg["pumps"]["oil_channel"])
-    name = cfg["tracker"]["name"]
+    # A run may have no tracker: it then only records, and its results.json
+    # carries the pressures, the objective and null measurements.
+    name = (cfg.get("tracker") or {}).get("name") or None
     request = dict(cfg["record"].get("request") or {})
     request["fps"] = cfg["record"]["fps"]
 
@@ -2276,6 +2991,8 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
     # The tracker thread appends to the run accumulators while these run, so
     # both go through the engine lock the tracker thread itself holds.
     def reset_tracker() -> bool:
+        if name is None:
+            return True
         with _tracker_engine._lock:
             tracker = _tracker_engine.get_tracker(name)
             if tracker is None:
@@ -2284,9 +3001,17 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
             return True
 
     def tracker_stats(duration_s: float):
+        if name is None:
+            optics = _optics()
+            return {"magnification": optics["magnification"],
+                    "um_per_px": optics["current_um_per_px"]}
         with _tracker_engine._lock:
             tracker = _tracker_engine.get_tracker(name)
-            return tracker.run_stats(duration_s) if tracker else None
+            if tracker is None:
+                return None
+            stats = tracker.run_stats(duration_s)
+            stats["magnification"] = _optics()["magnification"]
+            return stats
 
     async def start_recording(folder: Path) -> dict:
         return await _start_recording(dict(request), folder)
@@ -2301,20 +3026,15 @@ def _lhs_hooks(cfg: dict) -> "lhs.RunnerHooks":
                            start_recording, stop_recording, log)
 
 
-@app.post("/api/oneoffs/lhs/start")
-async def lhs_start(data: dict):
-    """Start a new run in `root`, or resume the one already saved there.
+def _lhs_write_config(data: dict, *, session: bool) -> tuple[Path, dict]:
+    """Validate a Spontaneous Characterization request and write its config.json.
 
-    A folder that already holds a config.json resumes it, but only if the
-    request describes the same corridor and the same points: anything else
-    would mix two experiments in one folder, so it is refused.
+    Shared by Record (which then runs it) and Save config (which only writes
+    it). A folder that already holds a config.json is updated in place, keeping
+    every point's done flag, but only if the request describes the same
+    corridor and the same points: anything else would mix two experiments in
+    one folder, so it is refused.
     """
-    if _lhs_runner.running:
-        raise HTTPException(409, "A characterization run is already in progress")
-    if state.recording or state.record_draining:
-        raise HTTPException(409, "A recording is already active; stop it first")
-    if get_latest_frame() is None:
-        raise HTTPException(503, "No camera frame available")
     root_s = str(data.get("root") or "").strip()
     if not root_s:
         raise HTTPException(400, "Select an output directory first")
@@ -2323,8 +3043,9 @@ async def lhs_start(data: dict):
     if not points:
         raise HTTPException(400, "Generate the sample points first")
     name = str(data.get("tracker") or "")
-    tracker = _tracker_engine.get_tracker(name)
-    if tracker is None or tracker.type != "array":
+    tracker = _tracker_engine.get_tracker(name) if name else None
+    # The tracker is optional: with none, the run records without measuring.
+    if name and (tracker is None or tracker.type != "array"):
         raise HTTPException(400, "Select an array tracker")
     try:
         duration = float(data.get("duration_s"))
@@ -2342,7 +3063,7 @@ async def lhs_start(data: dict):
                           for k in ("bit_depth", "save_raw", "draw_roi", "encoder_settings",
                                     "overlay_scale")
                           if k in (data.get("record_request") or {})}}
-    tracker_info = {"name": name, "settings": tracker.as_dict()}
+    tracker_info = {"name": name, "settings": tracker.as_dict()} if tracker else None
     try:
         root.mkdir(parents=True, exist_ok=True)
         if (root / lhs.CONFIG_NAME).is_file():
@@ -2352,29 +3073,78 @@ async def lhs_start(data: dict):
                                          "load its config or choose another folder")
         else:
             design = data.get("design") if data.get("design") in lhs.DESIGNS else "lhs"
-            gen = {"rows": lhs.validate_rows(data.get("rows")),
-                   "n": len(points), "seed": data.get("seed"), "design": design,
-                   "method": lhs.CVT_METHOD if design == "cvt" else lhs.METHOD,
+            boundary = bool(data.get("boundary")) and design == "cvt"
+            rows_ok = lhs.validate_rows(data.get("rows"))
+            # The vertices are recorded first. A request that says it carries
+            # them must carry exactly the corridor's 8, in order: anything else
+            # would label some other setpoints "vertex".
+            try:
+                n_vertices = int(data.get("n_vertices") or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "n_vertices must be an integer")
+            if n_vertices:
+                want = lhs.vertex_points(rows_ok)
+                got = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points[:n_vertices]]
+                if got != want:
+                    raise HTTPException(400, "The first points must be the corridor's 8 vertices; "
+                                             "Generate again")
+            try:
+                n_sampled = int(data.get("n") or (len(points) - n_vertices))
+            except (TypeError, ValueError):
+                n_sampled = len(points) - n_vertices
+            gen = {"rows": rows_ok, "n_vertices": n_vertices,
+                   "n": n_sampled, "seed": data.get("seed"), "design": design,
+                   "boundary": boundary,
+                   "method": (lhs.CVT_BOUNDARY_METHOD if boundary else lhs.CVT_METHOD)
+                             if design == "cvt" else lhs.METHOD,
                    "nn_min_mbar": data.get("nn_min_mbar"),
                    "nn_mean_mbar": data.get("nn_mean_mbar"),
                    "gap_max_mbar": data.get("gap_max_mbar"),
                    "points": [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in points]}
             gen["polygon"] = lhs.polygon(gen["rows"])
             cfg = lhs.new_config(root, gen, water_channel=water, oil_channel=oil,
-                                 record=record, tracker=tracker_info)
+                                 record=record, tracker=tracker_info or {})
         # A resume may change the record settings or the tracker; each session
         # is logged, and every results.json carries the duration it used.
         cfg["pumps"] = {"water_channel": water, "oil_channel": oil}
-        cfg["record"], cfg["tracker"] = record, tracker_info
-        cfg.setdefault("sessions", []).append(
-            {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
-             "tracker": name, "pumps": cfg["pumps"],
-             "done_at_start": sum(1 for p in cfg["points"] if p.get("done"))})
+        cfg["record"] = record
+        # No tracker selected clears the run's saved one, so a resume that
+        # drops it really does record without it.
+        cfg["tracker"] = tracker_info or {}
+        if session:
+            cfg.setdefault("sessions", []).append(
+                {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "record": record,
+                 "tracker": name, "pumps": cfg["pumps"],
+                 "done_at_start": sum(1 for p in cfg["points"] if p.get("done"))})
         lhs.save_config(root, cfg)
     except lhs.LhsError as exc:
         raise HTTPException(400, str(exc))
     except OSError as exc:
         raise HTTPException(400, f"Cannot write to {root}: {exc}")
+    return root, cfg
+
+
+@app.post("/api/oneoffs/lhs/save")
+async def lhs_save(data: dict):
+    """Write the plan's config.json without recording anything. Load config
+    reads it back later; Record into the same folder carries it on."""
+    if _lhs_runner.running:
+        raise HTTPException(409, "A characterization run is in progress")
+    root, cfg = _lhs_write_config(data, session=False)
+    log_event("ONEOFFS", f"Characterization config saved to {root / lhs.CONFIG_NAME}")
+    return {"ok": True, "path": str(root / lhs.CONFIG_NAME), "config": cfg}
+
+
+@app.post("/api/oneoffs/lhs/start")
+async def lhs_start(data: dict):
+    """Start a new run in `root`, or resume the one already saved there."""
+    if _lhs_runner.running:
+        raise HTTPException(409, "A characterization run is already in progress")
+    if state.recording or state.record_draining:
+        raise HTTPException(409, "A recording is already active; stop it first")
+    if get_latest_frame() is None:
+        raise HTTPException(503, "No camera frame available")
+    root, cfg = _lhs_write_config(data, session=True)
     _lhs_runner.start(root, cfg, _lhs_hooks(cfg))
     log_event("ONEOFFS", f"Characterization run started in {root} "
                          f"({sum(1 for p in cfg['points'] if not p.get('done'))} points pending)")
@@ -2491,37 +3261,38 @@ async def stream_mjpeg():
     async def _gen():
         # Register/unregister inside the generator: a finally around the
         # StreamingResponse *return* runs before the response is consumed.
+        wake = lambda: _offer(retained[0])      # noqa: E731  ends the wait below
         bus.on("display_tick", forward)
-        stale = 0
+        bus.on("shutdown", wake)
         try:
-            while True:
+            while not _stopping:                # Ctrl+C ends the stream
                 try:
                     jpg = await asyncio.wait_for(q.get(), timeout=5.0)
-                    stale = 0
                 except asyncio.TimeoutError:
                     if _source_is_idle() and retained[0]:
                         # Paused video: keep the last good frame on screen. A
                         # heartbeat re-send keeps the still image alive in the
                         # browser and keeps the connection open.
                         jpg = retained[0]
-                        stale = 0
                     else:
                         with state_lock:
                             live = state.source_type == "video"
-                        if live:
-                            # Running but starved: resend what we have rather
-                            # than claiming the camera is gone.
-                            jpg = retained[0] or _make_placeholder()
-                            stale += 1
-                        else:
-                            # Genuinely unavailable/stopped source.
-                            jpg = _make_placeholder()
-                            stale += 1
-                        if stale > 12:
-                            break
+                        # Running but starved: resend what we have rather than
+                        # claiming the camera is gone. Otherwise the source is
+                        # genuinely unavailable: show the placeholder.
+                        #
+                        # Never END the response here. This used to give up after
+                        # 12 heartbeats (60 s without a camera), and the page
+                        # never re-opens a finished stream: the last placeholder
+                        # stayed frozen on screen while a video loaded later
+                        # played underneath it (histogram and frame counter
+                        # live, picture a dog). A client that leaves is noticed
+                        # by Starlette, which cancels this generator.
+                        jpg = (retained[0] or _make_placeholder()) if live else _make_placeholder()
                 yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
         finally:
             bus.off("display_tick", forward)
+            bus.off("shutdown", wake)
             unregister_frame_consumer()
 
     return StreamingResponse(_gen(), media_type="multipart/x-mixed-replace; boundary=frame")
@@ -2640,6 +3411,8 @@ async def _update_device_state():
             with state_lock:
                 x, y, z = _stage.get_position()
                 state.stage_x, state.stage_y, state.stage_z = x, y, z
+                sx, sy, sz = _stage.get_setpoints()
+                state.stage_desired_x, state.stage_desired_y, state.stage_desired_z = sx, sy, sz
         _watchdog.heartbeat("pumps")
         _watchdog.heartbeat("stage")
         with state_lock:
@@ -2892,7 +3665,7 @@ def _drain_raw_feed() -> int:
     global _rec_first_source
     while handled < _REC_MAX_PER_PASS:
         try:
-            raw, n, size = Q_rec_raw.get_nowait()
+            raw, n, size, t_grab_ns = Q_rec_raw.get_nowait()
         except queue.Empty:
             break
         handled += 1
@@ -2911,7 +3684,7 @@ def _drain_raw_feed() -> int:
             # which meant it logged at the FILTER rate and missed every frame
             # the filter pool dropped -- contradicting its own docstring.
             if _datalogger is not None:
-                _datalogger.on_frame(raw, source_frame=n)
+                _datalogger.on_frame(raw, source_frame=n, perf_ns=t_grab_ns)
                 if n is not None and n > state.rec_csv_max_frame:
                     state.rec_csv_max_frame = n
             timings.record("Recording", "raw_spool",
@@ -2960,7 +3733,7 @@ def _drain_filtered_feed() -> int:
     handled = 0
     while handled < _REC_MAX_PER_PASS:
         try:
-            filt, n, size = Q_rec_filt.get_nowait()
+            filt, n, size, _ = Q_rec_filt.get_nowait()
         except queue.Empty:
             break
         handled += 1
@@ -3114,7 +3887,7 @@ def _tracker_loop():
         if item is None:
             _tracker_stop.wait(_TRACKER_IDLE_WAIT)
             continue
-        frame, _source_frame_n = item
+        frame, source_frame_n = item
         try:
             if not _tracker_engine.has_active():
                 continue
@@ -3122,7 +3895,11 @@ def _tracker_loop():
             # something to reconcile against. Without it a slow tracker was
             # invisible in the sum and invisible in the budget.
             t_trk = time.perf_counter()
-            results = _tracker_engine.process(frame)
+            # Stamped with when the frame was GRABBED, not when this thread got
+            # to it: speeds are distances over the time between frames.
+            results = _tracker_engine.process(
+                frame, timestamp=frame_capture_time(source_frame_n),
+                frame_idx=source_frame_n)
             timings.record("Total", "track_total",
                            (time.perf_counter() - t_trk) * 1000.0)
             _tracker_count += 1
@@ -3185,12 +3962,15 @@ async def _handle_edge_event(result):
     if not tracker:
         return
     for action in tracker.actions:
-        if not action.enabled or action.edge not in (result.edge_event, "both"):
+        if not action.enabled or not action.command or action.edge not in (result.edge_event, "both"):
             continue
         tracker.last_action = f"{result.edge_event}:{action.target}:{action.command}"
         if action.target == "script":
             try:
-                if _script_engine.running:
+                # An Array-wise job owns the script engine for its whole run:
+                # a tracker script started between two cells would make the
+                # next cell's script fail as "already running".
+                if _script_engine.running or _grid.busy:
                     continue
                 commands = await asyncio.to_thread(_load_script_cached, action.command)
                 # P24: start pred_wait's clock HERE, at the edge, not inside

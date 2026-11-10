@@ -15,7 +15,7 @@ cd MALDI-WEB
 ## 3. Set up the environment and run
 ```bash
 uv sync                      # creates .venv + installs everything from uv.lock
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
+uv run maldi-web
 ```
 Open http://localhost:8765
 
@@ -24,7 +24,7 @@ venvs need real symlinks, which those mounts don't support. Put the venv on
 local disk instead:
 ```bash
 UV_PROJECT_ENVIRONMENT=~/.venvs/maldi-web uv sync
-UV_PROJECT_ENVIRONMENT=~/.venvs/maldi-web uv run uvicorn app.main:app
+UV_PROJECT_ENVIRONMENT=~/.venvs/maldi-web uv run maldi-web
 ```
 
 ## 4. Basler camera (pypylon)
@@ -61,15 +61,17 @@ The app uses the bundled SDK automatically; pumps show `connected` when hardware
 
 ## 8. Run
 ```bash
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
+uv run maldi-web
 ```
 Open http://localhost:8765. For other machines on the LAN use the host PC's IP.
+`uv run maldi-web --help` lists the options (`--port`, `--host`, `--no-hardware`).
+Ctrl+C stops it.
 
 **Auto-start (optional)**: create `start.bat`:
 ```bat
 @echo off
 cd /d C:\path\to\MALDI-WEB
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8765
+uv run maldi-web
 pause
 ```
 

@@ -18,6 +18,26 @@ every frame `processed.mkv` skipped is still in both. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for why the two feeds are fed from different
 threads.
 
+**Where it goes.** The Recording pane's **Folder** field is where the session
+folder is created (`FOLDER/NAME_timestamp/`). Leave it blank for the app's own
+`recordings/`; otherwise type a path or press the folder button for the server's
+folder dialog (it opens on the machine running the server). The path can be
+absolute or relative to the app folder, and a folder that does not exist yet is
+created. A path that is a file, or that cannot be created or written to, is
+refused at Record with the reason, before anything starts. The choice is
+remembered in the browser. The request field is `output_dir`; `save_location` is
+still only the folder-name stem. Loading a recording back for test playback is
+still limited to `recordings/`.
+
+**Units.** Everything recorded is in px: `data.csv`'s tracker columns
+(`speed_px_s`, `width_px`) and the videos. To convert, `manifest.json` stores
+`magnification` and `um_per_px` as they were at record start (the camera pane's
+objective cannot be changed during a recording; `um_per_px` is `null` for an
+uncalibrated one), and `trackers`, every tracker as configured then: its gates
+(an array's channel width is their length), threshold, and for an array its
+`depth_um`, the channel depth needed to turn velocity into a flow rate. The
+`record_start` line in `data.events.jsonl` repeats the magnification and um/px.
+
 **Reading the manifest.** `feeds_refused` counts frames the feed *refused*. It
 does not count frames that never reached the feed, because they were already
 dropped upstream by a live pool. The three counters are independent and do not
@@ -50,10 +70,10 @@ by `tools/build_overlay_font.py`.
 |---|---|
 | `raw.mkv` | The science copy. Lossless, every captured frame. |
 | `processed.mkv` | Operator visual reference, sampled at 30 fps with ROI, gates, and droplet contours drawn in at high quality (HEVC NVENC p4/cq 15 or x264 medium/crf 16). |
-| `data.csv` | Per-frame telemetry at **capture** rate: timestamp, `source_frame`, `perf_counter_ns`, pumps, stage XYZ, every filter's state, every tracker's fields. |
+| `data.csv` | Per-frame telemetry at **capture** rate: timestamp and `perf_counter_ns` (both the moment the frame was grabbed, not when its row was written), `source_frame`, pumps, stage XYZ, every filter's state, every tracker's fields. |
 | `raw.frames.csv` | `video_frame, source_frame` — the join key from `raw.mkv` to `data.csv`. |
 | `processed.frames.csv` | Same for `processed.mkv`. |
-| `manifest.json` | Geometry, fps, per-output encoder/pix_fmt/lossless/dropped, `csv_rows`, **`feeds_refused`**, `no_frames_dropped`, and what was *requested* vs *used*. |
+| `manifest.json` | Geometry, fps, `magnification` and `um_per_px` (the camera panel's objective at record start; `null` if uncalibrated), per-output encoder/pix_fmt/lossless/dropped, `csv_rows`, **`feeds_refused`**, `no_frames_dropped`, and what was *requested* vs *used*. |
 | `data.events.jsonl` | Append-only session log: `record_start`, `recording_stop`. Survives restarts. |
 | `*.mkv.log` | ffmpeg's stderr. |
 

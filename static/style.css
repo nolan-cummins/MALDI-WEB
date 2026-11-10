@@ -88,8 +88,16 @@ h1 { font-size: 1.3rem; }
    that is not the stream, set by viewport_geometry.js. */
 #stream-container {
   position: relative; background: #000; border-radius: 6px; overflow: hidden;
-  width: 100%; aspect-ratio: var(--stream-aspect, 16 / 10);
-  max-height: calc(100vh - var(--app-chrome, 150px));
+  /* The width is capped by the same height budget the grid track uses, instead
+     of capping max-height. max-height clips the HEIGHT only, so whenever it
+     bound (the stacked layout under 900px, or a narrow control column whose
+     wrapped controls grew --app-chrome after the splitter clamp ran) the width
+     stayed put and the image stretched. Capping the width lets aspect-ratio
+     derive a height that is always within budget, so the ratio holds at every
+     window size. The 200px floor overflows a tiny window rather than letting
+     the box collapse; stretching is the worse failure. */
+  width: min(100%, max(200px, calc((100vh - var(--app-chrome, 150px)) * var(--stream-ar, 1.6))));
+  aspect-ratio: var(--stream-aspect, 16 / 10);
   margin-inline: auto;
 }
 #zoomer { position: absolute; inset: 0; transform-origin: 0 0; will-change: transform; }
@@ -116,6 +124,15 @@ h1 { font-size: 1.3rem; }
    number keep their widths because they are the readable part. */
 .cam-row { display: grid; grid-template-columns: 70px minmax(0, 1fr) 80px auto; gap: 8px; align-items: center; margin-bottom: 8px; min-width: 0; }
 .cam-row label { font-size: 0.85rem; color: #bbb; }
+/* Magnification: label | select | µm/px (or its editor) | pencil, packed left
+   so the pencil sits by what it edits. Its own row, since "Magnification" does
+   not fit the 70px slider-label track. */
+.mag-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; min-width: 0; }
+.mag-row select { width: auto; flex: 0 0 auto; }
+.mag-row label { font-size: 0.85rem; color: #bbb; }
+.mag-scale { font-size: 0.8rem; color: #8cf; font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mag-scale.unset { color: #888; font-family: inherit; }
+.mag-input { width: 110px; flex: 0 1 110px; min-width: 0; }
 
 /* Pumps: Qt-style blocks */
 .pump-row { display: grid; grid-template-columns: 110px 1fr 80px auto; gap: 8px; align-items: center; margin-bottom: 8px; }
@@ -134,6 +151,8 @@ h1 { font-size: 1.3rem; }
 }
 /* Two label+control pairs on one line. */
 .rec-row.duo { grid-template-columns: 116px minmax(0, 1fr) 116px minmax(0, 1fr); }
+/* Folder row: label, path, browse button. */
+.rec-row.rec-dir { grid-template-columns: 116px minmax(0, 1fr) auto; }
 .rec-row label { font-size: 0.85rem; color: #bbb; }
 /* Every control fills its column, so no control is content-sized and the two
    halves of a duo row stay the same width. min-width:0 lets a select actually
@@ -316,6 +335,7 @@ ul.plain { list-style: none; }
 li.pane-item { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 4px; cursor: pointer; font-size: 0.85rem; }
 li.pane-item:hover { background: #2a2a2a; }
 li.pane-item.selected { background: #264; }
+li.pane-item.script-template { font-style: italic; }
 
 /* Two-column layouts */
 #scripts-layout, #filters-layout, #trackers-layout { display: flex; gap: 16px; }
@@ -470,9 +490,8 @@ section.tab-page { max-width: none; }
 #cam-bar-position { font-size: 0.72rem; }
 .cam-bar-sep { width: 1px; height: 18px; background: #3a3a3a; margin: 0 2px; }
 /* Fullscreen: the stream container only, so the tabs and side column get out of
-   the way. The container keeps its aspect ratio, and in fullscreen the height
-   budget is the whole screen, so the same max-height rule now yields a much
-   wider camera. */
+   the way. Fullscreen drops the width cap and fills the screen; the image is
+   letterboxed with object-fit: contain rather than stretched. */
 #stream-container:fullscreen { max-height: none; width: 100%; height: 100%;
   aspect-ratio: auto; background: #000; border-radius: 0; }
 #stream-container:fullscreen #stream { object-fit: contain; }
@@ -561,6 +580,10 @@ details.collapsible > summary .collapsible-title { font-size: 0.95rem; color: #d
 .tim-row.tim-total.warn td.num { color: #ffd27a; }
 #tim-stale { margin: 5px 0 0; font-size: 0.72rem; }
 .pump-row label, .pump-head { white-space: nowrap; }
+.pump-head { display: flex; align-items: center; gap: 10px; }
+.pump-head .pump-current { margin-left: auto; }
+.pump-max { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.pump-max-num { width: 64px; }
 
 /* Filter cards + drag-drop */
 .filter-card { border: 1px solid #333; border-radius: 4px; padding: 6px 8px; margin-bottom: 6px; background: #222; }
@@ -712,8 +735,6 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .fc-head .pane-gear { margin-left: auto; }
 .filter-gear { opacity: .6; }
 .filter-gear:hover { opacity: 1; }
-/* The load-recording entry is a placeholder, not a choice. */
-#video-select option[value=""] { color: #777; font-style: italic; }
 
 /* Histogram / frame-diff help text */
 .hint { margin: 6px 0 2px; line-height: 1.4; }
@@ -982,6 +1003,8 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .lhs-row label { font-size: 0.85rem; color: #bbb; }
 .lhs-row input, .lhs-row select { min-width: 0; flex: 1 1 60px; }
 .lhs-row #lhs-dir { flex: 1 1 180px; }
+.lhs-row .lhs-check { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.lhs-row .lhs-check input { flex: 0 0 auto; }
 .lhs-table { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 0.85rem; }
 .lhs-table th { color: #bbb; font-weight: 500; text-align: left; padding: 2px 4px; }
 .lhs-table td { padding: 2px 4px; }
@@ -996,3 +1019,98 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .dot-amber { background: transparent; border: 2px solid #ffb000; }
 .lhs-buttons { display: flex; gap: 8px; margin-top: 8px; }
 #lhs-gen-info { display: block; font-size: 0.8rem; min-height: 1em; }
+
+/* ── One-Offs: On-Demand Deposition ── */
+.depo-slots { display: grid; gap: 6px; margin: 8px 0; }
+.depo-slot { display: grid; grid-template-columns: 11em 1fr; gap: 8px; align-items: center; }
+.depo-slot select { min-width: 0; }
+.btn.depo-active, .btn.depo-active:disabled { background: #444; border-color: #777; color: #ddd; opacity: 1; }
+.depo-live { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; align-items: center; margin: 6px 0; }
+.depo-live .readout-table { grid-column: 1 / -1; }
+.depo-badge { min-width: 5.5em; text-align: center; padding: 6px 10px; border-radius: 4px; font-weight: 600;
+  letter-spacing: .05em; background: #222; border: 1px solid #444; color: #aaa; }
+.depo-badge-sm { min-width: 0; padding: 2px 8px; font-size: 0.8rem; }
+.depo-badge-sm:empty { display: none; }
+.depo-badge.water { background: #12324a; border-color: #3d8bff; color: #bfe0ff; }
+.depo-badge.oil { background: #3d2e0a; border-color: #ffb000; color: #ffe2a0; }
+.depo-timing { display: grid; grid-template-columns: repeat(auto-fit, minmax(9em, 1fr)); gap: 6px 10px; margin: 8px 0; }
+.depo-timing label { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; color: #bbb; }
+.depo-timing input { min-width: 0; width: 100%; }
+.depo-flow { display: flex; flex-wrap: nowrap; gap: 0; list-style: none; padding: 0; margin: 10px 0 6px; overflow-x: auto; }
+.depo-flow li { position: relative; flex: 1 1 0; min-width: 5em; text-align: center; font-size: 0.78rem;
+  padding: 8px 10px; background: #1b1b1b; border: 1px solid #3a3a3a; color: #888; margin-right: 14px; border-radius: 4px; }
+.depo-flow li:not(:last-child)::after { content: "\25B6"; position: absolute; right: -13px; top: 50%;
+  transform: translateY(-50%); font-size: 0.7rem; color: #666; }
+.depo-flow li.done { color: #7a7; border-color: #2d5a2d; }
+.depo-flow li.on { background: #3a2c00; border-color: #ffb000; color: #ffe2a0; font-weight: 600; }
+.depo-loopstat { display: flex; align-items: center; gap: 10px; min-height: 1.6em; }
+.depo-history-wrap { margin-top: 8px; max-height: 11rem; overflow-y: auto;
+  border: 1px solid var(--border, rgba(128,128,128,.25)); border-radius: 4px; }
+.depo-history { margin: 0; table-layout: fixed; width: 100%; }
+/* The wrap prefix outranks the later .readout-table rules (left-aligned th,
+   right-aligned second column, 38% th width). */
+.depo-history-wrap .depo-history th, .depo-history-wrap .depo-history td,
+.depo-history-wrap .depo-history td:nth-child(2) { text-align: center; width: auto; min-width: 0; white-space: nowrap; padding: 3px 4px; }
+.depo-history-wrap .depo-history th:first-child, .depo-history-wrap .depo-history td:first-child { width: 2.5rem; }
+.depo-history-wrap .depo-history thead th { position: sticky; top: 0; background: #1b1b1b; }
+
+/* Array tracker run readout: label | value | unit. The unit cell holds a
+   dropdown where the quantity can be shown in more than one unit. */
+.readout-table { border-collapse: collapse; width: 100%; font-size: 12px; margin: 4px 0; }
+.readout-table th { text-align: left; font-weight: 500; color: var(--text-dim, inherit); padding: 2px 6px 2px 0; width: 38%; }
+.readout-table td { padding: 2px 4px; }
+.readout-table td:nth-child(2) { text-align: right; font-variant-numeric: tabular-nums; min-width: 5.5em; }
+.readout-table tr + tr { border-top: 1px solid var(--border, rgba(128,128,128,.25)); }
+.readout-table .unit-select { font-size: 11px; padding: 0 2px; }
+
+/* Wall detection debug: what each method found, and why one did not. */
+.wall-notes { margin: 2px 0 6px; padding: 4px 6px; font: 11px/1.35 monospace; white-space: pre-wrap;
+  word-break: break-word; background: rgba(128,128,128,.12); border-radius: 3px; max-height: 12em; overflow: auto; }
+
+/* ── One-Offs: Array-wise (hybrid) ── */
+.grid-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 6px 0; }
+.grid-row select { min-width: 0; flex: 1 1 100px; }
+.grid-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5em, 1fr)); gap: 6px 10px; margin: 6px 0; }
+.grid-fields label { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; color: #bbb; }
+.grid-fields input, .grid-fields select { min-width: 0; width: 100%; }
+.grid-fields label.grid-check, .grid-check { display: inline-flex; flex-direction: row; align-items: center; gap: 4px;
+  font-size: 0.82rem; color: #bbb; white-space: nowrap; }
+.grid-check input { width: auto; flex: 0 0 auto; }
+.grid-canvas-wrap { position: relative; margin: 6px 0; }
+#grid-canvas { display: block; width: 100%; height: 300px; background: #151515; border: 1px solid #2a2a2a; border-radius: 4px; }
+#grid-canvas.selecting { cursor: crosshair; }
+.grid-hover { position: absolute; right: 6px; bottom: 4px; font: 11px/1.3 monospace; text-align: right; pointer-events: none;
+  background: rgba(21,21,21,.85); padding: 1px 4px; border-radius: 3px; }
+.grid-hover:empty { display: none; }
+.grid-script { position: relative; border: 1px solid #2a2a2a; border-radius: 4px; padding: 30px 8px 6px; margin: 8px 0; }
+.grid-mode { position: absolute; top: 6px; right: 8px; display: inline-flex; }
+.grid-mode .btn { border-radius: 0; padding: 1px 8px; font-size: 0.75rem; }
+.grid-mode .btn:first-child { border-radius: 4px 0 0 4px; }
+.grid-mode .btn:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
+.grid-mode .btn.active, #btn-grid-select.active { background: #264; border-color: #1a3; color: #dfd; }
+.grid-vars { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 0.82rem; }
+.grid-vars th { color: #bbb; font-weight: 500; text-align: left; padding: 2px 4px; }
+.grid-vars td { padding: 2px 4px; }
+.grid-vars td:first-child { font-family: monospace; white-space: nowrap; }
+.grid-vars input { width: 100%; min-width: 0; }
+.grid-sub { font-size: 0.8rem; color: #bbb; margin-top: 10px; border-top: 1px solid #2a2a2a; padding-top: 6px; }
+.grid-detail { border-top: 1px solid #2a2a2a; margin-top: 8px; padding-top: 6px; font-size: 0.82rem; }
+.grid-detail h4 { margin: 0 0 4px; font-size: 0.85rem; font-weight: 600; }
+.grid-run { margin: 8px 0 0; }
+.grid-run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: #bbb; }
+.grid-run-head .tag { padding: 0 6px; border-radius: 3px; background: #222; border: 1px solid #444; font-size: 0.75rem; }
+.grid-run-head .tag.done { border-color: #1a3; color: #8d8; }
+.grid-run-head .tag.stopped, .grid-run-head .tag.error, .grid-run-head .tag.lossy { border-color: #b80; color: #fc6; }
+.grid-steps-wrap { max-height: 14em; overflow: auto; margin-top: 4px; }
+.grid-steps { width: 100%; border-collapse: collapse; font: 11px/1.4 monospace; }
+.grid-steps th { text-align: left; color: #999; font-weight: 500; position: sticky; top: 0; background: #1b1b1b; padding: 1px 6px; }
+.grid-steps td { padding: 1px 6px; border-top: 1px solid #222; }
+.grid-steps tr.own td { color: #9ab; }
+.grid-planned { opacity: 0.5; font-style: italic; }
+.stage-cal { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #2a2a2a; font-size: 0.85rem; color: #bbb; }
+.stage-cal input { width: 7em; }
+.stage-unit { display: inline-flex; margin-left: auto; }
+.stage-unit .btn { border-radius: 0; padding: 1px 8px; font-size: 0.75rem; }
+.stage-unit .btn:first-child { border-radius: 4px 0 0 4px; }
+.stage-unit .btn:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
+.stage-unit .btn.active { background: #264; border-color: #1a3; color: #dfd; }
