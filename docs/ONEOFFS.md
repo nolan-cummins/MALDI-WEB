@@ -328,7 +328,9 @@ Stage tab (default 0.62, one value for all axes, kept in `config.json` as
 2. **Set origin.** Stores the stage's X, Y, Z as cell 0,0. This is a soft
    origin: the stage's own zero is not touched.
 3. **Directions, pitch, columns, rows, Apply grid.** The total width is shown
-   under the grid and the total height on its left.
+   under the grid and the total height on its left. **Reset grid** clears the
+   grid and origin; a file with runs or markers is first kept as
+   `grid_data_<time>.json`.
 4. **Click a cell** for its details; **Move to** (under Apply grid), or a
    double-click on the cell, moves X and Z there.
 5. **Run Script** (Manual) runs the chosen script in the selected cell. The

@@ -164,6 +164,15 @@ def _device_label(obj) -> str:
     return "connected" if obj is not None else "unavailable"
 
 
+def _poll_hz(cfg: dict) -> float:
+    """The hardware poll rate kept in config.json (Recording tab); 100 Hz if unset."""
+    try:
+        v = float(cfg.get("hardware_poll_hz", 100.0))
+    except (TypeError, ValueError):
+        return 100.0
+    return v if math.isfinite(v) and v > 0 else 100.0
+
+
 def _start_all_devices(cfg: dict | None = None):
     """Re-create real camera, pump, stage, and script engine from defaults."""
     global _camera_thread, _pump, _stage, _script_engine, _hardware_poller
@@ -193,7 +202,8 @@ def _start_all_devices(cfg: dict | None = None):
     _pump = None if no_hw else create_pump_controller()
     _stage = None if no_hw else create_stage_controller()
     _script_engine = ScriptEngine(_pump, _stage)
-    _hardware_poller = HardwarePoller(lambda: _pump, lambda: _stage, state, state_lock, _watchdog, lambda: _hardware_logger(), target_hz=100.0)
+    _hardware_poller = HardwarePoller(lambda: _pump, lambda: _stage, state, state_lock, _watchdog,
+                                      lambda: _hardware_logger(), target_hz=_poll_hz(cfg))
     _hardware_poller.start()
     with state_lock:
         state.devices.pumps = _device_label(_pump)
@@ -260,7 +270,14 @@ async def startup():
 
 def _on_device_state(name, new_state, message):
     with state_lock:
-        state.last_error = f"{name}: {new_state.value}: {message}"
+        # A recovery is not an error: it clears that device's error instead of
+        # replacing it with "camera: healthy: Heartbeat restored", which the
+        # page showed as an error banner that never went away.
+        if new_state == DeviceState.HEALTHY:
+            if state.last_error.startswith(f"{name}: "):
+                state.last_error = ""
+        else:
+            state.last_error = f"{name}: {new_state.value}: {message}"
     if _session_logger:
         _session_logger.log_event("watchdog", {"device": name, "state": new_state.value, "message": message})
 
@@ -2210,13 +2227,22 @@ def _write_manifest(session, meta, stats, rows, refused: int = 0, datalogger_sta
 @app.get("/api/record/encoder-info")
 async def record_encoder_info():
     """What the UI offers: valid values plus what this machine can actually do.
-    Offered blind, a preset list is a guess , NVENC may not exist at all."""
+    Offered blind, a preset list is a guess , NVENC may not exist at all.
+
+    On a worker thread: finding ffmpeg launches every ffmpeg.exe on PATH, which
+    took 5-15 s here. Run on the event loop, it froze the whole server on every
+    page load: the state websocket (device chips, frame size) waited behind it."""
+    return await asyncio.to_thread(_encoder_info)
+
+
+def _encoder_info() -> dict:
     import shutil as _sh
     # `ffmpeg: bool(which("ffmpeg"))` claimed the encoder was available while every
     # launch failed with STATUS_DLL_NOT_FOUND, so the UI offered NVENC presets that
     # silently produced no video. Report the binary we actually validated instead,
-    # and fail loudly when nothing on PATH can start.
-    exe = ffmpeg_exe(refresh=True)
+    # and fail loudly when nothing on PATH can start. Validated once per PATH (the
+    # cache in ffmpeg_exe); a failed search is retried on the next page load.
+    exe = ffmpeg_exe() or ffmpeg_exe(refresh=True)
     return {"encoders": ENCODERS, "presets": NVENC_PRESETS, "tunes": NVENC_TUNES,
             "rate_controls": RATE_CONTROLS, "multipass": MULTIPASS,
             "bit_depths": BIT_DEPTHS,
@@ -2707,6 +2733,35 @@ def _grid_can_start(data: dict | None = None) -> None:
 
 
 
+@app.get("/api/hardware/poll")
+async def get_hardware_poll():
+    p = _hardware_poller
+    return {"hz": p.target_hz if p else _poll_hz(_load_config()),
+            "measured_hz": round(p.measured_hz, 1) if p else 0.0,
+            "min": HardwarePoller.MIN_HZ, "max": HardwarePoller.MAX_HZ}
+
+
+@app.post("/api/hardware/poll")
+async def set_hardware_poll(data: dict):
+    """How often pumps and stage are read into data_hardware.csv. Applied at
+    once and kept in config.json."""
+    try:
+        hz = float(data.get("hz"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Hz must be a number")
+    if not (math.isfinite(hz) and HardwarePoller.MIN_HZ <= hz <= HardwarePoller.MAX_HZ):
+        raise HTTPException(400, f"Hz must be {HardwarePoller.MIN_HZ:g} to {HardwarePoller.MAX_HZ:g}")
+    if _hardware_poller is not None:
+        _hardware_poller.set_rate(hz)
+
+    def write():
+        cfg = _load_config()
+        cfg["hardware_poll_hz"] = hz
+        _save_config(cfg)
+    await asyncio.to_thread(write)
+    return await get_hardware_poll()
+
+
 @app.get("/api/stage/calibration")
 async def get_stage_calibration():
     return {"um_per_step": await asyncio.to_thread(_um_per_step)}
@@ -2770,6 +2825,19 @@ async def grid_define(data: dict):
         raw["origin_steps"] = _grid_store.grid["origin_steps"]
     try:
         await asyncio.to_thread(_grid_store.define, raw, bool(data.get("confirm")))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/reset")
+async def grid_reset():
+    """No grid, no origin. A grid_data.json with runs or markers is archived."""
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    await _grid.end_manual_session()
+    try:
+        await asyncio.to_thread(_grid_store.reset)
     except grid.GridError as exc:
         raise _grid_fail(exc)
     return _grid_payload()

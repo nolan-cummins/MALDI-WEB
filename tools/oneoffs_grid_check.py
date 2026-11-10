@@ -419,6 +419,16 @@ async def stop_checks(td: Path, rig, store, runner):
     check("without a stage the run still completes on commanded positions",
           store2.is_done("r0c1") and runner2.error == "", runner2.error)
 
+    # reset
+    kept = store2.reset()
+    on_disk = json.loads((td / "b" / ga.FILE).read_text())
+    check("Reset grid archives a file that holds runs, and leaves no grid",
+          kept and (td / "b" / kept).is_file() and store2.grid is None and on_disk["grid"] is None
+          and on_disk["cells"] == {} and json.loads((td / "b" / kept).read_text())["cells"]["r0c1"]["runs"], kept)
+    store2.define(GRID)
+    check("resetting a grid with no runs archives nothing", store2.reset() is None
+          and len(list((td / "b").glob("grid_data_*.json"))) == 1)
+
 
 async def main():
     with tempfile.TemporaryDirectory() as td:

@@ -355,6 +355,11 @@
               <label for="rec-fps">Target FPS</label>
               <input id="rec-fps" type="number" value="30" min="1" max="120" />
             </div>
+            <div class="rec-row">
+              <label for="rec-hw-hz" title="How often pump pressures and the stage position are logged (data_hardware.csv). Applies at once, kept as the default.">HW poll (Hz)</label>
+              <input id="rec-hw-hz" type="number" min="1" max="1000" step="any" value="100" />
+              <span id="rec-hw-measured" class="subtle" title="Polls actually completed in the last second"></span>
+            </div>
             <label class="rec-check" title="Always FFV1 lossless. This is the science copy.">
               <input type="checkbox" id="rec-save-raw" checked />Save raw (unfiltered)</label>
             <label class="rec-check" title="Burn the histogram ROI rectangle into processed.mkv so the analysis region is visible in the file">
@@ -591,6 +596,7 @@
             </div>
             <div class="grid-row">
               <button id="btn-grid-apply" class="btn btn-sm" title="Generate the grid from these values">Apply grid</button>
+              <button id="btn-grid-reset" class="btn btn-sm" title="No grid, no origin. A file with runs or markers is kept as grid_data_<time>.json.">Reset grid</button>
               <span id="grid-msg" class="msg"></span>
             </div>
             <div class="grid-row">

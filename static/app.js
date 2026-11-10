@@ -5869,7 +5869,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const mk = $("btn-grid-markers");
     mk.textContent = busy && s.job === "markers" ? "Stop" : "Spray markers";
     mk.disabled = busy && s.job !== "markers";
-    for (const id of ["btn-grid-origin", "btn-grid-apply"]) $(id).disabled = busy;
+    for (const id of ["btn-grid-origin", "btn-grid-apply", "btn-grid-reset"]) $(id).disabled = busy;
     gridMoveRow();
     const where = s.cell ? ` · ${s.cell.replace("marker_", "marker ")}` : "";
     setMsg($("grid-status"), s.error ? s.error
@@ -5945,6 +5945,25 @@ $("btn-tracker-save").addEventListener("click", async () => {
     });
   }
 
+  // Recording tab: the hardware poll rate, and what it achieves.
+  async function hwPollInit() {
+    const inp = $("rec-hw-hz"), out = $("rec-hw-measured");
+    if (!inp) return;
+    const show = p => {
+      if (document.activeElement !== inp) inp.value = +p.hz.toFixed(3);
+      out.textContent = p.measured_hz ? `${p.measured_hz} Hz` : "";
+    };
+    const read = async () => { try { show(await api("GET", "/api/hardware/poll")); } catch (e) { /* next tick */ } };
+    inp.addEventListener("change", async () => {
+      try { show(await api("POST", "/api/hardware/poll", { hz: Number(inp.value) })); toast(`Hardware poll: ${inp.value} Hz`, "ok"); }
+      catch (e) { toast(e.message, "err"); read(); }
+    });
+    await read();
+    setInterval(() => {
+      if (document.querySelector('.mini-pane[data-pane="recording"]')?.classList.contains("active")) read();
+    }, 2000);
+  }
+
   async function gridInit() {
     if (!$("grid-box")) return;
     let saved = null;
@@ -5957,6 +5976,18 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
     $("btn-grid-origin").addEventListener("click", () => gridDefine(true));
     $("btn-grid-apply").addEventListener("click", () => gridDefine(false));
+    $("btn-grid-reset").addEventListener("click", async () => {
+      const recorded = gridDef() && (Object.values(gridS.data.cells || {}).some(c => (c.runs || []).length)
+        || Object.keys((gridS.data.markers || {}).corners || {}).length);
+      if (!await askConfirm({ title: "Reset the grid?",
+        body: recorded ? "The current grid_data.json, with its runs, is kept as grid_data_<time>.json."
+          : "The grid and its origin are cleared.", okLabel: "Reset" })) return;
+      try {
+        gridS.sel.clear(); gridS.detail = null; gridS.plan = null;
+        gridApply(await api("POST", "/api/oneoffs/grid/reset"));
+        setMsg($("grid-msg"), "Grid reset", "ok");
+      } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
+    });
     $("btn-grid-run").addEventListener("click", gridRun);
     $("btn-grid-move").addEventListener("click", async () => {
       try { await api("POST", "/api/oneoffs/grid/move", { cell: gridS.detail }); } catch (e) { toast(e.message, "err"); }
@@ -6057,6 +6088,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   lhsInit();
   depoInit();
   gridInit();
+  hwPollInit();
   loadStageCal();
   connect();
   connectTrackers();

@@ -1,4 +1,4 @@
-"""Dedicated 100 Hz hardware polling engine.
+"""Dedicated hardware polling engine (100 Hz unless set in the Recording tab).
 
 Decouples physical device telemetry (Fluigent pressure controller, Arduino stage)
 from the camera frame rate and asyncio event loop.
@@ -44,11 +44,22 @@ class HardwarePoller:
         self._lock = state_lock
         self._watchdog = watchdog
         self._logger_getter = logger_getter
-        self.target_hz = max(1.0, float(target_hz))
-        self.dt = 1.0 / self.target_hz
         self._running = False
         self._thread: threading.Thread | None = None
         self._ticks = 0
+        self.measured_hz = 0.0      # polls actually completed, over the last second
+        self.set_rate(target_hz)
+
+    MIN_HZ, MAX_HZ = 1.0, 1000.0
+
+    def set_rate(self, hz: float) -> float:
+        """Change the rate, live. Rows are only as fresh as the devices: the
+        stage reports at its own firmware rate, a pump read can take longer
+        than a fast tick (measured_hz then shows what was achieved)."""
+        self.target_hz = min(self.MAX_HZ, max(self.MIN_HZ, float(hz)))
+        self.dt = 1.0 / self.target_hz
+        self._reanchor = True
+        return self.target_hz
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():
@@ -66,9 +77,18 @@ class HardwarePoller:
     def _poll_loop(self):
         start_time = time.perf_counter()
         tick = 0
+        rate_t0, rate_n = start_time, 0
         while self._running:
+            if self._reanchor:                   # a new rate: a new schedule
+                self._reanchor = False
+                start_time, tick = time.perf_counter(), 0
             tick += 1
             self._ticks = tick
+            rate_n += 1
+            now = time.perf_counter()
+            if now - rate_t0 >= 1.0:
+                self.measured_hz = rate_n / (now - rate_t0)
+                rate_t0, rate_n = now, 0
             try:
                 self._poll_once()
             except Exception as e:

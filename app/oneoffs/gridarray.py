@@ -379,6 +379,21 @@ class GridStore:
         self.save()
         return grid
 
+    def reset(self) -> str | None:
+        """Start over with no grid. A file holding runs or markers is kept as
+        grid_data_<stamp>.json first; returns that name, or None."""
+        if self.folder is None:
+            raise GridError("Choose the recording Folder first")
+        kept = None
+        target = self.folder / FILE
+        recorded = self.used() or self.data["auto_runs"] or self.data["markers"]["corners"]
+        if recorded and target.is_file():
+            kept = f"grid_data_{_stamp()}.json"
+            os.replace(target, self.folder / kept)
+        self.data = _blank()
+        self.save()
+        return kept
+
     def cell(self, row: int, col: int) -> dict:
         grid = self.grid
         u, v = cell_um(grid, row, col)

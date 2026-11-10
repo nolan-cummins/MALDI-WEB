@@ -67,6 +67,7 @@ doable via REST.
 | [docs/ONEOFFS.md](docs/ONEOFFS.md) | One-off programs: Spontaneous Characterization, On-Demand Deposition, Array-wise (hybrid) |
 | [docs/TESTING.md](docs/TESTING.md) | Running the check suites |
 | [docs/VENDORING.md](docs/VENDORING.md) | Vendored third-party code |
+| [firmware/README.md](firmware/README.md) | Stage Arduino sketch, telemetry rate, uploading |
 
 ## Tests
 
