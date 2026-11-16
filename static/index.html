@@ -67,6 +67,10 @@
     <path d="M15.5 4.5 19.5 8.5 8.5 19.5H4.5V15.5zM13 7l4 4" fill="none" stroke="currentColor"
           stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   </symbol>
+  <symbol id="icon-ruler" viewBox="0 0 24 24">
+    <path d="M3 15.5 15.5 3 21 8.5 8.5 21zM7 11.5l2 2M10 8.5l2 2M13 5.5l2 2" fill="none"
+          stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
   <symbol id="icon-fullscreen" viewBox="0 0 24 24">
     <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none"
           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -133,6 +137,10 @@
                 <option value="2">2x</option>
                 <option value="4">4x</option>
               </select>
+              <button id="btn-measure" class="btn-icon" title="Measure: click two points · hold Alt to snap to 0/45/90° · right-click a line to delete · Esc to exit"
+                      aria-label="Measure distance" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ruler"/></svg>
+              </button>
               <button id="btn-cam-fullscreen" class="btn-icon" title="Fullscreen" aria-label="Fullscreen">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-fullscreen"/></svg>
               </button>
@@ -205,7 +213,7 @@
                  and written into every recording's manifest.json. -->
             <div class="mag-row">
               <label for="cam-mag">Magnification</label>
-              <select id="cam-mag"><option>20x</option><option>10x</option><option>4x</option></select>
+              <select id="cam-mag"><option>40x</option><option>20x</option><option>10x</option><option>4x</option></select>
               <span id="cam-mag-scale" class="mag-scale" title="Calibration for this magnification"></span>
               <input id="cam-mag-input" class="mag-input" type="number" step="any" min="0"
                      placeholder="µm/px" hidden>

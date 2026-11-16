@@ -609,6 +609,7 @@ function scheduleCameraInfoRefresh() {
     const el = $("cam-mag-scale");
     el.textContent = v == null ? "not calibrated" : `${+v.toPrecision(6)} µm/px`;
     el.classList.toggle("unset", v == null);
+    try { redrawCanvas(); } catch (e) {}  // ruler labels use this calibration
   }
   async function loadOptics() {
     try { optics = await api("GET", "/api/optics"); renderOptics(); } catch (e) {}
@@ -2498,6 +2499,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // drawMode is the single interaction state (null = idle). Transitions are
   // validated so a draw cannot silently become a pan or a drag.
   let drawMode = null, gatePts = [], roiDrag = null;
+  // Ruler: finished lines persist (right-click one to delete). Points are in
+  // FRAME pixels, so lines stay put under zoom/pan. measurePending = first click.
+  let measurements = [], measurePending = null;
   // Ctrl is a MODIFIER here, never a keypress action: keydown auto-repeat would
   // otherwise flip the override on and off while the operator holds it.
   let panOverrideHeld = false;
@@ -2919,6 +2923,50 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const [x1, y1] = roiDrag.start, [x2, y2] = roiDrag.cur;
       ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
     }
+    if (frameKnown()) {
+      const lines = measurements.slice();
+      // The line being placed follows the mouse until its second click.
+      if (drawMode === ISTATE.MEASURE && measurePending)
+        lines.push([measurePending, measureEnd(measurePending, canvasToFrame(...lastMouse))]);
+      lines.forEach(pts => drawMeasure(ctx, pts, drawPoint));
+    }
+  }
+  function drawMeasure(ctx, pts, drawPoint) {
+      const [a, b] = pts.map(p => drawPoint(p[0], p[1]));
+      ctx.save();
+      ctx.strokeStyle = "#fc6"; ctx.fillStyle = "#fc6"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      for (const p of [a, b]) { ctx.beginPath(); ctx.arc(p[0], p[1], 3, 0, 2 * Math.PI); ctx.fill(); }
+      const label = measureLabel(pts[0], pts[1]);
+      ctx.font = "13px monospace"; ctx.textAlign = "center";
+      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2 - 10;
+      const w = ctx.measureText(label).width + 8;
+      ctx.fillStyle = "rgba(0,0,0,.7)"; ctx.fillRect(mx - w / 2, my - 13, w, 18);
+      ctx.fillStyle = "#fc6"; ctx.fillText(label, mx, my);
+      ctx.restore();
+  }
+  // Alt held (Shift is the Z− jog): snap the second point to the nearest 0/45/90° direction from the first.
+  let measureSnap = false;
+  function measureEnd(a, b) {
+    if (!measureSnap) return b;
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const s = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    const len = dx * Math.cos(s) + dy * Math.sin(s);
+    return [a[0] + len * Math.cos(s), a[1] + len * Math.sin(s)];
+  }
+  for (const ev of ["keydown", "keyup"]) window.addEventListener(ev, e => {
+    if (e.key !== "Alt") return;
+    measureSnap = ev === "keydown";
+    if (drawMode !== ISTATE.MEASURE) return;
+    e.preventDefault();  // keep Alt from focusing the browser menu bar
+    if (measurePending) redrawCanvas();
+  });
+  // Distance in frame px, converted with the selected magnification's µm/px.
+  function measureLabel(p, q) {
+    const px = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    const k = optics && optics.um_per_px[optics.magnification];
+    return k > 0 ? `${(px * k).toFixed(2)} µm  (${px.toFixed(1)} px)`
+                 : `${px.toFixed(1)} px · ${optics ? optics.magnification + " " : ""}not calibrated`;
   }
   canvas.addEventListener("mousedown", async e => {
     const [x, y] = canvasPos(e);
@@ -2931,6 +2979,19 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const g = hitGate(x, y);
       if (g) { openTracker(g.t.name); return; }
       startPan(e);
+      return;
+    }
+    if (drawMode === ISTATE.MEASURE) {
+      if (e.button !== 0) return;  // right-click is delete, not a point
+      if (!(await ensureFrameDims())) { toast("No frame size from the server yet", "err"); return; }
+      const p = canvasToFrame(x, y);
+      if (!measurePending) measurePending = p;
+      else {
+        measureSnap = e.altKey;
+        measurements.push([measurePending, measureEnd(measurePending, p)]);
+        measurePending = null;
+      }
+      redrawCanvas();
       return;
     }
     if (drawMode === ISTATE.GATE_DRAW) {
@@ -2994,6 +3055,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   });
   canvas.addEventListener("mousemove", e => {
     lastMouse = canvasPos(e);
+    measureSnap = e.altKey;
     if (drawMode === ISTATE.ROI_DRAW && roiDrag) roiDrag.cur = lastMouse;
     if (panDrag) { doPan(e); return; }
     if (drawMode) redrawCanvas();
@@ -3027,9 +3089,33 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // of creating a line gate.
     drawMode = null; gatePts = []; roiDrag = null; gateEditName = null;
     pendingArray = null;
+    measurePending = null;
+    $("btn-measure").setAttribute("aria-pressed", "false");
     canvas.style.cursor = "default";
     redrawCanvas();
   }
+
+  $("btn-measure").addEventListener("click", () => {
+    if (drawMode === ISTATE.MEASURE) { exitDrawMode(); return; }
+    if (!setInteractionState(ISTATE.MEASURE)) { toast("Finish the current drawing first (Esc)", "err"); return; }
+    $("btn-measure").setAttribute("aria-pressed", "true");
+    canvas.style.cursor = "crosshair";
+    $("stream-container").focus();
+  });
+  // Right-click on a measurement line deletes it (any mode).
+  canvas.addEventListener("contextmenu", e => {
+    if (!measurements.length || !frameKnown()) return;
+    const [x, y] = canvasPos(e);
+    const [ix, iy] = viewportToImage(x, y);
+    const d = streamDims(), { W, H } = viewSize();
+    const sx = W / d.w, sy = H / d.h;
+    const i = measurements.findIndex(([a, b]) =>
+      distToSeg(ix, iy, a[0] * sx, a[1] * sy, b[0] * sx, b[1] * sy) < 8 / zoom);
+    if (i < 0) return;
+    e.preventDefault();
+    measurements.splice(i, 1);
+    redrawCanvas();
+  });
 
   function beginGateDraw(editName) {
     if (!setInteractionState(ISTATE.GATE_DRAW)) return;
