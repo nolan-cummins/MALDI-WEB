@@ -10,6 +10,26 @@ from .state import bus, state, state_lock
 def _p(kind, **kw):
     return {"type": kind, **kw}
 
+# Stage distances are steps unless "unit": "um" (converted with the Stage
+# tab's µm / step, read when the command runs).
+_UNIT = {"type": "choice", "choices": ["steps", "um"], "default": "steps"}
+_UPS = [0.62]                   # main.py sets the saved calibration: set_um_per_step
+
+
+def set_um_per_step(v: float) -> None:
+    _UPS[0] = float(v)
+
+
+def um_per_step() -> float:
+    return _UPS[0]
+
+
+def move_steps(value: dict) -> float:
+    """A validated move's distance in stage steps."""
+    d = float(value["distance"])
+    return d / um_per_step() if value.get("unit") == "um" else d
+
+
 COMMANDS: dict[str, dict] = {
     "set_pressure": {"summary": "Set a pump channel's desired pressure", "params": {
         "channel": _p("integer", minimum=1, required=True),
@@ -37,16 +57,16 @@ COMMANDS: dict[str, dict] = {
         "example": {"loop": {"count": 3, "commands": [{"wait": 100}]}}},
     "move_abs": {"summary": "Move a stage axis to an absolute position", "params": {
         "axis": _p("choice", choices=["x", "y", "z"], required=True),
-        "distance": _p("number", required=True)},
+        "distance": _p("number", required=True), "unit": _UNIT},
         "example": {"move_abs": {"axis": "z", "distance": 0}}},
     "move_rel": {"summary": "Move a stage axis by a relative distance", "params": {
         "axis": _p("choice", choices=["x", "y", "z"], required=True),
-        "distance": _p("number", required=True)},
+        "distance": _p("number", required=True), "unit": _UNIT},
         "example": {"move_rel": {"axis": "z", "distance": 55}}},
-    "move_wait": {"summary": "Move absolutely and wait 150 ms", "params": {
+    "move_wait": {"summary": "Move absolutely and wait until the stage reports it is there", "params": {
         "axis": _p("choice", choices=["x", "y", "z"], required=True),
-        "distance": _p("number", required=True)},
-        "example": {"move_wait": {"axis": "z", "distance": 100}}},
+        "distance": _p("number", required=True), "unit": _UNIT},
+        "example": {"move_wait": {"axis": "z", "distance": 500, "unit": "um"}}},
     "set_stage": {"summary": "Set stage motion settings", "params": {
         "axis": _p("choice", choices=["x", "y", "z"], required=True),
         "speed": _p("number", minimum=1), "accel": _p("number", minimum=1),
@@ -59,7 +79,7 @@ COMMANDS: dict[str, dict] = {
 for _axis in ("x", "y", "z"):
     COMMANDS[f"move_{_axis}"] = {
         "summary": f"Move stage {_axis.upper()} by a relative distance",
-        "params": {"distance": _p("number", required=True)},
+        "params": {"distance": _p("number", required=True), "unit": _UNIT},
         "example": {f"move_{_axis}": 10}}
 
 
@@ -85,6 +105,7 @@ def _is_number(value):
 # is a template: it is saved and listed, but only runs once every variable has
 # a value (bind_vars). Array-wise automatic mode is what supplies them.
 _VAR_RE = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*$")
+NPV = "non_programmable_variables"
 
 
 def is_var(value) -> bool:
@@ -105,6 +126,35 @@ def script_vars(script) -> list[str]:
     return names
 
 
+_BARE = {"wait": "ms", "pred_wait": "ms", "move_x": "distance", "move_y": "distance", "move_z": "distance"}
+_UNIT_OF = {"pressure": "mBar", "ms": "ms", "speed": "steps/s", "accel": "steps/s²", "stepsize": "steps"}
+
+
+def var_units(script) -> dict[str, str]:
+    """What each variable stands for: "int" (a channel or a count), "steps" or
+    "um" (a stage distance), "mBar", "ms", ... First use wins."""
+    out: dict[str, str] = {}
+    for cmd in strip_npv(script):
+        name, raw = next(iter(cmd.items()))
+        if name in _BARE and not isinstance(raw, dict): raw = {_BARE[name]: raw}
+        params = COMMANDS.get(name, {}).get("params", {})
+        for key, spec in params.items():
+            v = raw.get(key) if isinstance(raw, dict) else None
+            if spec.get("type") == "commands" and isinstance(v, list):
+                for k, u in var_units(v).items(): out.setdefault(k, u)
+            elif is_var(v):
+                unit = ("int" if spec.get("type") == "integer"
+                        else "um" if key == "distance" and raw.get("unit") == "um"
+                        else "steps" if key == "distance" else _UNIT_OF.get(key, ""))
+                out.setdefault(v[1:], unit)
+    return out
+
+
+def int_vars(script) -> set[str]:
+    """Variables used where a whole number goes (a channel, a loop count)."""
+    return {k for k, u in var_units(script).items() if u == "int"}
+
+
 def bind_vars(script, values: dict):
     """A copy of `script` with every variable replaced by its number, then
     validated like any other script (so a bound pressure below 0 is refused)."""
@@ -123,7 +173,7 @@ def _coerce(spec, value, path, allow_vars=False):
     kind = spec.get("type", "number")
     if kind == "commands":
         if not isinstance(value, list): raise CommandError(f"{path} must be an array")
-        validate_script(value, allow_vars)
+        validate_script(value, allow_vars, top=False)
         return value
     if is_var(value):
         if kind not in ("integer", "number"): raise CommandError(f"{path} cannot be a variable")
@@ -167,9 +217,47 @@ def validate_command(command, allow_vars=False):
     return name, value
 
 
-def validate_script(script, allow_vars=False):
+def _check_npv(raw, allow_vars=False) -> dict:
+    if not isinstance(raw, dict): raise CommandError(f"{NPV} must be an object of name: value")
+    for name, value in raw.items():
+        if not _VAR_RE.match("$" + str(name)): raise CommandError(f"{NPV}: bad name {name!r}")
+        if is_var(value):
+            if not allow_vars: raise CommandError(f"Variable {value[1:]} has no value")
+        elif not (_is_number(value) or isinstance(value, str)):
+            raise CommandError(f"{NPV}.{name} must be a number, text or a variable")
+    return raw
+
+
+def script_npv(script) -> dict:
+    """The non-programmable variables: values the operator sets on the rig by
+    hand, declared as a top-level {"non_programmable_variables": {...}} entry.
+    Nothing is executed for them; they are recorded with every run. One whose
+    value is a variable ({"voltage": "$voltage"}) is left out: it is an ordinary
+    variable, given a value per run like the rest, so it is recorded in vars."""
+    out: dict = {}
+    for cmd in script if isinstance(script, list) else []:
+        if isinstance(cmd, dict) and NPV in cmd:
+            out.update({k: v for k, v in cmd[NPV].items() if not is_var(v)})
+    return out
+
+
+def strip_npv(script) -> list:
+    """The script without its non-programmable entries: what actually runs."""
+    return [c for c in script if not (isinstance(c, dict) and NPV in c)]
+
+
+def validate_script(script, allow_vars=False, top=True):
     if not isinstance(script, list): raise CommandError("Script must be a JSON array of commands")
-    for command in script: validate_command(command, allow_vars)
+    for command in script:
+        if isinstance(command, dict) and NPV in command:
+            if not top: raise CommandError(f"{NPV} belongs at the top level, not inside a loop")
+            if len(command) != 1: raise CommandError("Each command must be an object with exactly one key")
+            _check_npv(command[NPV], allow_vars)
+        else:
+            validate_command(command, allow_vars)
+    if top:
+        clash = set(script_npv(script)) & set(script_vars(strip_npv(script)))
+        if clash: raise CommandError(f"{', '.join(sorted(clash))} is both a variable and non-programmable")
     return script
 
 
@@ -220,21 +308,21 @@ def execute_hardware_command(command, pumps=None, stage=None):
     elif name == "zero_pressure":
         return execute_hardware_command({"set_pressure": {"channel": value["channel"], "pressure": 0}}, pumps, stage)
     elif name in ("move_abs", "move_wait"):
-        axis, distance = value["axis"], float(value["distance"])
+        axis, distance = value["axis"], move_steps(value)
         with state_lock:
             setattr(state, f"stage_desired_{axis}", distance)
         sent = stage is not None
         if sent: stage.move_abs(axis, distance)
         _emit_command(name, value, sent, "" if sent else "stage hardware unavailable; desired state only")
     elif name == "move_rel":
-        axis, distance = value["axis"], float(value["distance"])
+        axis, distance = value["axis"], move_steps(value)
         with state_lock:
             setattr(state, f"stage_desired_{axis}", getattr(state, f"stage_desired_{axis}") + distance)
         sent = stage is not None
         if sent: stage.move_rel(axis, distance)
         _emit_command(name, value, sent, "" if sent else "stage hardware unavailable; desired state only")
     elif name.startswith("move_"):
-        axis, distance = name.removeprefix("move_"), float(value["distance"])
+        axis, distance = name.removeprefix("move_"), move_steps(value)
         with state_lock:
             setattr(state, f"stage_desired_{axis}", getattr(state, f"stage_desired_{axis}") + distance)
         sent = stage is not None

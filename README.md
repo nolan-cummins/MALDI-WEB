@@ -39,7 +39,7 @@ nothing, the server is the reason, not your code.
 
 - **Control** — camera stream with FPS/REC overlay and device status chips,
   plus the panes below.
-- **Camera** — exposure, gain, size. **Magnification** (20x, 10x, 4x) selects
+- **Camera** — exposure, gain, size. **Magnification** (40x, 20x, 10x, 4x) selects
   the objective; the pencil edits that objective's µm/px. Both are system
   settings, saved under `optics` in the root `config.json`, and each
   recording's `manifest.json` records the `magnification` and `um_per_px` in

@@ -49,6 +49,50 @@ with no quotes.
 - A variable can stand for any number, including a channel or a loop count,
   but not for a choice such as an axis.
 
+### Stage distances in µm
+
+Every move (`move_abs`, `move_rel`, `move_wait`, `move_x/y/z`) takes its
+distance in stage steps, or in microns with `"unit": "um"`:
+
+```
+{"move_rel": {"axis": "y", "distance": -250, "unit": "um"}}
+{"move_x": {"distance": 500, "unit": "um"}}
+```
+
+Microns become steps through the Stage tab's **µm / step**, at the moment the
+command runs. A variable used as a µm distance is in µm too, so Array-wise
+ranges (Ramp or LHS) are given in µm; the tables show each variable's unit.
+LHS rounds variables that are step distances, counts or channels.
+
+`move_wait` moves, then waits until the stage reports the axis on the target
+(within half a step, twice in a row). If it is not there within 3x the travel
+time at the axis speed plus 5 s, the script fails there. Without a stage there
+is nothing to wait for.
+
+### Non-programmable variables
+
+Something you set on the rig by hand (the oil, the temperature, the slide)
+that the program cannot change, but that should be recorded with the data. A
+script declares them as one top-level entry:
+
+```
+[
+  {"non_programmable_variables": {"oil": "hexadecane", "temp_C": 22}},
+  {"set_pressure": {"channel": 2, "pressure": P}},
+  {"wait": 500}
+]
+```
+
+- Values are numbers or text. Nothing is executed for them, so the script runs
+  anywhere as before; they only make it a template if it also has variables.
+- Top level only, not inside a `loop`, and a name cannot also be a variable.
+- Array-wise saves them in every cell's `vars`, the run's
+  `non_programmable_variables`, and each split clip's `clip.json`, next to the
+  programmed variables. To change one, edit the script.
+- Or make the value a variable, `{"voltage": voltage}`, to fill it in from the
+  Array-wise table instead of editing the script. It then behaves like any other
+  variable (Ramp or LHS can set it) and is saved in each cell's `vars`.
+
 ## Mini console
 
 The button in the lower right opens a compact console that stays over the

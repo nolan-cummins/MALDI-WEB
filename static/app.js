@@ -609,6 +609,7 @@ function scheduleCameraInfoRefresh() {
     const el = $("cam-mag-scale");
     el.textContent = v == null ? "not calibrated" : `${+v.toPrecision(6)} µm/px`;
     el.classList.toggle("unset", v == null);
+    try { redrawCanvas(); } catch (e) {}  // ruler labels use this calibration
   }
   async function loadOptics() {
     try { optics = await api("GET", "/api/optics"); renderOptics(); } catch (e) {}
@@ -1222,7 +1223,7 @@ function scheduleCameraInfoRefresh() {
       for (const name of Object.keys(cmd)) {
         const idx = text.indexOf(`"${name}"`, searchFrom);
         if (idx >= 0) searchFrom = idx + 1;
-        if (commandCatalog.some(c => c.name === name)) continue;
+        if (name === "non_programmable_variables" || commandCatalog.some(c => c.name === name)) continue;
         const hint = suggestCommand(name);
         notes.push({
           message: `Unknown command "${name}"` + (hint ? `. Did you mean "${hint}"?` : ""),
@@ -2498,6 +2499,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // drawMode is the single interaction state (null = idle). Transitions are
   // validated so a draw cannot silently become a pan or a drag.
   let drawMode = null, gatePts = [], roiDrag = null;
+  // Ruler: finished lines persist (right-click one to delete). Points are in
+  // FRAME pixels, so lines stay put under zoom/pan. measurePending = first click.
+  let measurements = [], measurePending = null;
   // Ctrl is a MODIFIER here, never a keypress action: keydown auto-repeat would
   // otherwise flip the override on and off while the operator holds it.
   let panOverrideHeld = false;
@@ -2919,6 +2923,50 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const [x1, y1] = roiDrag.start, [x2, y2] = roiDrag.cur;
       ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
     }
+    if (frameKnown()) {
+      const lines = measurements.slice();
+      // The line being placed follows the mouse until its second click.
+      if (drawMode === ISTATE.MEASURE && measurePending)
+        lines.push([measurePending, measureEnd(measurePending, canvasToFrame(...lastMouse))]);
+      lines.forEach(pts => drawMeasure(ctx, pts, drawPoint));
+    }
+  }
+  function drawMeasure(ctx, pts, drawPoint) {
+      const [a, b] = pts.map(p => drawPoint(p[0], p[1]));
+      ctx.save();
+      ctx.strokeStyle = "#fc6"; ctx.fillStyle = "#fc6"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      for (const p of [a, b]) { ctx.beginPath(); ctx.arc(p[0], p[1], 3, 0, 2 * Math.PI); ctx.fill(); }
+      const label = measureLabel(pts[0], pts[1]);
+      ctx.font = "13px monospace"; ctx.textAlign = "center";
+      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2 - 10;
+      const w = ctx.measureText(label).width + 8;
+      ctx.fillStyle = "rgba(0,0,0,.7)"; ctx.fillRect(mx - w / 2, my - 13, w, 18);
+      ctx.fillStyle = "#fc6"; ctx.fillText(label, mx, my);
+      ctx.restore();
+  }
+  // Alt held (Shift is the Z− jog): snap the second point to the nearest 0/45/90° direction from the first.
+  let measureSnap = false;
+  function measureEnd(a, b) {
+    if (!measureSnap) return b;
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const s = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    const len = dx * Math.cos(s) + dy * Math.sin(s);
+    return [a[0] + len * Math.cos(s), a[1] + len * Math.sin(s)];
+  }
+  for (const ev of ["keydown", "keyup"]) window.addEventListener(ev, e => {
+    if (e.key !== "Alt") return;
+    measureSnap = ev === "keydown";
+    if (drawMode !== ISTATE.MEASURE) return;
+    e.preventDefault();  // keep Alt from focusing the browser menu bar
+    if (measurePending) redrawCanvas();
+  });
+  // Distance in frame px, converted with the selected magnification's µm/px.
+  function measureLabel(p, q) {
+    const px = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    const k = optics && optics.um_per_px[optics.magnification];
+    return k > 0 ? `${(px * k).toFixed(2)} µm  (${px.toFixed(1)} px)`
+                 : `${px.toFixed(1)} px · ${optics ? optics.magnification + " " : ""}not calibrated`;
   }
   canvas.addEventListener("mousedown", async e => {
     const [x, y] = canvasPos(e);
@@ -2931,6 +2979,19 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const g = hitGate(x, y);
       if (g) { openTracker(g.t.name); return; }
       startPan(e);
+      return;
+    }
+    if (drawMode === ISTATE.MEASURE) {
+      if (e.button !== 0) return;  // right-click is delete, not a point
+      if (!(await ensureFrameDims())) { toast("No frame size from the server yet", "err"); return; }
+      const p = canvasToFrame(x, y);
+      if (!measurePending) measurePending = p;
+      else {
+        measureSnap = e.altKey;
+        measurements.push([measurePending, measureEnd(measurePending, p)]);
+        measurePending = null;
+      }
+      redrawCanvas();
       return;
     }
     if (drawMode === ISTATE.GATE_DRAW) {
@@ -2994,6 +3055,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
   });
   canvas.addEventListener("mousemove", e => {
     lastMouse = canvasPos(e);
+    measureSnap = e.altKey;
     if (drawMode === ISTATE.ROI_DRAW && roiDrag) roiDrag.cur = lastMouse;
     if (panDrag) { doPan(e); return; }
     if (drawMode) redrawCanvas();
@@ -3027,9 +3089,33 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // of creating a line gate.
     drawMode = null; gatePts = []; roiDrag = null; gateEditName = null;
     pendingArray = null;
+    measurePending = null;
+    $("btn-measure").setAttribute("aria-pressed", "false");
     canvas.style.cursor = "default";
     redrawCanvas();
   }
+
+  $("btn-measure").addEventListener("click", () => {
+    if (drawMode === ISTATE.MEASURE) { exitDrawMode(); return; }
+    if (!setInteractionState(ISTATE.MEASURE)) { toast("Finish the current drawing first (Esc)", "err"); return; }
+    $("btn-measure").setAttribute("aria-pressed", "true");
+    canvas.style.cursor = "crosshair";
+    $("stream-container").focus();
+  });
+  // Right-click on a measurement line deletes it (any mode).
+  canvas.addEventListener("contextmenu", e => {
+    if (!measurements.length || !frameKnown()) return;
+    const [x, y] = canvasPos(e);
+    const [ix, iy] = viewportToImage(x, y);
+    const d = streamDims(), { W, H } = viewSize();
+    const sx = W / d.w, sy = H / d.h;
+    const i = measurements.findIndex(([a, b]) =>
+      distToSeg(ix, iy, a[0] * sx, a[1] * sy, b[0] * sx, b[1] * sy) < 8 / zoom);
+    if (i < 0) return;
+    e.preventDefault();
+    measurements.splice(i, 1);
+    redrawCanvas();
+  });
 
   function beginGateDraw(editName) {
     if (!setInteractionState(ISTATE.GATE_DRAW)) return;
@@ -5338,14 +5424,15 @@ $("btn-tracker-save").addEventListener("click", async () => {
   var gridReady = false;   // var: the script Save handler may call in before init
   const GRID_KEY = "maldi.grid";
   const GRID_FORM = { dir_x: "grid-dir-x", dir_z: "grid-dir-z", pitch_x_um: "grid-pitch-x",
-    pitch_z_um: "grid-pitch-z", cols: "grid-cols", rows: "grid-rows" };
+    pitch_z_um: "grid-pitch-z", cols: "grid-cols", rows: "grid-rows",
+    gap_left_um: "grid-gap-left", gap_right_um: "grid-gap-right" };
   const GRID_WAITS = { settle: "grid-w-settle", cell: "grid-w-cell", row: "grid-w-row", col: "grid-w-col" };
   const GRID_MARKERS = { offset_um: "grid-m-offset", length_um: "grid-m-length", channel: "grid-m-channel",
     pressure: "grid-m-pressure", y_um: "grid-m-y" };
   const GRID_Y = "Y (µm)";       // the vars-table row that is the slide distance, not a script variable
   const gridS = { data: null, rev: -1, ups: 0.62, status: null, mode: "manual", sel: new Set(),
     detail: null, selecting: false, scripts: [], ramps: {}, hover: null, plan: null, layout: null,
-    drag: null, folder: null };
+    drag: null, folder: null, design: "ramp", lhsVars: {}, lhs: null };
 
   const gridDef = () => gridS.data && gridS.data.grid;
   const gridKey = (r, c) => `r${r}c${c}`;
@@ -5354,6 +5441,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
   const gridNum = id => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
   const gridUm = v => Math.abs(v) >= 1000 ? `${+(v / 1000).toFixed(3)} mm` : `${+v.toFixed(1)} µm`;
   const gridScriptVars = () => (gridS.scripts.find(s => s.name === $("grid-script-sel").value) || {}).vars || [];
+  // Non-programmable: set by hand on the rig, declared in the script, recorded with every cell.
+  const gridScriptNpv = () => (gridS.scripts.find(s => s.name === $("grid-script-sel").value) || {}).npv || {};
+  const gridFmt = v => typeof v === "number" ? +v.toFixed(4) : v;
+  // A variable's name with what it stands for: "D (µm)", "N", "P (mBar)".
+  function gridLabel(name) {
+    const u = ((gridS.scripts.find(s => s.name === $("grid-script-sel").value) || {}).units || {})[name];
+    return u && u !== "int" ? `${name} (${u === "um" ? "µm" : u})` : name;
+  }
 
   function gridPersist() {
     const pick = map => Object.fromEntries(Object.entries(map).map(([k, id]) => [k, $(id).value]));
@@ -5362,7 +5457,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
         mode: gridS.mode, script: $("grid-script-sel").value, ramps: gridS.ramps,
         waits: pick(GRID_WAITS), markers: pick(GRID_MARKERS), form: pick(GRID_FORM),
         order: $("grid-order").value, serp: $("grid-serp").checked,
-        speed: $("grid-speed").value, accel: $("grid-accel").value, split: $("grid-split").checked }));
+        speed: $("grid-speed").value, accel: $("grid-accel").value, split: $("grid-split").checked,
+        design: gridS.design, lhsVars: gridS.lhsVars, reps: $("grid-lhs-reps").value, seed: $("grid-lhs-seed").value }));
     } catch (e) { /* per-viewer convenience only */ }
   }
 
@@ -5376,6 +5472,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("grid-split").checked = !!saved.split;
     gridS.ramps = saved.ramps || {};
     gridS.mode = saved.mode === "auto" ? "auto" : "manual";
+    gridS.design = saved.design === "lhs" ? "lhs" : "ramp";
+    gridS.lhsVars = saved.lhsVars || {};
+    $("grid-lhs-reps").value = saved.reps || 1; $("grid-lhs-seed").value = saved.seed || "";
     $("grid-script-sel").dataset.want = saved.script || "";
   }
 
@@ -5395,7 +5494,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     gridS.folder = payload.folder;
     const g = gridDef();
     if (g) {
-      for (const [k, id] of Object.entries(GRID_FORM)) $(id).value = g[k];
+      for (const [k, id] of Object.entries(GRID_FORM)) $(id).value = g[k] ?? "";
       const o = g.origin_steps;
       $("grid-origin").textContent = `X ${+o.x.toFixed(0)} · Y ${+o.y.toFixed(0)} · Z ${+o.z.toFixed(0)} steps`;
     } else $("grid-origin").textContent = "no origin";
@@ -5416,7 +5515,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   async function gridDefine(origin) {
     const g = {};
-    for (const [k, id] of Object.entries(GRID_FORM)) g[k] = Number($(id).value);
+    for (const [k, id] of Object.entries(GRID_FORM)) g[k] = k.startsWith("gap_") ? gridNum(id) : Number($(id).value);
     try {
       const r = await gridAsk(confirm => api("POST", "/api/oneoffs/grid/define",
         { grid: g, origin: origin ? "here" : undefined, confirm }), "Start a new grid?");
@@ -5628,7 +5727,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const ramp = gridS.ramps[name] = gridS.ramps[name] || { base: 0, d_col: 0, d_row: 0 };
       const tr = document.createElement("tr");
       const th = document.createElement("td");
-      th.textContent = name;
+      th.textContent = gridLabel(name);
       if (name === GRID_Y) th.title = "Slide distance, from the origin's Y. Negative is closer.";
       tr.appendChild(th);
       for (const k of ["base", "d_col", "d_row"]) {
@@ -5643,6 +5742,88 @@ $("btn-tracker-save").addEventListener("click", async () => {
       }
       body.appendChild(tr);
     }
+    gridNpvRows(body, 3);
+    gridRenderLhs();
+  }
+
+  // The script's non-programmable values, read-only: they are changed in the script.
+  function gridNpvRows(body, span) {
+    for (const [name, v] of Object.entries(gridScriptNpv())) {
+      const tr = document.createElement("tr");
+      tr.className = "npv";
+      tr.title = "Non-programmable: set by hand on the rig. Recorded with every cell; change it in the script.";
+      const a = document.createElement("td"), b = document.createElement("td");
+      a.textContent = name; b.colSpan = span; b.textContent = `${v} (set by hand)`;
+      tr.append(a, b); body.appendChild(tr);
+    }
+  }
+
+  // LHS: per variable, vary it over Min..Max or hold it at Min.
+  function gridRenderLhs() {
+    const body = $("grid-lhs-vars");
+    body.textContent = "";
+    for (const name of [...gridScriptVars(), GRID_Y]) {
+      const q = gridS.lhsVars[name] = gridS.lhsVars[name] || { vary: false, min: 0, max: 0 };
+      const tr = document.createElement("tr"), th = document.createElement("td");
+      th.textContent = gridLabel(name);
+      tr.appendChild(th);
+      const box = document.createElement("input");
+      box.type = "checkbox"; box.checked = !!q.vary; box.setAttribute("aria-label", `vary ${name}`);
+      const cells = [box];
+      for (const k of ["min", "max"]) {
+        const inp = document.createElement("input");
+        inp.type = "number"; inp.step = "any"; inp.value = q[k]; inp.disabled = k === "max" && !q.vary;
+        inp.setAttribute("aria-label", `${name} ${k}`);
+        inp.addEventListener("input", () => { q[k] = Number(inp.value) || 0; gridLhsChanged(); });
+        cells.push(inp);
+      }
+      box.addEventListener("change", () => { q.vary = box.checked; cells[2].disabled = !q.vary; gridLhsChanged(); });
+      for (const el of cells) { const td = document.createElement("td"); td.appendChild(el); tr.appendChild(td); }
+      body.appendChild(tr);
+    }
+    gridNpvRows(body, 3);
+    gridLhsMsg();
+  }
+
+  function gridLhsChanged() { gridS.plan = null; gridPersist(); gridLhsMsg(); gridRenderDetail(); }
+
+  function gridLhsRequest() {
+    const pick = name => gridS.lhsVars[name] || { vary: false, min: 0, max: 0 };
+    return { vars: Object.fromEntries(gridScriptVars().map(n => [n, pick(n)])), y_um: pick(GRID_Y),
+      replicates: gridNum("grid-lhs-reps") || 1, seed: gridNum("grid-lhs-seed") };
+  }
+
+  // The generated design, only while the selection, script and settings it was made from still hold.
+  const gridLhsSig = () => JSON.stringify([[...gridS.sel].sort(), $("grid-script-sel").value, gridLhsRequest()]);
+  const gridLhsCurrent = () => gridS.lhs && gridS.lhs.sig === gridLhsSig() ? gridS.lhs.d : null;
+
+  function gridLhsMsg() {
+    const d = gridLhsCurrent(), el = $("grid-lhs-msg");
+    if (!d) { el.textContent = gridS.lhs ? "Changed since Generate: generate again" : ""; return; }
+    el.textContent = `${d.n_points} points × ${d.replicates} = ${Object.keys(d.assign).length} cells`
+      + ` · varies ${d.varied.map(n => n === "y_um" ? "Y" : n).join(", ")} · seed ${d.seed}`
+      + (d.unused.length ? ` · ${d.unused.length} selected cell(s) left out` : "");
+  }
+
+  async function gridLhsGenerate() {
+    const req = gridAutoRequest();
+    if (!req.script) return toast("Choose a script first", "err");
+    if (!req.cells.length) return toast("Select the cells to spread it over first", "err");
+    try {
+      const d = await api("POST", "/api/oneoffs/grid/lhs", req);
+      $("grid-lhs-seed").value = d.seed;
+      gridS.lhs = { sig: gridLhsSig(), d };
+      gridS.plan = null; gridPersist();
+    } catch (e) { gridS.lhs = null; setMsg($("grid-lhs-msg"), e.message, "err"); return; }
+    gridLhsMsg(); gridDraw(); gridRenderDetail();
+  }
+
+  function gridSetDesign(design) {
+    gridS.design = design;
+    for (const b of $("grid-design").querySelectorAll("button")) b.classList.toggle("active", b.dataset.design === design);
+    $("grid-ramp").hidden = design !== "ramp";
+    $("grid-lhs").hidden = design !== "lhs";
+    gridS.plan = null; gridLhsMsg(); gridDraw(); gridRenderDetail();
   }
 
   function gridRamp(name, r, c) {
@@ -5666,6 +5847,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   function gridSelCount() {
     $("grid-sel-count").textContent = gridS.sel.size ? `${gridS.sel.size} selected` : "";
+    gridLhsMsg();
   }
 
   function gridWaitSummary() {
@@ -5687,7 +5869,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
       order: { first: $("grid-order").value, serpentine: $("grid-serp").checked },
       waits_ms: Object.fromEntries(Object.entries(GRID_WAITS).map(([k, id]) => [k, gridNum(id) || 0])),
       stage: { speed: gridNum("grid-speed"), accel: gridNum("grid-accel") },
-      split: $("grid-split").checked, record: gridRecordRequest() };
+      split: $("grid-split").checked, record: gridRecordRequest(),
+      design: gridS.design, lhs: gridLhsRequest() };
   }
 
   // The auto run a cell last belonged to: its outline lights on hover.
@@ -5705,7 +5888,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
     let text = `r${hit.row} c${hit.col} · X ${gridUm(hit.col * g.pitch_x_um)} · Z ${gridUm(hit.row * g.pitch_z_um)}`;
     const ran = gridLastAuto(hit.key);
     if (ran) text = `${ran.replace(/^run_\d{8}-(\d\d)(\d\d)(\d\d)_auto$/, "run $1:$2:$3")} · ${text}`;
-    if (gridS.mode === "auto") {
+    if (gridS.mode === "auto" && gridS.design === "lhs") {
+      const d = gridLhsCurrent(), at = d && d.assign[hit.key];
+      if (at) {
+        const pt = d.points[at[0]];
+        text += ` · point ${at[0] + 1} rep ${at[1] + 1} · Y ${gridUm(pt.y_um)}`;
+        for (const [name, v] of Object.entries(pt.vars)) text += ` · ${name} = ${gridFmt(v)}`;
+      } else if (d) text += " · not in the design";
+    } else if (gridS.mode === "auto") {
       text += ` · Y ${gridUm(gridRamp(GRID_Y, hit.row, hit.col))}`;
       for (const name of gridScriptVars()) text += ` · ${name} = ${+gridRamp(name, hit.row, hit.col).toFixed(4)}`;
     }
@@ -5780,7 +5970,13 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const e = (gridS.data.auto_runs || []).find(a => a.id === runId);
     if (!e) return toast("That run's settings are not in this file", "err");
     $("grid-script-sel").dataset.want = e.script;
-    gridS.ramps = { ...gridS.ramps, ...structuredClone(e.vars || {}), [GRID_Y]: structuredClone(e.y_um) };
+    if (e.design === "lhs") {
+      const l = e.lhs;
+      gridS.lhsVars = { ...gridS.lhsVars, ...structuredClone(l.vars), [GRID_Y]: structuredClone(l.y_um) };
+      $("grid-lhs-reps").value = l.replicates; $("grid-lhs-seed").value = l.seed;
+      gridS.sel = new Set(e.cells.filter(k => !gridDone(k))); gridSelCount();
+    } else gridS.ramps = { ...gridS.ramps, ...structuredClone(e.vars || {}), [GRID_Y]: structuredClone(e.y_um) };
+    gridSetDesign(e.design === "lhs" ? "lhs" : "ramp");
     for (const [k, id] of Object.entries(GRID_WAITS)) $(id).value = e.waits_ms[k];
     $("grid-order").value = e.order.first; $("grid-serp").checked = !!e.order.serpentine;
     $("grid-speed").value = e.stage.speed ?? ""; $("grid-accel").value = e.stage.accel ?? "";
@@ -5799,7 +5995,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
     head.append(tag(run.mode), document.createTextNode(run.script || ""),
       document.createTextNode(gridClock(run, run.t_start_ns)), tag(run.status, run.status));
     const vars = Object.entries(run.vars || {});
-    if (vars.length) head.append(document.createTextNode(vars.map(([k, v]) => `${k} = ${+(+v).toFixed(4)}`).join(", ")));
+    if (run.lhs_point != null) head.append(tag(`LHS ${run.lhs_point + 1}.${run.replicate + 1}`));
+    if (vars.length) head.append(document.createTextNode(vars.map(([k, v]) => `${k} = ${gridFmt(v)}`).join(", ")));
     if (run.clip) head.append(tag(run.clip_state === "done" ? "clip saved" : `clip ${run.clip_state || ""}`), document.createTextNode(run.clip));
     if (run.lossy) head.append(tag(`${run.frames_dropped} frames dropped`, "lossy"));
     if (run.error) head.append(document.createTextNode(run.error));
@@ -5864,14 +6061,16 @@ $("btn-tracker-save").addEventListener("click", async () => {
     for (const run of [...runs].reverse()) box.appendChild(gridRunBlock(run));
     box.hidden = !runs.length;
     // In automatic mode, what WILL happen here, greyed.
-    if (gridS.mode === "auto" && $("grid-script-sel").value) {
+    if (gridS.mode === "auto" && $("grid-script-sel").value
+        && !(gridS.design === "lhs" && !(gridLhsCurrent() || {assign: {}}).assign[key])) {
       const p = gridS.plan && gridS.plan.cell === key ? gridS.plan : null;
       if (!p) { gridFetchPlan(key); return; }
       box.hidden = false;
       const note = document.createElement("div");
       note.className = "subtle grid-planned";
       note.textContent = p.error ? `Cannot run here: ${p.error}`
-        : `Planned · Y ${gridUm(p.y_um)}` + Object.entries(p.vars).map(([k, v]) => ` · ${k} = ${+v.toFixed(4)}`).join("");
+        : `Planned` + (p.lhs_point != null ? ` · LHS point ${p.lhs_point + 1} rep ${p.replicate + 1}` : "")
+          + ` · Y ${gridUm(p.y_um)}` + (p.tilt_um ? ` (${p.tilt_um > 0 ? "+" : ""}${gridUm(p.tilt_um)} tilt)` : "") + Object.entries(p.vars).map(([k, v]) => ` · ${k} = ${gridFmt(v)}`).join("");
       box.appendChild(note);
       if (!p.error) box.appendChild(gridStepsTable(p.steps, null));
     }
@@ -5914,6 +6113,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
         const req = gridAutoRequest();
         if (!req.script) return toast("Choose a script first", "err");
         if (!req.cells.length) return toast("Select the cells to run on first", "err");
+        if (req.design === "lhs" && !gridLhsCurrent()) return toast("Generate the LHS design for this selection first", "err");
         const r = await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/auto/start",
           { ...req, confirm_rerun }), "Run again on finished cells?");
         if (r) { gridS.sel.clear(); gridSelCount(); gridSetSelecting(false); }
@@ -5989,6 +6189,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     gridRestore(saved);
     await gridRefreshScripts();
     gridSetMode(gridS.mode);
+    gridSetDesign(gridS.design);
     gridWaitSummary();
 
     $("btn-grid-origin").addEventListener("click", () => gridDefine(true));
@@ -6013,6 +6214,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("btn-grid-markers").addEventListener("click", () => gridMarkers(null));
     for (const b of $("grid-mode").querySelectorAll("button"))
       b.addEventListener("click", () => { gridSetMode(b.dataset.mode); gridPersist(); });
+    for (const b of $("grid-design").querySelectorAll("button"))
+      b.addEventListener("click", () => { gridSetDesign(b.dataset.design); gridPersist(); });
+    $("btn-grid-lhs").addEventListener("click", gridLhsGenerate);
+    for (const id of ["grid-lhs-reps", "grid-lhs-seed"]) $(id).addEventListener("input", gridLhsChanged);
     $("grid-script-sel").addEventListener("change", e => {
       e.target.dataset.want = e.target.value;
       gridS.plan = null; gridRenderVars(); gridRenderDetail(); gridPersist();

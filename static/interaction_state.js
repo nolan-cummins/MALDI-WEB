@@ -11,12 +11,14 @@
     ROI_DRAW: "roi-draw",
     PAN: "pan",
     THRESHOLD_DRAG: "threshold-drag",
+    MEASURE: "measure",
   });
 
   // A drag/draw always returns to idle; switching straight between two
   // different draw states is not allowed (must cancel first).
   const ALLOWED = {
-    [STATES.IDLE]: new Set([STATES.GATE_DRAW, STATES.ROI_DRAW, STATES.PAN, STATES.THRESHOLD_DRAG]),
+    [STATES.IDLE]: new Set([STATES.GATE_DRAW, STATES.ROI_DRAW, STATES.PAN, STATES.THRESHOLD_DRAG, STATES.MEASURE]),
+    [STATES.MEASURE]: new Set([STATES.IDLE]),
     [STATES.GATE_DRAW]: new Set([STATES.IDLE]),
     [STATES.ROI_DRAW]: new Set([STATES.IDLE]),
     [STATES.PAN]: new Set([STATES.IDLE]),

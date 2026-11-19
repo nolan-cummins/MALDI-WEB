@@ -18,13 +18,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from ..commands import CommandError, bind_vars, script_vars, validate_command
+from ..commands import (CommandError, bind_vars, script_npv, script_vars, strip_npv,
+                        validate_command, var_units)
 
 KIND = "array_hybrid"
 VERSION = 1
@@ -75,7 +77,13 @@ def clean_grid(raw: dict | None) -> dict:
         "cols": _num(raw, "cols", 1, MAX_SIDE, default=1, integer=True),
         "um_per_step": _num(raw, "um_per_step", default=0.62),
         "axes": {"columns": "x", "rows": "z", "distance": "y"},
+        # The slide's tilt across the columns: the emitter-to-slide gap measured
+        # by hand at column 0 and at the last column. Blank = no correction.
+        "gap_left_um": _num(raw, "gap_left_um", 0) if raw.get("gap_left_um") is not None else None,
+        "gap_right_um": _num(raw, "gap_right_um", 0) if raw.get("gap_right_um") is not None else None,
     }
+    if (grid["gap_left_um"] is None) != (grid["gap_right_um"] is None):
+        raise GridError("Set both gaps (column 0 and the last column), or neither")
     for key in ("dir_x", "dir_z"):
         if grid[key] not in (1, -1):
             raise GridError(f"{key} must be 1 or -1")
@@ -116,6 +124,37 @@ def cell_um(grid: dict, row: int, col: int) -> tuple[float, float]:
 
 def cell_steps(grid: dict, row: int, col: int) -> dict:
     return to_steps(grid, *cell_um(grid, row, col))
+
+
+def tilt_um(grid: dict, u_um: float) -> float:
+    """+Y (further) to add at u microns along the columns so the gap stays what
+    it is at column 0. The tilt is taken as a straight line between the two
+    measured gaps."""
+    left, right = grid.get("gap_left_um"), grid.get("gap_right_um")
+    span = (grid["cols"] - 1) * grid["pitch_x_um"]
+    if left is None or right is None or span <= 0:
+        return 0.0
+    return (left - right) * u_um / span
+
+
+def cell_tilt_um(grid: dict, col: int) -> float:
+    return tilt_um(grid, col * grid["pitch_x_um"])
+
+
+def tilt_body(body: list, dy_um: float, um_per_step: float) -> list:
+    """The script with every absolute Y move (move_abs, move_wait) shifted by
+    dy_um, in that move's own unit. Relative moves need nothing."""
+    if not dy_um:
+        return body
+    def one(cmd):
+        name, v = next(iter(cmd.items()))
+        if name == "loop" and isinstance(v, dict):
+            return {name: {**v, "commands": [one(c) for c in v.get("commands", [])]}}
+        if name in ("move_abs", "move_wait") and isinstance(v, dict) and v.get("axis") == "y":
+            d = dy_um if v.get("unit") == "um" else dy_um / um_per_step
+            return {name: {**v, "distance": round(float(v["distance"]) + d, 3)}}
+        return cmd
+    return [one(c) for c in body]
 
 
 def totals_um(grid: dict) -> tuple[float, float]:
@@ -183,18 +222,113 @@ def ramp_value(ramp: dict, row: int, col: int) -> float:
 
 
 def plan_cell(grid: dict, body: list, ramps: dict, y_um: dict, row: int, col: int) -> dict:
-    """What a cell will get: its variable values, its Y, and the script with the
-    numbers in. Raises GridError when the bound script would be refused."""
+    """What a cell will get on a ramp: see bind_cell."""
     values = {name: ramp_value(ramps[name], row, col) for name in script_vars(body)
               if name in ramps}
+    return bind_cell(grid, body, values, ramp_value(y_um, row, col), row, col)
+
+
+def bind_cell(grid: dict, body: list, values: dict, y: float, row: int, col: int) -> dict:
+    """What a cell will get: its variable values (the script's non-programmable
+    ones included, so they are recorded like the rest), its Y, and the script
+    with the numbers in. Raises GridError when the bound script would be refused."""
+    values = {**script_npv(body), **values}
     try:
         bound = bind_vars(body, values)
     except CommandError as exc:
         raise GridError(f"{cell_key(row, col)}: {exc}")
-    y = ramp_value(y_um, row, col)
+    tilt = cell_tilt_um(grid, col)
     target = cell_steps(grid, row, col)
-    target["y"] = round(grid["origin_steps"]["y"] + y / grid["um_per_step"])
-    return {"vars": values, "y_um": y, "target_steps": target, "body": bound}
+    target["y"] = round(grid["origin_steps"]["y"] + (y + tilt) / grid["um_per_step"])
+    return {"vars": values, "y_um": y, "tilt_um": tilt, "target_steps": target,
+            "body": tilt_body(bound, tilt, grid["um_per_step"])}
+
+
+# ── Latin hypercube over the selection ──────────────────────────
+LHS_TRIES = 30
+LHS_MAXIMIN_N = 500
+
+
+def clean_lhs(raw: dict | None, names: list[str]) -> dict:
+    """{vars: {name: {vary, min, max}}, y_um: {...}, replicates, seed}. A name
+    that is not varied keeps `min` as its one value. A blank seed picks one."""
+    raw = raw or {}
+    given = raw.get("vars") or {}
+
+    def one(r, name):
+        if not isinstance(r, dict):
+            raise GridError(f"Set a value for variable {name}")
+        try:
+            lo, vary = _num(r, "min", default=0), bool(r.get("vary"))
+            hi = _num(r, "max", default=lo) if vary else lo
+        except GridError as exc:
+            raise GridError(f"{name}: {exc}")
+        if hi < lo:
+            raise GridError(f"{name}: max is below min")
+        return {"vary": vary, "min": lo, "max": hi}
+
+    out = {"vars": {n: one(given.get(n), n) for n in names},
+           "y_um": one(raw.get("y_um") or {"min": 0}, "Y"),
+           "replicates": _num(raw, "replicates", 1, 10_000, default=1, integer=True)}
+    blank = raw.get("seed") in (None, "")
+    out["seed"] = random.SystemRandom().randrange(2 ** 31) if blank else _num(raw, "seed", 0, integer=True)
+    return out
+
+
+def lhs_unit(n: int, d: int, rng) -> "np.ndarray":
+    """n points in [0, 1)^d, exactly one in each of n strata on every axis.
+    Best of LHS_TRIES by the smallest pairwise distance (maximin), because a
+    plain LHS stratifies each axis but can still clump jointly.
+    ponytail: the maximin pass is O(n^2) memory; past LHS_MAXIMIN_N it is one
+    plain LHS. A CVT (as in lhs_spontaneous) if big designs need better."""
+    import numpy as np
+    best, score = None, -1.0
+    for _ in range(LHS_TRIES if 2 <= n <= LHS_MAXIMIN_N else 1):
+        u = np.stack([(rng.permutation(n) + rng.random(n)) / n for _ in range(d)], axis=1)
+        if n < 2 or n > LHS_MAXIMIN_N:
+            return u
+        dist = ((u[:, None, :] - u[None, :, :]) ** 2).sum(-1)
+        np.fill_diagonal(dist, np.inf)
+        if dist.min() > score:
+            best, score = u, float(dist.min())
+    return best
+
+
+def lhs_design(keys, lhs: dict, ints=frozenset()) -> dict:
+    """Spread the selected cells over the varied ranges: n = cells // replicates
+    LHS points, each run in `replicates` cells. Points and replicates are dealt
+    to cells at random, so neither a cell's place on the slide nor when it is
+    visited follows its values. The cells left over (cells % replicates) are
+    not run. Same cells, settings and seed: the same design."""
+    import numpy as np
+    keys = sorted({cell_key(*parse_key(k)) for k in keys}, key=parse_key)
+    reps = lhs["replicates"]
+    n = len(keys) // reps
+    if n < 1:
+        raise GridError(f"{reps} replicates need at least {reps} selected cells")
+    specs = {**{("v", k): s for k, s in lhs["vars"].items()}, ("y", "y_um"): lhs["y_um"]}
+    varied = [k for k, s in specs.items() if s["vary"]]
+    if not varied:
+        raise GridError("Tick at least one variable to vary")
+    rng = np.random.default_rng(lhs["seed"])
+    u = lhs_unit(n, len(varied), rng)
+    points = []
+    for i in range(n):
+        val = {k: s["min"] for k, s in specs.items()}
+        for j, k in enumerate(varied):
+            s = specs[k]
+            v = s["min"] + float(u[i, j]) * (s["max"] - s["min"])
+            val[k] = float(round(v)) if k[0] == "v" and k[1] in ints else v
+        points.append({"vars": {k[1]: v for k, v in val.items() if k[0] == "v"},
+                       "y_um": val[("y", "y_um")]})
+    order = [keys[i] for i in rng.permutation(len(keys))]
+    assign = {order[i]: [i % n, i // n] for i in range(n * reps)}
+    return {"n_points": n, "varied": [k[1] for k in varied], "points": points,
+            "assign": assign, "unused": sorted(order[n * reps:], key=parse_key)}
+
+
+def _dist(value: dict):
+    return f"{value['distance']:g} µm" if value.get("unit") == "um" else value["distance"]
 
 
 def step_row(name: str, value: dict, t_ns: int | None = None) -> dict:
@@ -209,16 +343,16 @@ def step_row(name: str, value: dict, t_ns: int | None = None) -> dict:
     elif name == "stage_zero":
         target, val = value["axis"], None
     elif name in ("move_abs", "move_rel", "move_wait"):
-        target, val = value["axis"], value["distance"]
+        target, val = value["axis"], _dist(value)
     else:                                   # move_x / move_y / move_z
-        target, val = name.removeprefix("move_"), value["distance"]
+        target, val = name.removeprefix("move_"), _dist(value)
     return {"t_ns": t_ns, "cmd": name, "target": target, "value": val}
 
 
 def flatten(body: list) -> list[dict]:
     """The step rows a script will produce, loops expanded, without times."""
     rows = []
-    for cmd in body:
+    for cmd in strip_npv(body):
         name, value = validate_command(cmd)
         if name == "loop":
             for _ in range(int(value["count"])):
@@ -240,6 +374,10 @@ def clean_markers(raw: dict | None) -> dict:
         raise GridError("offset_um must be greater than 0 (the legs would run through the outer cells)")
     if out["length_um"] <= 0:
         raise GridError("length_um must be greater than 0")
+    if out["pressure"] <= 0:
+        # It was allowed, and on the rig a 0 left the marker Pressure field at
+        # its default: the pump clicked to 0 mBar at every corner, nothing sprayed.
+        raise GridError("Set the markers' Pressure (mBar): at 0 nothing sprays")
     return out
 
 
@@ -562,11 +700,23 @@ class GridRunner:
 
 
     async def _move_to(self, target: dict, log: bool = False) -> None:
-        """Send X, Z, then Y, and wait until the stage reports it is there.
-        The stage is on its way once the commands are out: that is when a
-        deferred grid_data.json write costs nothing (travel time)."""
+        """Move and wait until the stage reports it is there. -Y is closer to
+        the emitter: a Y move closer waits for X and Z to arrive, since it is
+        quick and they are not, and sent together it would close the gap over
+        the cell the stage is leaving (on a tilted slide, the nearer side).
+        A Y move away goes first, with X and Z."""
         start = self.h.position()
-        for axis in ("x", "z", "y"):
+        if "y" in target and len(target) > 1 and target["y"] < start["y"]:
+            await self._go({a: v for a, v in target.items() if a != "y"}, start, log)
+            await self._go({"y": target["y"]}, self.h.position(), log)
+        else:
+            await self._go(target, start, log)
+
+    async def _go(self, target: dict, start: dict, log: bool) -> None:
+        """Send the moves, Y first, and wait for arrival. The stage is on its
+        way once the commands are out: that is when a deferred grid_data.json
+        write costs nothing (travel time)."""
+        for axis in ("y", "x", "z"):
             if axis in target:
                 cmd = {"move_abs": {"axis": axis, "distance": target[axis]}}
                 self._do(cmd) if log else self.h.command(cmd)
@@ -621,7 +771,9 @@ class GridRunner:
             if clips is not None:
                 if not clips.ready:         # only ever true if arming fell behind
                     await clips.arm()
-                run.update(clips.open(key, lambda info, run=run: (run.update(info), self.store.touch())))
+                meta = {k: run[k] for k in ("vars", "y_um", "lhs_point", "replicate") if k in run}
+                run.update(clips.open(key, lambda info, run=run: (run.update(info), self.store.touch()),
+                                      meta))
                 run["t_clip_open_ns"] = self.h.perf_ns()
                 opened = True
             run["t_start_ns"] = self.h.perf_ns()
@@ -652,8 +804,16 @@ class GridRunner:
     def start_move(self, key: str) -> None:
         self._free()
         row, col = self._cell_rc(key)
-        # X and Z only: by hand, the distance (Y) is the operator's.
-        target = cell_steps(self.store.grid, row, col)
+        # X and Z; by hand, the distance (Y) is the operator's. With a tilt set,
+        # Y moves only by the tilt's change from where the stage is now, so the
+        # gap the operator set is kept.
+        grid = self.store.grid
+        target = cell_steps(grid, row, col)
+        if grid.get("gap_left_um") is not None and self.h.has_stage():
+            pos = self.h.position()
+            u_now = (pos["x"] - grid["origin_steps"]["x"]) * grid["dir_x"] * grid["um_per_step"]
+            dy = cell_tilt_um(grid, col) - tilt_um(grid, u_now)
+            target["y"] = round(pos["y"] + dy / grid["um_per_step"])
 
         async def job():
             self.cell = key
@@ -678,8 +838,12 @@ class GridRunner:
         async def job():
             self.cell, self.total = key, 1
             clips = await self._manual_session(split, record or {})
-            run = self._new_run("manual", self._manual_run, name, body, {}, target)
-            await self._cell(run, row, col, body, clips)
+            grid = self.store.grid
+            tilt = cell_tilt_um(grid, col)
+            bound = tilt_body(body, tilt, grid["um_per_step"])
+            run = self._new_run("manual", self._manual_run, name, bound, script_npv(body), target)
+            run["tilt_um"] = tilt
+            await self._cell(run, row, col, bound, clips)
             self.done = 1
         self._start("manual", job())
 
@@ -713,12 +877,47 @@ class GridRunner:
             ramps[name] = clean_ramp(given[name], name)
         return ramps, clean_ramp(req.get("y_um"), "y_um")
 
+    def _design(self, req: dict, body: list):
+        """(cells to visit, at(row, col) -> (vars, y_um, extra), record): the
+        per-cell values of a ramp (`design` "ramp", the default) or of a Latin
+        hypercube ("lhs"); `record` is what the auto_runs entry keeps of it."""
+        keys = [cell_key(*self._cell_rc(k)) for k in (req.get("cells") or [])]
+        npv = {"non_programmable_variables": script_npv(body)}
+        if req.get("design") == "lhs":
+            lhs = clean_lhs(req.get("lhs"), script_vars(body))
+            # Counts and channels must be whole; so are stage steps (the stage
+            # rounds them anyway, and the record should say what it did).
+            whole = {k for k, u in var_units(body).items() if u in ("int", "steps")}
+            d = lhs_design(keys, lhs, whole)
+
+            def at(row, col):
+                hit = d["assign"].get(cell_key(row, col))
+                if hit is None:
+                    raise GridError(f"{cell_key(row, col)} is not in the LHS design")
+                pt = d["points"][hit[0]]
+                return pt["vars"], pt["y_um"], {"lhs_point": hit[0], "replicate": hit[1]}
+            return list(d["assign"]), at, {"design": "lhs", "lhs": {**lhs, **d}, **npv}
+        ramps, y_um = self._ramps(req, body)
+
+        def at(row, col):
+            return ({n: ramp_value(r, row, col) for n, r in ramps.items()},
+                    ramp_value(y_um, row, col), {})
+        return keys, at, {"design": "ramp", "vars": ramps, "y_um": y_um, **npv}
+
+    def lhs(self, req: dict, body: list) -> dict:
+        """The design Start would run, for the preview (and its seed)."""
+        self._need_grid()
+        _, _, record = self._design({**req, "design": "lhs"}, body)
+        return record["lhs"]
+
     def plan(self, req: dict, body: list) -> dict:
         """What one cell WILL get, from the same code that will run it."""
         row, col = self._cell_rc(req.get("cell"))
-        ramps, y_um = self._ramps(req, body)
-        p = plan_cell(self.store.grid, body, ramps, y_um, row, col)
+        _, at, _ = self._design(req, body)
+        values, y, extra = at(row, col)
+        p = bind_cell(self.store.grid, body, values, y, row, col)
         return {"cell": cell_key(row, col), "vars": p["vars"], "y_um": p["y_um"],
+                "tilt_um": p["tilt_um"], **extra,
                 "target_steps": p["target_steps"], "steps": flatten(p["body"])}
 
     def start_auto(self, req: dict, body: list) -> str:
@@ -730,7 +929,7 @@ class GridRunner:
         done = [k for k in keys if self.store.is_done(k)]
         if done and not req.get("confirm_rerun"):
             raise GridError(f"NEEDS_CONFIRM: {len(done)} selected cell(s) already have a run")
-        ramps, y_um = self._ramps(req, body)
+        cells, at, record = self._design(req, body)
         waits = clean_waits(req.get("waits_ms"))
         raw_order = req.get("order") or {}
         order = {"first": "cols" if raw_order.get("first") == "cols" else "rows",
@@ -738,11 +937,13 @@ class GridRunner:
         stage = {k: _num(req.get("stage") or {}, k, 1) for k in ("speed", "accel")
                  if (req.get("stage") or {}).get(k) not in (None, "")}
         # The whole plan is built (and so validated) before anything moves.
-        plan = [(r, c, plan_cell(grid, body, ramps, y_um, r, c))
-                for r, c in order_cells(keys, **order)]
+        plan = []
+        for r, c in order_cells(cells, **order):
+            values, y, extra = at(r, c)
+            plan.append((r, c, {**bind_cell(grid, body, values, y, r, c), "extra": extra}))
         entry = {"id": f"run_{_stamp()}_auto", "started": _now_iso(), "status": "running",
-                 "script": str(req.get("script") or ""), "script_body": body, "vars": ramps,
-                 "y_um": y_um, "order": order, "waits_ms": waits, "stage": stage,
+                 "script": str(req.get("script") or ""), "script_body": body, **record,
+                 "order": order, "waits_ms": waits, "stage": stage,
                  "split_recording": bool(req.get("split")),
                  "cells": [cell_key(r, c) for r, c, _ in plan], "error": ""}
         self.store.data["auto_runs"].append(entry)
@@ -769,7 +970,8 @@ class GridRunner:
                 nxt = plan[i + 1][:2] if i + 1 < len(plan) else None
                 run = self._new_run("auto", entry["id"], entry["script"], p["body"],
                                     p["vars"], p["target_steps"])
-                run["y_um"] = p["y_um"]
+                run["y_um"], run["tilt_um"] = p["y_um"], p["tilt_um"]
+                run.update(p["extra"])
                 run["t_move_ns"] = self.h.perf_ns()
                 await self._move_to(p["target_steps"])      # the only variable gap
                 run["t_arrived_ns"] = self.h.perf_ns()
@@ -821,6 +1023,7 @@ class GridRunner:
         for i, name in enumerate(corners):
             self.cell = f"marker_{name}"
             path = [to_steps(grid, u, v) for u, v in paths[name]]
+            y_here = y + round(tilt_um(grid, paths[name][0][0]) / grid["um_per_step"])
             rec = {"done": False, "status": "running", "started": _now_iso(),
                    "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
                    "path_steps": path, "steps": [],
@@ -830,7 +1033,7 @@ class GridRunner:
             recorded[name] = rec
             self._steps = rec["steps"]
             try:
-                await self._move_to({**path[0], "y": y}, log=True)    # pressure untouched
+                await self._move_to({**path[0], "y": y_here}, log=True)    # pressure untouched
                 channel = s["channel"]
                 before = ([*self.h.pump_setpoints()] + [0.0] * channel)[channel - 1]
                 self._do({"set_pressure": {"channel": channel, "pressure": s["pressure"]}})

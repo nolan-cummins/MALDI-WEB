@@ -191,13 +191,15 @@ class ClipSession:
                 raise ClipError(f"Could not start a clip: {self._arm_error}")
         self.arm_wait_s = time.perf_counter() - t0
 
-    def open(self, key: str, on_done: Callable[[dict], None]) -> dict:
+    def open(self, key: str, on_done: Callable[[dict], None], meta: dict | None = None) -> dict:
         """Start recording into the armed clip. Returns what to note in the
-        run now; `on_done(info)` follows, on the event loop, once it is saved."""
+        run now; `on_done(info)` follows, on the event loop, once it is saved.
+        `meta` (the cell's variable values) goes into clip.json."""
         clip, self._armed = self._armed, None
         if clip is None:
             raise ClipError("No clip is armed")
         clip.key = key
+        clip.meta.update(meta or {})
         clip.meta.update(opened_perf_ns=time.perf_counter_ns(), opened_unix=time.time())
         saved = asyncio.Event()
         self._saving.add(saved)
