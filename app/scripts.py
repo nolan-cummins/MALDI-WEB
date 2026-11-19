@@ -4,8 +4,8 @@ import json, asyncio, time
 from pathlib import Path
 from typing import Any
 from .atomic import atomic_write
-from .commands import (CommandError, execute_hardware_command, script_vars,
-                       validate_command, validate_script)
+from .commands import (CommandError, execute_hardware_command, move_steps, script_npv,
+                       script_vars, strip_npv, validate_command, validate_script, var_units)
 from .logging_bus import log_event
 
 
@@ -69,7 +69,7 @@ class ScriptEngine:
             raise ScriptError(f"Script uses variables ({', '.join(unbound)}); "
                               "run it from Array-wise automatic mode")
         try:
-            script = validate_script(script)
+            script = strip_npv(validate_script(script))
         except CommandError as exc:
             raise ScriptError(str(exc)) from exc
         self.running = True
@@ -135,28 +135,58 @@ class ScriptEngine:
                 # fresh clock for the next iteration.
                 self.mark_trigger()
         else:
+            start = self._position() if name == "move_wait" else None
             execute_hardware_command({name: value}, self.pumps, self.stage)
-            if name == "move_wait": await sleep_exact(0.15)
+            if name == "move_wait":
+                await self._arrive(value["axis"], round(move_steps(value)), start)
+
+    ARRIVE_TOL_STEPS = 0.5      # the stage reports whole steps: under one is exact
+    ARRIVE_SLACK_S = 5.0        # on top of 3x the travel time at the axis speed
+
+    def _position(self) -> dict | None:
+        if self.stage is None or not getattr(self.stage, "is_connected", True):
+            return None
+        return dict(zip("xyz", self.stage.get_position()))
+
+    async def _arrive(self, axis: str, target: float, start: dict | None) -> None:
+        """Wait until the stage reports `axis` at `target`, twice in a row (one
+        report can be the stale one from before the move). Without a stage
+        there is nothing to wait for. A stage that never gets there fails the
+        script rather than letting it carry on from the wrong place."""
+        if start is None:
+            return
+        speed = float((getattr(self.stage, "settings", {}).get(axis) or {}).get("speed") or 1000)
+        deadline = time.monotonic() + 3.0 * abs(target - start[axis]) / max(speed, 1.0) + self.ARRIVE_SLACK_S
+        hits = 0
+        while self.running:
+            now = self._position()[axis]
+            hits = hits + 1 if abs(now - target) <= self.ARRIVE_TOL_STEPS else 0
+            if hits >= 2:
+                return
+            if time.monotonic() > deadline:
+                raise ScriptError(f"move_wait: {axis} did not reach {target:g} (it is at {now:g})")
+            await asyncio.sleep(0.02)
 
 
 # ── Script file CRUD ────────────────────────────────────────────
 
-_VARS_CACHE: dict[str, tuple[tuple, list[str]]] = {}
+_VARS_CACHE: dict[str, tuple[tuple, tuple[list[str], dict, dict]]] = {}
 
 
-def _vars_of(path: Path, stat) -> list[str]:
-    """The script's variable names. Reading the file is the cost the list
-    otherwise avoids, so it is paid once per version of the file."""
+def _vars_of(path: Path, stat) -> tuple[list[str], dict, dict]:
+    """The script's variable names and non-programmable values. Reading the
+    file is the cost the list otherwise avoids, so it is paid once per version."""
     key = (stat.st_mtime_ns, stat.st_size)
     hit = _VARS_CACHE.get(str(path))
     if hit and hit[0] == key:
         return hit[1]
     try:
-        names = script_vars(json.loads(path.read_text()))
-    except (OSError, ValueError):
-        names = []
-    _VARS_CACHE[str(path)] = (key, names)
-    return names
+        body = json.loads(path.read_text())
+        found = (script_vars(body), script_npv(body), var_units(body))
+    except (OSError, ValueError, AttributeError, TypeError, StopIteration):
+        found = ([], {}, {})
+    _VARS_CACHE[str(path)] = (key, found)
+    return found
 
 
 def list_scripts(scripts_dir: Path) -> list[dict]:
@@ -167,11 +197,14 @@ def list_scripts(scripts_dir: Path) -> list[dict]:
     for f in sorted(scripts_dir.iterdir()):
         if f.suffix == ".json" and f.is_file():
             stat = f.stat()
+            names, npv, units = _vars_of(f, stat)
             result.append({
                 "name": f.stem,
                 "size": stat.st_size,
                 "modified": stat.st_mtime,
-                "vars": _vars_of(f, stat),
+                "vars": names,
+                "npv": npv,
+                "units": units,
             })
     return result
 

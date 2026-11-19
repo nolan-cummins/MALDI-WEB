@@ -37,7 +37,7 @@ from .session_logger import SessionLogger
 from .state import get_latest_frame, peek_latest_frame, get_display_snapshot
 from .state import json_safe
 from .commands import (CommandError, bind_vars, execute_hardware_command, parse_console_input,
-                       registry_payload, script_vars, validate_script)
+                       registry_payload, script_vars, set_um_per_step, validate_script)
 from .logging_bus import log_clear, log_event, log_history
 from . import timings
 
@@ -2619,6 +2619,9 @@ def _um_per_step() -> float:
     return v if math.isfinite(v) and v > 0 else STAGE_UM_PER_STEP_DEFAULT
 
 
+set_um_per_step(_um_per_step())   # scripts' "unit": "um" moves use it
+
+
 def _grid_log(message: str) -> None:
     log_event("GRID", message)
 
@@ -2815,6 +2818,7 @@ async def set_stage_calibration(data: dict):
         cfg["stage_calibration"] = {"um_per_step": v}
         _save_config(cfg)
     await asyncio.to_thread(write)
+    set_um_per_step(v)
     return {"um_per_step": v}
 
 
@@ -2903,6 +2907,16 @@ async def grid_plan(data: dict):
     body = await _grid_script(data.get("script"))
     try:
         return _grid.plan(data, body)
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+
+
+@app.post("/api/oneoffs/grid/lhs")
+async def grid_lhs(data: dict):
+    """The Latin hypercube Start would run over this selection (seed included)."""
+    body = await _grid_script(data.get("script"))
+    try:
+        return _grid.lhs(data, body)
     except grid.GridError as exc:
         raise _grid_fail(exc)
 

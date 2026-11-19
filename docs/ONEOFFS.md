@@ -317,6 +317,25 @@ marks the cell under the emitter. Each automatic run's cells sit inside a thin
 purple outline; hovering a cell lights its latest run's outline and names the
 run in the readout.
 
+**Slide tilt.** A slide that is not square to the emitter changes the gap
+across the columns. Measure the emitter-to-slide gap at column 0 and at the last
+column and enter them as **Gap c0** and **Gap last col** (then Apply grid). Y
+is then corrected along a straight line between the two, so every column keeps
+the column-0 gap (300 and 150 µm: +150 µm of Y at the last column, +75 at the
+middle one):
+
+- **Move to** moves Y by the change in tilt from where the stage is, so the
+  gap you set by hand is kept.
+- **Automatic** cells add it to their Y target, and every absolute Y move in
+  the script (`move_abs`, `move_wait` on `y`) is shifted by it, in that move's
+  unit. Relative moves are left alone. Each run records `tilt_um`.
+- Manual runs shift the script's absolute Y moves the same way; markers add the
+  tilt at their start.
+- Blank gaps: no correction.
+- Every grid move that brings Y closer (`-Y`) waits for X and Z to arrive
+  first; a move away goes first. Sent together, the quick Y move would close
+  the gap while the stage is still over the cell it is leaving.
+
 Distances are in microns. They become stage steps through **µm / step** in the
 Stage tab (default 0.62, one value for all axes, kept in `config.json` as
 `stage_calibration.um_per_step`).
@@ -362,6 +381,23 @@ The switch at the top right of the script box turns Manual into Auto.
   `Start + (per col x column) + (per row x row)`. Hover a cell to see its
   values at the bottom right of the grid. Click one (Select cells off) to see
   the exact calls it will get, greyed.
+- **LHS** (the tab beside *Ramp*). Instead of stepping values by column and
+  row, a Latin hypercube spreads them over the selection. Tick **Vary** for
+  each variable (and Y) to map, with its Min and Max; one not ticked stays at
+  Min. **Replicates** is how many cells each point gets, so the design has
+  `selected cells // replicates` points; the remainder are left out (the
+  readout says how many). Every varied axis is cut into that many strata with
+  one point in each; of 30 such designs the most spread out (largest smallest
+  distance) is kept, up to 500 points. Points and replicates are dealt to cells
+  at random, so neither a cell's place on the slide nor when it is visited
+  follows its values. Variables used as a channel or loop count are rounded.
+  **Generate** makes the design and fills in the **Seed** (blank: random);
+  same cells, settings and seed give the same design. Hover a cell for its
+  point and values. Changing the selection, the script or a field needs
+  Generate again before Start.
+- Non-programmable variables of the script (see
+  [CONSOLE.md](CONSOLE.md#non-programmable-variables)) are listed greyed in
+  both tables and recorded with every cell.
 - **Order.** Row by row or column by column; Serpentine reverses every other
   line.
 - **Waits.** They add, so none hides another: every cell gets *Cell wait*; a
@@ -431,7 +467,7 @@ time is noted in each run). Ticked, each cell gets its own clip:
 An L at each corner of the grid, to find it under a microscope. The corner
 sits *Offset* outside the corner cells; each leg is *Length* long and runs back
 along the grid's edge. Per corner: move to the end of one leg, set *Pump* to
-*Pressure*, travel to the corner and on to the end of the other leg, then put
+*Pressure* (required: at 0 nothing would spray, so it is refused), travel to the corner and on to the end of the other leg, then put
 the pump back to what it was. The corner drawn top-left (first column; first
 row for `+Z`, last row for `-Z`) also travels back to where it started, closing
 the L into a triangle: hold the slide with the triangle top-left and it matches
@@ -446,10 +482,14 @@ writes everything.
 
 - `grid`: origin (steps), directions, pitches, rows, columns, µm/step.
 - `auto_runs`: one entry per automatic run with everything it was started with
-  (script and its body, per-variable start and increments, Y, order, waits,
-  stage, split, cells in visiting order, status).
+  (script and its body, `design` (`ramp` or `lhs`), per-variable start and
+  increments and Y for a ramp, or `lhs` for an LHS: ranges, replicates, seed,
+  `points`, `assign` (cell to `[point, replicate]`) and `unused`; the
+  script's `non_programmable_variables`, order, waits, stage, split, cells in
+  visiting order, status).
 - `cells.<rRcC>.runs[]`: mode, script, the script as run (numbers in), the
-  variable values, target and actual stage position, status, `steps`
+  variable values (non-programmable ones included), `lhs_point` and
+  `replicate` for an LHS run, target and actual stage position, status, `steps`
   (`t_ns`, `cmd`, `target`, `value`, `sent`), `t_start_ns`, `t_end_ns`, and for
   automatic runs `t_move_ns`, `t_arrived_ns`; with split recording
   `t_clip_open_ns`, `t_clip_close_ns`, `clip`, `clip_state`, `lossy`.

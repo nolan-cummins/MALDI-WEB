@@ -120,10 +120,12 @@ check("marker d mirrors it, as an open L", paths["d"] == [(1660, 720), (1960, 72
 up = ga.marker_paths_um({**GRID, "dir_z": -GRID["dir_z"]}, 100, 300)
 check("rows the other way: the triangle is the last row's corner (top-left in the preview)",
       [n for n, p in up.items() if len(p) == 4] == ["c"] and up["c"][0] == up["c"][-1], up["c"])
-check("a zero offset is refused", raises(ga.GridError, lambda: ga.clean_markers({"offset_um": 0})))
+check("a zero offset is refused", raises(ga.GridError, lambda: ga.clean_markers({"offset_um": 0, "pressure": 1})))
+check("a zero marker pressure is refused (nothing would spray)",
+      "Pressure" in (raises(ga.GridError, lambda: ga.clean_markers({"pressure": 0})) or ""))
 
 # ── 3. the runner, on a fake rig ────────────────────────────────
-from app.commands import validate_command   # noqa: E402
+from app.commands import int_vars, script_npv, strip_npv, validate_command   # noqa: E402
 
 
 class Rig:
@@ -172,7 +174,7 @@ class Rig:
 
     async def run_script(self, body, on_step):
         self.events.append(("script", None))
-        for cmd in body:
+        for cmd in strip_npv(body):                 # as ScriptEngine.run
             name, value = validate_command(cmd)
             on_step(name, value, self.perf())
             if name == "wait":
@@ -200,8 +202,9 @@ class FakeClips:
         self.rig.events.append(("arm", None))
         self.ready = True
 
-    def open(self, key, on_done):
+    def open(self, key, on_done, meta=None):
         self.rig.events.append(("open", key))
+        self.rig.meta = meta
         self.is_open = True
         # As on the rig: the previous clip finishes encoding while this one records.
         while self.cbs:
@@ -376,7 +379,7 @@ async def stop_checks(td: Path, rig, store, runner):
     runner.start_markers({"settings": settings})
     await idle(runner)
     a = [e for e in rig.events if e[0] in ("move_abs", "set_pressure")][:11]
-    want = [("move_abs", "x", 1000 - 100), ("move_abs", "z", -200 - 100), ("move_abs", "y", 100),
+    want = [("move_abs", "y", 100), ("move_abs", "x", 1000 - 100), ("move_abs", "z", -200 - 100),
             ("set_pressure", 2, 500.0),
             ("move_abs", "x", 1000 + 100), ("move_abs", "z", -300),
             ("move_abs", "x", 1100), ("move_abs", "z", -200 + 100),
@@ -430,10 +433,176 @@ async def stop_checks(td: Path, rig, store, runner):
           and len(list((td / "b").glob("grid_data_*.json"))) == 1)
 
 
+NPV = {"oil": "hexadecane", "temp_C": 22}
+NPVS = [{"non_programmable_variables": NPV}, {"set_pressure": {"channel": 2, "pressure": "$P"}},
+        {"wait": "$T"}, {"zero_pressure": {"channel": 2}}]
+
+
+async def npv_lhs_checks(td: Path):
+    check("non-programmable variables validate at the top level",
+          validate_script(NPVS, allow_vars=True) is NPVS and script_npv(NPVS) == NPV
+          and script_vars(NPVS) == ["P", "T"])
+    check("not inside a loop", "top level" in (raises(CommandError, lambda: validate_script(
+        [{"loop": {"count": 2, "commands": [{"non_programmable_variables": {"a": 1}}]}}])) or ""))
+    check("a name cannot be both", "both" in (raises(CommandError, lambda: validate_script(
+        [{"non_programmable_variables": {"P": 1}}, {"wait": "$P"}], allow_vars=True)) or ""))
+    check("values are numbers or text", raises(CommandError, lambda: validate_script(
+        [{"non_programmable_variables": {"a": [1]}}])) is not None)
+    var_npv = [{"non_programmable_variables": {"voltage": "$voltage", "tip": "A"}}, {"wait": "$T"}]
+    check("a value set by hand can be a variable, filled in per run",
+          validate_script(var_npv, allow_vars=True) is var_npv and script_vars(var_npv) == ["voltage", "T"]
+          and script_npv(var_npv) == {"tip": "A"}
+          and script_npv(bind_vars(var_npv, {"voltage": 3.5, "T": 1})) == {"voltage": 3.5, "tip": "A"}
+          and ga.bind_cell({**GRID, "rows": 4}, var_npv, {"voltage": 3.5, "T": 1}, 0, 0, 0)["vars"]
+              == {"tip": "A", "voltage": 3.5, "T": 1})
+    check("...but it must be given one", "voltage" in (raises(CommandError, lambda: validate_script(var_npv)) or ""))
+    check("integer variables are found, loops included", int_vars(
+        [{"loop": {"count": "$N", "commands": [{"zero_pressure": {"channel": "$C"}}, {"wait": "$T"}]}}])
+        == {"N", "C"})
+    await ScriptEngine(None, None).run([{"non_programmable_variables": NPV}, {"wait": 1}])
+    check("the engine runs a script that has them (they are skipped)", True)
+
+    rig, store, runner = make(td / "c")
+    store.define({**GRID, "rows": 4})
+    plain_npv = [{"non_programmable_variables": NPV}, *PLAIN]
+    runner.start_move("r0c0")
+    await idle(runner)
+    runner.start_manual("r0c0", "plain_npv", plain_npv)
+    await idle(runner)
+    check("a manual run records them as its vars", store.data["cells"]["r0c0"]["runs"][-1]["vars"] == NPV)
+
+    keys = [ga.cell_key(r, c) for r in range(1, 4) for c in range(4)]
+    lhs = {"vars": {"P": {"vary": True, "min": 100, "max": 200}, "T": {"min": 5}},
+           "y_um": {"vary": True, "min": 0, "max": 62}, "replicates": 3, "seed": 7}
+    d = runner.lhs({"cells": keys, "lhs": lhs}, NPVS)
+    strata = sorted(int((p["vars"]["P"] - 100) / 100 * 4) for p in d["points"])
+    counts = sorted([a[0] for a in d["assign"].values()].count(i) for i in range(4))
+    check("LHS: cells // replicates points, one per stratum, each in `replicates` cells",
+          d["n_points"] == 4 and strata == [0, 1, 2, 3] and counts == [3] * 4 and not d["unused"], d)
+    check("a fixed variable keeps its value", all(p["vars"]["T"] == 5 for p in d["points"]))
+    check("the same seed gives the same design", runner.lhs({"cells": keys, "lhs": lhs}, NPVS) == d)
+    d13 = runner.lhs({"cells": keys + ["r0c3"], "lhs": lhs}, NPVS)
+    check("the remainder is left out", len(d13["unused"]) == 1 and len(d13["assign"]) == 12)
+    check("a blank seed picks one and returns it",
+          isinstance(runner.lhs({"cells": keys, "lhs": {**lhs, "seed": ""}}, NPVS)["seed"], int))
+    check("nothing varied is refused", "vary" in (raises(ga.GridError, lambda: runner.lhs(
+        {"cells": keys, "lhs": {"vars": {"P": {"min": 1}, "T": {"min": 1}}}}, NPVS)) or ""))
+    req = {"cells": keys, "script": "npvs", "design": "lhs", "lhs": lhs, "split": True}
+    p = runner.plan({**req, "cell": keys[0]}, NPVS)
+    hit = d["assign"][keys[0]]
+    check("the plan of a cell is its LHS point", p["lhs_point"] == hit[0]
+          and p["vars"]["P"] == d["points"][hit[0]]["vars"]["P"] and p["vars"]["oil"] == "hexadecane", p)
+    runner.start_auto(req, NPVS)
+    await idle(runner)
+    entry = store.data["auto_runs"][-1]
+    check("the auto run records the design and the non-programmable values",
+          entry["status"] == "done" and entry["design"] == "lhs" and entry["lhs"]["points"] == d["points"]
+          and entry["non_programmable_variables"] == NPV, entry.get("error"))
+    runs = [store.data["cells"][k]["runs"][-1] for k in keys]
+    check("every cell ran its point, with the non-programmable values in its vars",
+          all(r["vars"]["P"] == d["points"][r["lhs_point"]]["vars"]["P"] and r["vars"]["temp_C"] == 22
+              and r["y_um"] == d["points"][r["lhs_point"]]["y_um"] for r in runs))
+    check("clip.json gets the cell's values", rig.meta and rig.meta["vars"]["oil"] == "hexadecane"
+          and "lhs_point" in rig.meta, rig.meta)
+
+
+class FakeStage:
+    """Reaches a target `lag` position reads after the move, or never if stuck."""
+    is_connected = True
+
+    def __init__(self, lag=3, stuck=False):
+        self.pos, self.lag, self.stuck, self.reads = {"x": 0.0, "y": 0.0, "z": 0.0}, lag, stuck, 0
+        self.settings, self.target = {a: {"speed": 1000} for a in "xyz"}, None
+
+    def move_abs(self, axis, v):
+        self.target, self.reads = (axis, v), 0
+
+    def move_rel(self, axis, d):
+        self.move_abs(axis, self.pos[axis] + d)
+
+    def get_position(self):
+        self.reads += 1
+        if self.target and not self.stuck and self.reads > self.lag:
+            self.pos[self.target[0]] = float(self.target[1])
+        return self.pos["x"], self.pos["y"], self.pos["z"]
+
+
+async def move_unit_checks():
+    from app.commands import move_steps, set_um_per_step, var_units
+    units = var_units([{"move_rel": {"axis": "y", "distance": "$D", "unit": "um"}}, {"move_x": "$S"},
+                       {"loop": {"count": "$N", "commands": [{"wait": "$T"}]}},
+                       {"set_pressure": {"channel": 1, "pressure": "$P"}}])
+    check("variables know their units", units == {"D": "um", "S": "steps", "N": "int", "T": "ms", "P": "mBar"}, units)
+    set_um_per_step(0.5)
+    _, v = validate_command({"move_rel": {"axis": "x", "distance": 100, "unit": "um"}})
+    check("a µm distance becomes steps at the calibration", move_steps(v) == 200)
+    check("steps stay steps", move_steps(validate_command({"move_x": 7})[1]) == 7)
+    stage = FakeStage()
+    eng = ScriptEngine(None, stage)
+    await eng.run([{"move_wait": {"axis": "z", "distance": 50, "unit": "um"}}, {"move_x": 3}])
+    check("move_wait in µm goes to the step target and waits until it is reported there",
+          stage.pos["z"] == 100 and stage.target == ("x", 3.0), (stage.pos, stage.target))
+    stuck = FakeStage(stuck=True)
+    eng = ScriptEngine(None, stuck)
+    eng.ARRIVE_SLACK_S = 0.05
+    err = None
+    try:
+        await eng.run([{"move_wait": {"axis": "y", "distance": 10}}, {"move_x": 1}])
+    except ScriptError as e:
+        err = str(e)
+    check("a stage that never arrives fails move_wait, and the script stops there",
+          err and "did not reach" in err and stuck.target == ("y", 10), err)
+    set_um_per_step(0.62)
+    d = ga.lhs_design(["r0c0", "r0c1", "r0c2"], {"vars": {"S": {"vary": True, "min": 0, "max": 10}},
+                      "y_um": {"vary": False, "min": 0, "max": 0}, "replicates": 1, "seed": 3}, {"S"})
+    check("LHS rounds a whole-number variable", all(p["vars"]["S"] == int(p["vars"]["S"]) for p in d["points"]))
+
+
+async def tilt_checks(td: Path):
+    tg = ga.clean_grid({**GRID, "gap_left_um": 300, "gap_right_um": 150})    # span 1860 um
+    check("tilt is 0 at column 0 and the gap difference at the last",
+          (ga.cell_tilt_um(tg, 0), ga.cell_tilt_um(tg, 1), ga.cell_tilt_um(tg, 3)) == (0, 50, 150))
+    check("no gaps, no tilt", ga.cell_tilt_um(GRID, 3) == 0)
+    check("one gap alone is refused", raises(ga.GridError, lambda: ga.clean_grid({**GRID, "gap_left_um": 3})) is not None)
+    body = [{"move_wait": {"axis": "y", "distance": 300, "unit": "um"}}, {"move_abs": {"axis": "y", "distance": 10}},
+            {"move_abs": {"axis": "x", "distance": 10}}, {"move_rel": {"axis": "y", "distance": 5}},
+            {"loop": {"count": 2, "commands": [{"move_wait": {"axis": "y", "distance": 0, "unit": "um"}}]}}]
+    out = ga.tilt_body(body, 150, 0.62)
+    check("absolute Y moves shift in their own unit, others do not",
+          [c[next(iter(c))].get("distance") for c in out[:4]] == [450, round(10 + 150 / 0.62, 3), 10, 5]
+          and out[4]["loop"]["commands"][0]["move_wait"]["distance"] == 150, out)
+    p = ga.bind_cell(tg, body, {}, 20, 0, 3)
+    check("a cell's Y target includes the tilt", p["target_steps"]["y"] == round(50 + 170 / 0.62)
+          and p["tilt_um"] == 150 and p["body"][0]["move_wait"]["distance"] == 450, p)
+
+    rig, store, runner = make(td / "t")
+    store.define({**GRID, "gap_left_um": 300, "gap_right_um": 150})
+    runner.start_move("r0c0"); await idle(runner)
+    rig.target["y"] = rig.pos["y"] = 500.0                # the operator's gap, set by hand
+    runner.start_move("r1c3"); await idle(runner)
+    y3 = rig.pos["y"]
+    runner.start_move("r0c0"); await idle(runner)
+    check("Move to keeps the operator's gap: Y moves by the tilt only",
+          y3 == round(500 + 150 / 0.62) and rig.pos["y"] == 500, (y3, rig.pos["y"]))
+    seen = []
+    command = runner.h.command
+    runner.h.command = lambda cmd: (seen.append((next(iter(cmd.values()))["axis"], dict(rig.pos))), command(cmd))
+    runner.start_move("r1c3"); await idle(runner)
+    runner.start_move("r0c0"); await idle(runner)
+    runner.h.command = command
+    away, closer = seen[:3], seen[3:]
+    check("Y away is sent first; Y closer only once X and Z have arrived",
+          away[0][0] == "y" and [a for a, _ in closer] == ["x", "z", "y"]
+          and closer[2][1]["x"] == ga.cell_steps(store.grid, 0, 0)["x"], seen)
+
+
 async def main():
+    await tilt_checks(Path(tempfile.mkdtemp()))
+    await move_unit_checks()
     with tempfile.TemporaryDirectory() as td:
         rig, store, runner = await runner_checks(Path(td))
         await stop_checks(Path(td), rig, store, runner)
+        await npv_lhs_checks(Path(td))
 
 asyncio.run(main())
 

@@ -601,6 +601,8 @@
               <label>Pitch Z (&micro;m)<input id="grid-pitch-z" type="number" min="0" step="any" value="500" /></label>
               <label>Columns<input id="grid-cols" type="number" min="1" max="200" step="1" value="8" /></label>
               <label>Rows<input id="grid-rows" type="number" min="1" max="200" step="1" value="6" /></label>
+              <label title="Emitter-to-slide gap you measured at column 0. With the last-column gap, Y is corrected across the columns to keep the column-0 gap. Blank: no correction.">Gap c0 (&micro;m)<input id="grid-gap-left" type="number" min="0" step="any" placeholder="none" /></label>
+              <label title="Emitter-to-slide gap you measured at the last column">Gap last col (&micro;m)<input id="grid-gap-right" type="number" min="0" step="any" placeholder="none" /></label>
             </div>
             <div class="grid-row">
               <button id="btn-grid-apply" class="btn btn-sm" title="Generate the grid from these values">Apply grid</button>
@@ -608,7 +610,7 @@
               <span id="grid-msg" class="msg"></span>
             </div>
             <div class="grid-row">
-              <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell" disabled>Move to</button>
+              <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell. With the gaps set, Y also moves by the tilt, keeping your gap." disabled>Move to</button>
               <span id="grid-move-cell" class="subtle">click a cell</span>
             </div>
             <div class="grid-canvas-wrap">
@@ -631,10 +633,27 @@
                   <button id="btn-grid-none" class="btn btn-sm">None</button>
                   <span id="grid-sel-count" class="subtle"></span>
                 </div>
-                <table class="grid-vars">
+                <div id="grid-design" class="grid-tabs" role="group" title="Ramp: values step by column and row. LHS: a Latin hypercube spread over the selected cells.">
+                  <button class="btn btn-sm active" data-design="ramp">Ramp</button><button class="btn btn-sm" data-design="lhs">LHS</button>
+                </div>
+                <table id="grid-ramp" class="grid-vars">
                   <thead><tr><th></th><th title="Value at cell 0,0">Start</th><th title="Added for each column">+ / col</th><th title="Added for each row">+ / row</th></tr></thead>
                   <tbody id="grid-vars"></tbody>
                 </table>
+                <div id="grid-lhs" hidden>
+                  <table class="grid-vars">
+                    <thead><tr><th></th><th title="Spread over Min to Max">Vary</th><th title="Low end; the one value when not varied">Min</th><th title="High end">Max</th></tr></thead>
+                    <tbody id="grid-lhs-vars"></tbody>
+                  </table>
+                  <div class="grid-fields">
+                    <label title="Cells per design point. Points = selected cells / replicates.">Replicates<input id="grid-lhs-reps" type="number" min="1" step="1" value="1" /></label>
+                    <label title="Same seed, same design. Blank: random, filled in by Generate.">Seed<input id="grid-lhs-seed" type="number" min="0" step="1" placeholder="random" /></label>
+                  </div>
+                  <div class="grid-row">
+                    <button id="btn-grid-lhs" class="btn btn-sm" title="Deal the design's points to the selected cells, at random">Generate</button>
+                    <span id="grid-lhs-msg" class="subtle"></span>
+                  </div>
+                </div>
                 <div class="grid-fields">
                   <label title="Which line is finished first">Order<select id="grid-order"><option value="rows">Row by row</option><option value="cols">Column by column</option></select></label>
                   <label class="grid-check" title="Reverse every other line, so the stage never flies back"><input id="grid-serp" type="checkbox" checked /> Serpentine</label>
@@ -657,7 +676,7 @@
               <label title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
               <label title="Length of each leg. The top-left marker is closed into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
               <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
-              <label>Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" value="0" /></label>
+              <label title="Spray pressure while tracing the markers; the pump goes back to its previous setpoint after">Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" placeholder="required" /></label>
               <label title="Slide distance while spraying, from the origin's Y">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
             </div>
             <div class="grid-row">
