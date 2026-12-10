@@ -1590,7 +1590,10 @@ async def trackers_ws(websocket: WebSocket):
                 cursors[frame["name"]] = frame["total"]
             # Strict JSON: a NaN in a measurement would make the browser drop
             # the whole tick (JSON.parse rejects it), freezing the contours.
-            await websocket.send_text(dumps_strict({"seq": sequence, "trackers": frames}))
+            # `stage` rides along: the Array-wise preview follows it at this rate.
+            await websocket.send_text(dumps_strict({
+                "seq": sequence, "trackers": frames,
+                "stage": {**_grid_position(), "cell": _grid.cell if _grid.busy else None}}))
             await asyncio.sleep(1 / 30)
     except (WebSocketDisconnect, RuntimeError):
         pass
@@ -2650,6 +2653,13 @@ def _grid_position() -> dict:
         return {a: float(getattr(state, f"stage_desired_{a}")) for a in "xyz"}
 
 
+def _grid_tracker_problem(name: str) -> str | None:
+    tracker = _tracker_engine.get_tracker(name)
+    if tracker is None:
+        return f"Tracker '{name}' does not exist"
+    return None if tracker.enabled else f"Tracker '{name}' is switched off"
+
+
 def _grid_stage_stop() -> None:
     if _stage is not None:
         try:
@@ -2670,6 +2680,8 @@ _grid = grid.GridRunner(_grid_store, grid.GridHooks(
     stage_stop=_grid_stage_stop,
     recording_folder=lambda: str(_record_session) if (state.recording and _record_session) else None,
     clips=lambda run_dir, record: _grid_clips(run_dir, record),
+    tracker_problem=lambda name: _grid_tracker_problem(name),
+    mark_trigger=lambda t_s: _script_engine.mark_trigger(t_s) if _script_engine else None,
     sleep=sleep_exact, log=_grid_log))
 bus.on("command", _grid.on_command)
 
@@ -2740,12 +2752,15 @@ def _grid_fail(exc: Exception) -> HTTPException:
 def _grid_payload() -> Response:
     """The data as last saved, spliced in as text: re-encoding a big
     grid_data.json here took ~7 ms of event loop per fetch, mid-cell."""
-    rest = json.dumps({**_grid.status(), "um_per_step": _um_per_step()})
+    rest = json.dumps({**_grid.status(), "um_per_step": _um_per_step(),
+                       "workspace": grid.workspace_polygon(_grid_store.data["workspace"]["corners"])})
     return Response('{"data": ' + _grid_store.text + ", " + rest[1:], media_type="application/json")
 
 
-async def _grid_script(name) -> list:
+async def _grid_script(name, optional: bool = False) -> list:
     name = str(name or "").strip()
+    if not name and optional:
+        return []
     if not name:
         raise HTTPException(400, "Choose a script first")
     try:
@@ -2849,7 +2864,8 @@ async def grid_load(data: dict):
 
 @app.post("/api/oneoffs/grid/define")
 async def grid_define(data: dict):
-    """Set the grid. `origin: "here"` takes the stage's position now."""
+    """Set the grid. `origin: "here"` takes the stage's position now; `center`
+    puts the array in the middle of the workspace, at the stage's Y now."""
     if _grid.busy:
         raise HTTPException(409, "An Array-wise job is running; stop it first")
     raw = dict(data.get("grid") or {})
@@ -2858,8 +2874,9 @@ async def grid_define(data: dict):
         raw["origin_steps"] = _grid_position()
     elif _grid_store.grid is not None and "origin_steps" not in raw:
         raw["origin_steps"] = _grid_store.grid["origin_steps"]
+    center_y = _grid_position()["y"] if data.get("center") and data.get("origin") != "here" else None
     try:
-        await asyncio.to_thread(_grid_store.define, raw, bool(data.get("confirm")))
+        await asyncio.to_thread(_grid_store.define, raw, bool(data.get("confirm")), center_y)
     except grid.GridError as exc:
         raise _grid_fail(exc)
     return _grid_payload()
@@ -2878,10 +2895,24 @@ async def grid_reset():
     return _grid_payload()
 
 
+@app.post("/api/oneoffs/grid/workspace")
+async def grid_workspace(data: dict):
+    """Mark a corner of the usable area where the stage is now; {"clear": true}
+    forgets them all."""
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    corner = None if data.get("clear") else str(data.get("corner") or "")
+    try:
+        await asyncio.to_thread(_grid_store.set_workspace, corner, _grid_position())
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return _grid_payload()
+
+
 @app.post("/api/oneoffs/grid/move")
 async def grid_move(data: dict):
     try:
-        _grid.start_move(str(data.get("cell") or ""))
+        _grid.start_move(str(data.get("cell") or ""), data.get("y_um"))
     except grid.GridError as exc:
         raise _grid_fail(exc)
     return {"ok": True}
@@ -2895,7 +2926,8 @@ async def grid_run(data: dict):
     try:
         _grid.start_manual(str(data.get("cell") or ""), name, body, split=bool(data.get("split")),
                            record=data.get("record") or {},
-                           confirm_rerun=bool(data.get("confirm_rerun")))
+                           confirm_rerun=bool(data.get("confirm_rerun")),
+                           save=data.get("save") is not False)
     except grid.GridError as exc:
         raise _grid_fail(exc)
     _grid_log(f"Manual: {name} in {data.get('cell')}")
@@ -2904,7 +2936,7 @@ async def grid_run(data: dict):
 
 @app.post("/api/oneoffs/grid/plan")
 async def grid_plan(data: dict):
-    body = await _grid_script(data.get("script"))
+    body = await _grid_script(data.get("script"), data.get("design") == "trigger")
     try:
         return _grid.plan(data, body)
     except grid.GridError as exc:
@@ -2924,12 +2956,12 @@ async def grid_lhs(data: dict):
 @app.post("/api/oneoffs/grid/auto/start")
 async def grid_auto_start(data: dict):
     _grid_can_start(data)
-    body = await _grid_script(data.get("script"))
+    body = await _grid_script(data.get("script"), data.get("design") == "trigger")
     try:
         run_id = _grid.start_auto(data, body)
     except grid.GridError as exc:
         raise _grid_fail(exc)
-    _grid_log(f"Automatic: {data.get('script')} over {len(data.get('cells') or [])} cells ({run_id})")
+    _grid_log(f"Automatic: {data.get('script') or 'trigger only'} over {len(data.get('cells') or [])} cells ({run_id})")
     return {"ok": True, "run": run_id}
 
 
@@ -2941,6 +2973,26 @@ async def grid_markers_start(data: dict):
     except grid.GridError as exc:
         raise _grid_fail(exc)
     _grid_log("Markers: started")
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/grid/text/plan")
+async def grid_text_plan(data: dict):
+    """The strokes Spray text would draw, for the preview. Moves nothing."""
+    try:
+        return _grid.plan_text(data, await asyncio.to_thread(_um_per_step))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+
+
+@app.post("/api/oneoffs/grid/text/start")
+async def grid_text_start(data: dict):
+    _grid_can_start()
+    try:
+        _grid.start_text(data, await asyncio.to_thread(_um_per_step))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    _grid_log(f"Text: {data.get('text')!r} started")
     return {"ok": True}
 
 
@@ -3545,8 +3597,8 @@ def _tracker_spec(t):
         drawable = sum(1 for p in pts if p["points"] and len(p["points"]) >= 3)
         t.contours_drawn = len(kept) if len(cs) > len(kept) else drawable
     else:
-        spec["gates"] = [_gate_spec(g)
-                         for g in (getattr(t, "gates", None) or [])]
+        spec["gates"] = [_gate_spec(g)      # a square wave is nowhere on the frame
+                         for g in (getattr(t, "gates", None) or []) if t.type != "square"]
     return spec
 
 
@@ -3920,6 +3972,7 @@ def _tracker_loop():
             timings.record("Total", "track_total",
                            (time.perf_counter() - t_trk) * 1000.0)
             _tracker_count += 1
+            _grid.on_tracker(results)
             for r in results:
                 if r.edge_event and _main_loop is not None:
                     _main_loop.call_soon_threadsafe(

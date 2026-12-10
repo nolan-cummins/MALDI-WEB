@@ -1091,12 +1091,31 @@ class LineGate:
         self._prev_active = False; self._initialized = False
 
 
+# A square-wave tracker's settings: (default, lowest, highest).
+WAVE = {"amplitude": (100.0, 0.0, 65535.0), "offset": (128.0, 0.0, 65535.0),
+        "period_ms": (1000.0, 20.0, 3_600_000.0), "duty_pct": (50.0, 1.0, 99.0),
+        "noise": (0.0, 0.0, 65535.0)}
+
+
+def clean_wave(raw) -> dict:
+    out = {}
+    for key, (default, lo, hi) in WAVE.items():
+        value = float((raw or {}).get(key, default))
+        if not lo <= value <= hi:            # a NaN fails this too
+            raise ValueError(f"square wave {key} must be {lo:g} to {hi:g}")
+        out[key] = value
+    return out
+
+
 @dataclass
 class ChannelTracker:
     name: str = "Tracker"; type: str = "gate"; gates: list[LineGate] = field(default_factory=list)
     actions: list[TrackerAction] = field(default_factory=list); color: tuple = (255, 40, 40)
     enabled: bool = True; start_gate: LineGate | None = None; end_gate: LineGate | None = None
     threshold: float = 128.0; inverted: bool = False
+    # type "square" only: a made-up signal in place of the grey under the gate
+    # (see clean_wave). Its one gate holds the threshold and is never drawn.
+    wave: dict | None = None
     length_tolerance: float = 0.03
     # Partial-detection mode, for droplets/plugs LONGER than the array. A plug
     # that never has both edges inside the array is never a complete pair, so
@@ -1681,9 +1700,20 @@ class ChannelTracker:
             return accepted == "rising"
         return self._action_accepts("falling") and accepted == "falling"
 
+    def _wave_value(self, t):
+        """The square wave at perf_counter time `t`: offset + amplitude for
+        duty_pct of every period, offset - amplitude for the rest."""
+        w = self.wave
+        high = (t * 1000.0 / w["period_ms"]) % 1.0 < w["duty_pct"] / 100.0
+        v = w["offset"] + (w["amplitude"] if high else -w["amplitude"])
+        return max(0.0, v + (float(np.random.normal(0.0, w["noise"])) if w["noise"] else 0.0))
+
     def _evaluate_gate(self, gray, frame_idx, timestamp):
         gate = self.gates[0] if self.gates else None
-        intensity = gate.mean_intensity(gray) if gate else None
+        if self.wave is not None:
+            intensity = self._wave_value(timestamp)
+        else:
+            intensity = gate.mean_intensity(gray) if gate else None
         if intensity is None:
             # The gate samples nothing this frame. Skipping keeps _prev_active as
             # it was, so the state machine resumes where it left off instead of
@@ -2128,6 +2158,7 @@ class ChannelTracker:
                          "allow_partial": self.allow_partial,
                          "depth_um": self.depth_um})
         else: data["gates"] = [gate.as_dict() for gate in self.gates]
+        if self.wave is not None: data["wave"] = dict(self.wave)
         return data
 
     @classmethod
@@ -2145,8 +2176,10 @@ class ChannelTracker:
                        allow_partial=bool(data.get("allow_partial", False)),
                        depth_um=data.get("depth_um"))
             return tracker
-        return cls(name=data.get("name", "Tracker"), type="gate",
-                   gates=[LineGate.from_dict(g) for g in data.get("gates", [])],
+        square = kind == "square"
+        return cls(name=data.get("name", "Tracker"), type="square" if square else "gate",
+                   wave=clean_wave(data.get("wave")) if square else None,
+                   gates=[LineGate.from_dict(g) for g in data.get("gates") or ([{}] if square else [])],
                    actions=[TrackerAction(**a) for a in data.get("actions", [])],
                    color=tuple(data.get("color", (255, 40, 40))), enabled=data.get("enabled", True))
 

@@ -70,6 +70,7 @@
   // Stage pane units. Positions are steps on the wire, always. In µm mode they
   // are shown and typed in microns, and whatever is typed snaps to the nearest
   // whole step, so the field only ever holds a position the stage can reach.
+  const STAGE_MAX = 50000;        // what the Max buttons set speed and accel to
   let stageUnit = "steps", stageUps = 0.62, stageLast = null;
   try { if (localStorage.getItem("maldi.stageUnit") === "um") stageUnit = "um"; } catch (e) { /* default */ }
   const stageShow = steps => (stageUnit === "um" ? Number(steps) * stageUps : Number(steps)).toFixed(2);
@@ -252,6 +253,7 @@
         if (payload.seq < trackerSeq) return;
         trackerSeq = payload.seq;
         trackerTelemetry = payload.trackers || [];
+        if (payload.stage) gridStage(payload.stage);
         for (const frame of trackerTelemetry) applyTelemetryDelta(frame);
         if (!trackerRenderQueued) {
           trackerRenderQueued = true;
@@ -707,6 +709,7 @@ function scheduleCameraInfoRefresh() {
     let html = `<div class="stage-global">
       <button class="btn btn-sm btn-stop" data-stage-stop-all title="Stop motion on all axes (firmware stop)">Stop</button>
       <button class="btn btn-sm" data-stage-zero-all title="Make the current position 0 on every axis (re-origin, no motion)">Zero All</button>
+      <button class="btn btn-sm" data-stage-max title="Speed and accel to ${STAGE_MAX} on every axis">Max speed</button>
       <span class="subtle stage-global-note">Stop uses the firmware stop; it is not "speed 0"</span>
       <span class="stage-unit" role="group" title="Units for Actual, Setpoint and Step. In µm, what you type snaps to the nearest whole step. Speed and accel stay in steps.">
         <button class="btn btn-sm${stageUnit === "steps" ? " active" : ""}" data-stage-unit="steps">steps</button><button class="btn btn-sm${stageUnit === "um" ? " active" : ""}" data-stage-unit="um">µm</button>
@@ -809,6 +812,13 @@ function scheduleCameraInfoRefresh() {
           toast(`${ax.toUpperCase()} speed/accel applied to all axes`, "ok");
         } catch (e) { toast(`Apply to all: ${e.message}`, "err"); }
       }));
+    els.stageControls.querySelector("[data-stage-max]").addEventListener("click", async () => {
+      try {
+        for (const axis of ["x", "y", "z"]) await api("POST", "/api/stage/settings", { axis, speed: STAGE_MAX, accel: STAGE_MAX });
+        toast(`Stage speed and accel: ${STAGE_MAX}`, "ok");
+      } catch (e) { toast(e.message, "err"); }
+      loadStageSettings();
+    });
     // P24: global Stop / Zero All. Stop is its own endpoint because the
     // firmware stop is a real abort, not a commanded speed of 0.
     els.stageControls.querySelectorAll("[data-stage-stop-all]").forEach(b =>
@@ -1827,6 +1837,9 @@ function scheduleCameraInfoRefresh() {
     } catch (e) { console.warn(e); }
   }
 
+  const TRK_WAVE = { amplitude: "trk-w-amplitude", offset: "trk-w-offset", period_ms: "trk-w-period",
+    duty_pct: "trk-w-duty", noise: "trk-w-noise" };
+
   function openTrackerEditor(t) {
     els.trackerEmpty.style.display = "none";
     els.trackerEditor.style.display = "block";
@@ -1835,14 +1848,17 @@ function scheduleCameraInfoRefresh() {
     const isArray = t.type === "array";
     // Arrays keep their "run" semantics, so the reset label has to say so.
     $("btn-tracker-reset").textContent = isArray ? "Reset array state" : "Reset edge state";
-    $("trk-line-fields").hidden = isArray;
+    const isWave = t.type === "square";
+    $("trk-line-fields").hidden = isArray || isWave;
+    $("trk-wave-fields").hidden = !isWave;
+    if (isWave) for (const [k, id] of Object.entries(TRK_WAVE)) $(id).value = t.wave[k];
     $("trk-array-fields").hidden = !isArray;
     // Partial detection is an array mode: a line gate has no "both edges in
     // view" requirement to relax.
     $("trk-partial-wrap").hidden = !isArray;
     // Arrays redraw through the per-gate Redraw buttons, so the header button
     // is only meaningful for a single line gate.
-    $("btn-tracker-edit-points").style.display = isArray ? "none" : "";
+    $("btn-tracker-edit-points").style.display = isArray || isWave ? "none" : "";
     $("btn-tracker-edit-points").textContent = "Edit Points";
     if (isArray) {
       // P13: 1 dp. The stored values are perspective-transformed floats with 17
@@ -1888,7 +1904,7 @@ function scheduleCameraInfoRefresh() {
     if (none) $("trk-act-enabled").checked = false;
   });
 
-  // ── Add dropdown: Line gate | Array ─────────────────────────
+  // ── Add dropdown: Line gate | Array | Square wave ─────────────────────────
   // Anchored beside the Add button (the pane-header is the positioning
   // context), not pinned to a screen corner.
   const addMenu = $("tracker-add-menu"), addBtn = $("btn-tracker-add");
@@ -1908,6 +1924,7 @@ function scheduleCameraInfoRefresh() {
       const kind = btn.dataset.newTracker;
       closeAddMenu();
       if (kind === "array") startArrayCreation();
+      else if (kind === "square") createSquareTracker();
       else beginGateDraw(null);
     });
   });
@@ -1926,6 +1943,19 @@ function scheduleCameraInfoRefresh() {
     if (!setInteractionState(ISTATE.GATE_DRAW)) return;
     canvas.style.cursor = "crosshair";
     toast("Array: draw the START gate , a line across the channel entrance");
+  }
+
+  async function createSquareTracker() {
+    const mid = Math.round(fullScale / 2), name = nextTrackerName("Square");
+    const t = { name, type: "square", enabled: true, actions: [], color: [0, 255, 0],
+      wave: { amplitude: Math.round(fullScale * 0.4), offset: mid, period_ms: 1000, duty_pct: 50, noise: 0 },
+      gates: [{ name: "Gate", threshold: mid, inverted: false, edge_trigger: "both" }] };
+    try {
+      await api("PUT", "/api/trackers", { trackers: [...trackersCache, t] });
+      toast(`${name} created`, "ok");
+      selectedTracker = name;
+      await loadTrackers();
+    } catch (e) { toast(`Tracker: ${e.message}`, "err"); }
   }
 
   function newGate(a, b) {
@@ -1965,6 +1995,8 @@ function scheduleCameraInfoRefresh() {
     } catch (e) { toast(`Array tracker: ${e.message}`, "err"); }
   }
 
+  const trackerWaveFromForm = () => Object.fromEntries(Object.entries(TRK_WAVE).map(([k, id]) => [k, +$(id).value]));
+
   function trackerFromForm() {
     const base = {
       name: $("trk-name").value.trim() || "Tracker",
@@ -1990,6 +2022,7 @@ function scheduleCameraInfoRefresh() {
         length_tolerance: t.length_tolerance };
     }
     return { ...base, type: t.type || "gate",
+      ...(t.type === "square" ? { wave: trackerWaveFromForm() } : {}),
       gates: [{ ...(t.gates || [])[0], name: "Gate",
                 point_a: [+$("trk-ax").value, +$("trk-ay").value],
                 point_b: [+$("trk-bx").value, +$("trk-by").value],
@@ -2011,7 +2044,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   // Tracker settings apply live (Qt parity). Threshold persistence goes through
   // the shared rule so array trackers (tracker + both gates) stay in sync.
-  for (const id of ["trk-inv", "trk-thresh", "trk-partial", "trk-depth"]) {
+  for (const id of ["trk-inv", "trk-thresh", "trk-partial", "trk-depth", ...Object.values(TRK_WAVE)]) {
     $(id).addEventListener("change", async () => {
       if (!selectedTracker) return;
       const t = trackersCache.find(t => t.name === selectedTracker);
@@ -2030,6 +2063,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
         t.allow_partial = $("trk-partial").checked;
         t.depth_um = +$("trk-depth").value > 0 ? +$("trk-depth").value : null;
       }
+      if (t.type === "square") t.wave = trackerWaveFromForm();
       if (!InteractionState.applyThreshold(t, $("trk-thresh").value)) return;
       t.enabled = $("trk-enabled").checked;
       try { await api("PUT", "/api/trackers", { trackers: trackersCache }); }
@@ -2823,6 +2857,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     // Stored geometry is in frame pixels; without the frame's size it would be
     // drawn at the preview's scale, i.e. somewhere it is not.
     (frameKnown() ? trackersCache : []).forEach(t => {
+        if (t.type === "square") return;      // nowhere on the frame
         const gates = t.type === "array"
           ? [["start", t.start_gate], ["end", t.end_gate]]
           : [["", (t.gates || [])[0]]];
@@ -4477,7 +4512,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     for (const t of trackersCache) {
       // Arrays have two gates; only the line gate is draggable, so arrays are
       // picked up by the "Redraw Gates" buttons rather than by dragging.
-      if (t.type === "array" || !t.gates || !t.gates.length) continue;
+      if (t.type === "array" || t.type === "square" || !t.gates || !t.gates.length) continue;
       const g = t.gates[0];
       if (distToSeg(imageX, imageY, g.point_a[0] * dx, g.point_a[1] * dy,
                     g.point_b[0] * dx, g.point_b[1] * dy) < 8 / zoom)
@@ -5428,11 +5463,16 @@ $("btn-tracker-save").addEventListener("click", async () => {
     gap_left_um: "grid-gap-left", gap_right_um: "grid-gap-right" };
   const GRID_WAITS = { settle: "grid-w-settle", cell: "grid-w-cell", row: "grid-w-row", col: "grid-w-col" };
   const GRID_MARKERS = { offset_um: "grid-m-offset", length_um: "grid-m-length", channel: "grid-m-channel",
-    pressure: "grid-m-pressure", y_um: "grid-m-y" };
+    pressure: "grid-m-pressure", y_um: "grid-m-y", thickness_um: "grid-m-thick", hatch_um: "grid-m-hatch",
+    speed_um_s: "grid-m-speed" };
+  const GRID_TEXT = { text: "grid-x-text", height_um: "grid-x-height", thickness_um: "grid-m-thick", hatch_um: "grid-m-hatch" };
+  const GRID_TRIGGER = { edge: "grid-t-edge", delay_ms: "grid-t-delay", min_gap_ms: "grid-t-gap" };
   const GRID_Y = "Y (µm)";       // the vars-table row that is the slide distance, not a script variable
-  const gridS = { data: null, rev: -1, ups: 0.62, status: null, mode: "manual", sel: new Set(),
+  const EMITTER_WIDE_UM = 200, EMITTER_LONG_UM = 1000;   // the 3D view's stand-in, not a measurement
+  const GRID_E = "E (kV/cm)";    // the same row, when Y is given as a field
+  const gridS = { what: "grid", text: null, textErr: "", yUnit: "um", kv: 0, data: null, rev: -1, ups: 0.62, status: null, mode: "manual", sel: new Set(),
     detail: null, selecting: false, scripts: [], ramps: {}, hover: null, plan: null, layout: null,
-    drag: null, folder: null, design: "ramp", lhsVars: {}, lhs: null };
+    drag: null, folder: null, design: "ramp", lhsVars: {}, lhs: null, ws: [] };
 
   const gridDef = () => gridS.data && gridS.data.grid;
   const gridKey = (r, c) => `r${r}c${c}`;
@@ -5455,9 +5495,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     try {
       localStorage.setItem(GRID_KEY, JSON.stringify({
         mode: gridS.mode, script: $("grid-script-sel").value, ramps: gridS.ramps,
-        waits: pick(GRID_WAITS), markers: pick(GRID_MARKERS), form: pick(GRID_FORM),
+        waits: pick(GRID_WAITS), markers: pick(GRID_MARKERS), form: pick(GRID_FORM), what: gridS.what, text: pick(GRID_TEXT),
         order: $("grid-order").value, serp: $("grid-serp").checked,
         speed: $("grid-speed").value, accel: $("grid-accel").value, split: $("grid-split").checked,
+        trigger: { ...pick(GRID_TRIGGER), tracker: $("grid-t-tracker").dataset.want || "", keep: $("grid-t-keep").checked },
+        yUnit: gridS.yUnit, kv: gridS.kv, view3d: gridS.view3d, wsFit: $("grid-ws-fit").checked, center: $("grid-center").checked,
         design: gridS.design, lhsVars: gridS.lhsVars, reps: $("grid-lhs-reps").value, seed: $("grid-lhs-seed").value }));
     } catch (e) { /* per-viewer convenience only */ }
   }
@@ -5466,13 +5508,22 @@ $("btn-tracker-save").addEventListener("click", async () => {
     if (!saved) return;
     const put = (map, vals) => { for (const [k, id] of Object.entries(map)) if (vals && vals[k] != null) $(id).value = vals[k]; };
     put(GRID_WAITS, saved.waits); put(GRID_MARKERS, saved.markers); put(GRID_FORM, saved.form);
+    put(GRID_TRIGGER, saved.trigger); put(GRID_TEXT, saved.text);
+    gridS.what = saved.what === "text" ? "text" : "grid";
+    $("grid-t-tracker").dataset.want = (saved.trigger || {}).tracker || "";
+    $("grid-t-keep").checked = !!(saved.trigger || {}).keep;
+    $("grid-ws-fit").checked = saved.wsFit !== false;
+    $("grid-center").checked = saved.center !== false;
+    gridS.yUnit = saved.yUnit === "kv" ? "kv" : "um"; gridS.kv = Number(saved.kv) || 0;
+    gridS.view3d = !!saved.view3d; $("btn-grid-3d").textContent = gridS.view3d ? "2D" : "3D";
+    $("grid-canvas").classList.toggle("iso", gridS.view3d);
     if (saved.order) $("grid-order").value = saved.order;
     $("grid-serp").checked = saved.serp !== false;
     $("grid-speed").value = saved.speed || ""; $("grid-accel").value = saved.accel || "";
     $("grid-split").checked = !!saved.split;
     gridS.ramps = saved.ramps || {};
     gridS.mode = saved.mode === "auto" ? "auto" : "manual";
-    gridS.design = saved.design === "lhs" ? "lhs" : "ramp";
+    gridS.design = ["lhs", "trigger"].includes(saved.design) ? saved.design : "ramp";
     gridS.lhsVars = saved.lhsVars || {};
     $("grid-lhs-reps").value = saved.reps || 1; $("grid-lhs-seed").value = saved.seed || "";
     $("grid-script-sel").dataset.want = saved.script || "";
@@ -5489,20 +5540,53 @@ $("btn-tracker-save").addEventListener("click", async () => {
     }
   }
 
+  // The two gap fields are measured at the workspace's left and right edges (as
+  // drawn). The server's grid holds the gap at column 0 and at the last column;
+  // the slide is flat, so one pair gives the other along a straight line. This
+  // is the edges' place, in µm from column 0; null with no workspace, when the
+  // fields are the columns' own.
+  function gridEdges(g) {
+    if (!g || gridS.ws.length < 4) return null;
+    const us = gridS.ws.map(([x]) => (x - g.origin_steps.x) * g.dir_x * g.um_per_step).sort((a, b) => a - b), n = us.length;
+    const left = (us[0] + us[1]) / 2, right = (us[n - 2] + us[n - 1]) / 2;
+    return right > left ? [left, right] : null;
+  }
+  // The gaps as typed, when the grid's own were worked out from them: kept with
+  // the grid, or (a server from before that) by this browser. Null: the grid's
+  // own are what was typed.
+  function gridTypedGaps(g) {
+    if (g.edge_gaps_um) return g.edge_gaps_um;
+    try {
+      const m = JSON.parse(localStorage.getItem("maldi.grid.gaps") || "null");
+      return m && m.cells[0] === g.gap_left_um && m.cells[1] === g.gap_right_um ? m.typed : null;
+    } catch (e) { return null; }
+  }
+  const gridLine = (x0, y0, x1, y1, x) => x1 === x0 ? y0 : y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+
   function gridApply(payload) {
     gridS.data = payload.data; gridS.rev = payload.rev; gridS.ups = payload.um_per_step;
-    gridS.folder = payload.folder;
-    const g = gridDef();
+    gridS.folder = payload.folder; gridS.ws = payload.workspace || [];
+    const g = gridDef(), wsCorners = (gridS.data.workspace || {}).corners || {};
+    for (const b of $("grid-ws").querySelectorAll("button")) {
+      const c = wsCorners[b.dataset.corner];
+      b.classList.toggle("active", !!c); b.classList.toggle("auto", !!(c && c.auto));
+      b.title = `Corner ${b.dataset.corner}: ${c && c.auto ? "worked out from the other three; press to set it to the stage position now" : "the stage position now"}`;
+    }
     if (g) {
       for (const [k, id] of Object.entries(GRID_FORM)) $(id).value = g[k] ?? "";
+      const typed = gridTypedGaps(g);
+      if (typed) { $("grid-gap-left").value = typed[0] ?? ""; $("grid-gap-right").value = typed[1] ?? ""; }
       const o = g.origin_steps;
-      $("grid-origin").textContent = `X ${+o.x.toFixed(0)} · Y ${+o.y.toFixed(0)} · Z ${+o.z.toFixed(0)} steps`;
+      const w = g.workspace_origin_steps;
+      $("grid-origin").textContent = w
+        ? `X ${w.x.toFixed(0)} · Z ${w.z.toFixed(0)} · Y ${o.y.toFixed(0)} steps · cell 0,0 at ${gridUm(Math.abs(o.x - w.x) * g.um_per_step)}, ${gridUm(Math.abs(o.z - w.z) * g.um_per_step)}`
+        : `X ${+o.x.toFixed(0)} · Y ${+o.y.toFixed(0)} · Z ${+o.z.toFixed(0)} steps`;
     } else $("grid-origin").textContent = "no origin";
     for (const key of [...gridS.sel]) {
       const [r, c] = key.slice(1).split("c").map(Number);
       if (!g || r >= g.rows || c >= g.cols) gridS.sel.delete(key);
     }
-    gridDraw(); gridRenderDetail(); gridSelCount();
+    gridDraw(); gridRenderDetail(); gridSelCount(); gridYHint(); gridTextPlan();
   }
 
   async function gridLoad() {
@@ -5516,10 +5600,40 @@ $("btn-tracker-save").addEventListener("click", async () => {
   async function gridDefine(origin) {
     const g = {};
     for (const [k, id] of Object.entries(GRID_FORM)) g[k] = k.startsWith("gap_") ? gridNum(id) : Number($(id).value);
+    const left = g.gap_left_um, right = g.gap_right_um;
+    if (left != null && right == null) g.gap_right_um = left;       // one gap: no tilt
+    // At the workspace's edges they can only be turned into the columns' gaps
+    // once the grid is placed, so they go in a second request.
+    const later = left != null && gridS.ws.length >= 4;
+    if (later) g.gap_left_um = g.gap_right_um = null;
+    if (origin) $("grid-center").checked = false;     // placed by hand: Apply leaves it there
+    const center = $("grid-center").checked;
+    if (!center && !origin && gridDef()) g.workspace_origin_steps = gridDef().workspace_origin_steps;
     try {
       const r = await gridAsk(confirm => api("POST", "/api/oneoffs/grid/define",
-        { grid: g, origin: origin ? "here" : undefined, confirm }), "Start a new grid?");
-      if (r) { gridApply(r); setMsg($("grid-msg"), origin ? "Origin set" : "Grid applied", "ok"); gridPersist(); }
+        { grid: g, origin: origin ? "here" : undefined, center, confirm }), "Start a new grid?");
+      if (r) {
+        gridApply(r);
+        let gaps = "";
+        const d = gridDef(), e = later && gridEdges(d);
+        if (later) {
+          const at = u => e ? gridLine(e[0], left, e[1], right ?? left, u) : u ? right ?? left : left;
+          const put = { gap_left_um: at(0), gap_right_um: at((d.cols - 1) * d.pitch_x_um), edge_gaps_um: [left, right] };
+          try {
+            localStorage.setItem("maldi.grid.gaps", JSON.stringify({ cells: [put.gap_left_um, put.gap_right_um], typed: [left, right] }));
+          } catch (err) { /* the server keeps them too */ }
+          try {
+            gridApply(await api("POST", "/api/oneoffs/grid/define", { grid: { ...d, ...put, origin_steps: undefined } }));
+          } catch (err) {                   // keep what was typed
+            $("grid-gap-left").value = left; $("grid-gap-right").value = right ?? "";
+            throw err;
+          }
+          gaps = ` · gap ${gridUm(put.gap_left_um)} at column 0, ${gridUm(put.gap_right_um)} at the last`;
+        }
+        gridPersist();
+        setMsg($("grid-msg"), (origin ? "Origin set" : !center || !gridS.ws.length ? "Grid applied"
+          : gridDef().centered ? "Grid applied, centered" : "Grid applied, not moved: cells have runs") + gaps, "ok");
+      }
     } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
   }
 
@@ -5528,6 +5642,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // same geometry as marker_paths_um in gridarray.py.
   function gridMarkerPaths(g) {
     const off = gridNum("grid-m-offset") || 0, len = gridNum("grid-m-length") || 0;
+    const thick = gridNum("grid-m-thick") || 0, hatch = gridNum("grid-m-hatch") || 0;
+    const filled = thick > 0 && hatch > 0 && Math.max(thick, len) / hatch <= 300;
     const w = (g.cols - 1) * g.pitch_x_um, h = (g.rows - 1) * g.pitch_z_um, o = g.origin_steps;
     const recorded = (gridS.data.markers || {}).corners || {}, closed = g.dir_z > 0 ? "a" : "c";
     const paths = {};
@@ -5539,6 +5655,22 @@ $("btn-tracker-save").addEventListener("click", async () => {
         return;
       }
       const u = (su > 0 ? w : 0) + su * off, v = (sv > 0 ? h : 0) + sv * off;
+      if (filled) {                       // hatch-filled: see marker_paths_um
+        const pts = paths[name] = [];
+        for (let k = Math.floor(thick / hatch + 1e-9); k >= 0; k--) {
+          const d = k * hatch, leg = [[u + su * d, v - sv * len], [u + su * d, v + sv * d], [u - su * len, v + sv * d]];
+          pts.push(...(k % 2 ? leg.reverse() : leg));
+        }
+        if (name === closed) {
+          const gus = Math.min(len, 1.3 * off);
+          pts.push([u, v]);
+          for (let j = 1; j <= Math.floor(gus / hatch + 1e-9); j++) {
+            const d = j * hatch, row = [[u, v - sv * d], [u - su * (gus - d), v - sv * d]];
+            pts.push(...(j % 2 ? row : row.reverse()));
+          }
+        }
+        return;
+      }
       paths[name] = [[u - su * len, v], [u, v], [u, v - sv * len]];
       if (name === closed) paths[name].push(paths[name][0]);
     });
@@ -5549,14 +5681,24 @@ $("btn-tracker-save").addEventListener("click", async () => {
   // the slide held with the triangle marker top-left. Rows follow the stage
   // (-Z moves it down, so later rows are higher up).
   function gridLayout() {
-    const cv = $("grid-canvas"), g = gridDef();
+    const cv = $("grid-canvas"), corners = (gridS.data && gridS.data.workspace || {}).corners || {};
+    const first = Object.values(corners)[0];
+    // No grid yet: the workspace alone, the way round the form says.
+    let g = gridDef() || (first && { rows: 0, cols: 0, origin_steps: first, um_per_step: gridS.ups,
+      dir_x: +$("grid-dir-x").value, dir_z: +$("grid-dir-z").value,
+      pitch_x_um: gridNum("grid-pitch-x") || 500, pitch_z_um: gridNum("grid-pitch-z") || 500 });
     if (!g) return null;
+    if (gridS.what === "text") g = { ...g, rows: 0, cols: 0, dir_x: 1 };      // no array, and always seen from the emitter: it reads right
     const W = cv.clientWidth || 380, H = cv.clientHeight || 300;
     const L = 50, R = 12, T = 12, B = 40;
-    const pw = g.pitch_x_um, ph = g.pitch_z_um, paths = gridMarkerPaths(g);
+    const pw = g.pitch_x_um, ph = g.pitch_z_um, paths = g.rows ? gridMarkerPaths(g) : {};
+    const um = p => [(p.x - g.origin_steps.x) * g.dir_x * g.um_per_step, (p.z - g.origin_steps.z) * g.dir_z * g.um_per_step];
+    const ws = gridS.ws.map(([x, z]) => um({ x, z })), marks = Object.entries(corners).map(([n, p]) => [n, um(p)]);
+    const texts = gridTexts().map(([color, pts]) => [color, pts.map(([x, z]) => um({ x, z }))]);
     // Everything drawn, in microns: the cell tiles and the markers.
-    let u0 = -pw / 2, u1 = (g.cols - 0.5) * pw, v0 = -ph / 2, v1 = (g.rows - 0.5) * ph;
-    for (const pts of Object.values(paths)) for (const [u, v] of pts) {
+    let u0 = -pw / 2, u1 = Math.max(0.5, g.cols - 0.5) * pw, v0 = -ph / 2, v1 = Math.max(0.5, g.rows - 0.5) * ph;
+    const showWs = !g.rows || $("grid-ws-fit").checked;
+    for (const pts of [...Object.values(paths), ...texts.map(q => q[1]), ...(showWs ? [ws, marks.map(m => m[1])] : [])]) for (const [u, v] of pts) {
       u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
     }
     const s = Math.min((W - L - R) / (u1 - u0), (H - T - B) / (v1 - v0), 40 / Math.max(pw, ph));
@@ -5565,8 +5707,106 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const px = u => bx + (u - u0) * s, py = v => (vs > 0 ? by + (v - v0) * s : by + (v1 - v) * s);
     const markers = {};
     for (const [name, pts] of Object.entries(paths)) markers[name] = pts.map(([u, v]) => [px(u), py(v)]);
-    return { W, H, g, cw: pw * s, ch: ph * s, vs, bx, by, bw, bh, markers,
+    const at = ([u, v]) => [px(u), py(v)];
+    return { W, H, g, cw: pw * s, ch: ph * s, vs, bx, by, bw, bh, markers, paths, ws,
+      texts: texts.map(([color, pts]) => [color, pts.map(at)]), wsPx: ws.map(at), marks: marks.map(([n, q]) => [n, at(q)]), s, spot: p => at(um(p)),
       cx: c => px(c * pw), cy: r => py(r * ph) };
+  }
+
+  // Every text stroke to draw, as [colour, [[x, z] steps]]: the one being
+  // typed (red), then those sprayed (green) or being sprayed (amber).
+  function gridTexts() {
+    const out = gridS.what === "text" && gridS.text ? gridS.text.paths.map(p => ["#e03030", p]) : [];
+    for (const rec of (gridS.data && gridS.data.texts) || []) {
+      const now = rec.status === "running" ? rec.strokes.findIndex(k => !k.done) : -1;
+      rec.strokes.forEach((k, i) => {
+        if (k.done || i === now) out.push([k.done ? "#20e020" : "#ffb000", k.path_steps.map(p => [p.x, p.z])]);
+      });
+    }
+    return out;
+  }
+
+  // Ask the server where the text's strokes go, whenever that could have changed.
+  async function gridTextPlan() {
+    if (gridS.what !== "text" || !gridReady) return;
+    const g = gridDef(), req = { text: $("grid-x-text").value };
+    for (const k of ["height_um", "thickness_um", "hatch_um"]) req[k] = gridNum(GRID_TEXT[k]);
+    const key = JSON.stringify([req, gridS.ws, g ? g.um_per_step : gridS.ups]);
+    if (key === gridS.textKey) return;
+    gridS.textKey = key;
+    let plan = null, err = "";
+    try { plan = await api("POST", "/api/oneoffs/grid/text/plan", req); }
+    catch (e) { err = /not found|not allowed/i.test(e.message) ? "Restart the server to use Text" : e.message; }
+    if (key !== gridS.textKey) return;      // typed on meanwhile
+    gridS.text = plan; gridS.textErr = err;
+    gridTextMsg(); gridDraw();
+  }
+
+  function gridTextMsg() {
+    const s = gridS.status || {}, el = $("grid-x-msg"), p = gridS.text;
+    if (s.busy) return setMsg(el, `${s.job}${s.total > 1 ? ` · ${s.done}/${s.total}` : ""}`, "ok");
+    if (s.error || gridS.textErr) return setMsg(el, s.error || gridS.textErr, "err");
+    if (!p) return setMsg(el, "");
+    const speed = gridNum("grid-m-speed"), t = speed > 0 ? p.length_um / speed : 0;
+    setMsg(el, `${gridUm(p.width_um)} × ${gridUm(p.height_um)}` + (t ? ` · about ${t < 90 ? `${Math.ceil(t)} s` : `${(t / 60).toFixed(1)} min`}` : "")
+      + (p.outside ? " · outside the workspace" : ""), p.outside ? "err" : "");
+  }
+
+  function gridSetWhat(what) {
+    gridS.what = what; gridS.hover = null;
+    for (const b of $("grid-what").querySelectorAll("button")) b.classList.toggle("active", b.dataset.what === what);
+    $("grid-box").classList.toggle("text", what === "text");
+    gridDraw(); gridTextMsg(); gridTextPlan();
+  }
+
+  async function gridText() {
+    const req = { text: $("grid-x-text").value, settings: {} };
+    for (const k of ["height_um", "thickness_um", "hatch_um"]) req[k] = gridNum(GRID_TEXT[k]);
+    for (const k of ["channel", "pressure", "y_um", "speed_um_s"]) req.settings[k] = gridNum(GRID_MARKERS[k]);
+    try {
+      if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
+      else await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/text/start", { ...req, confirm_rerun }), "Spray anyway?");
+    } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
+    gridPoll();
+  }
+
+  // Inside the marked workspace? Grid microns in, checked in stage steps, with
+  // the same slack as in_workspace in gridarray.py. No workspace: everything is.
+  function gridInWs(g, u, v) {
+    const x = g.origin_steps.x + g.dir_x * u / g.um_per_step, z = g.origin_steps.z + g.dir_z * v / g.um_per_step;
+    return gridS.ws.every(([ax, az], i) => {
+      const [bx, bz] = gridS.ws[(i + 1) % gridS.ws.length], len = Math.hypot(bx - ax, bz - az);
+      return !len || ((bx - ax) * (z - az) - (bz - az) * (x - ax)) / len >= -10;
+    });
+  }
+
+  // The workspace's size, the room around the array, and what falls outside.
+  function gridWsMsg(lay) {
+    const el = $("grid-ws-msg");
+    if (!lay || !lay.ws.length) { setMsg(el, lay && lay.marks.length ? "mark the opposite corner" : ""); return; }
+    const g = lay.g, us = lay.ws.map(p => p[0]), vs = lay.ws.map(p => p[1]), mm = v => +(v / 1000).toFixed(2);
+    const U0 = Math.min(...us), U1 = Math.max(...us), V0 = Math.min(...vs), V1 = Math.max(...vs);
+    let text = `${mm(U1 - U0)} × ${mm(V1 - V0)} mm`, bad = [];
+    if (g.rows) {
+      const lo = -V0, hi = V1 - (g.rows - 1) * g.pitch_z_um;
+      text += ` · room L ${mm(-U0)} R ${mm(U1 - (g.cols - 1) * g.pitch_x_um)} T ${mm(lay.vs > 0 ? lo : hi)} B ${mm(lay.vs > 0 ? hi : lo)}`;
+      let n = 0;
+      for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) if (!gridInWs(g, c * g.pitch_x_um, r * g.pitch_z_um)) n++;
+      if (n) bad.push(`${n} cell${n > 1 ? "s" : ""} outside`);
+      const out = Object.entries(lay.paths).filter(([, pts]) => !pts.every(([u, v]) => gridInWs(g, u, v)));
+      if (out.length) bad.push(`${out.length} marker${out.length > 1 ? "s" : ""} outside`);
+    }
+    setMsg(el, [text, ...bad].join(" · "), bad.length ? "err" : "");
+  }
+
+  // How long the markers still to spray will take.
+  function gridMarkerTime(lay) {
+    const speed = gridNum("grid-m-speed"), corners = (gridS.data && gridS.data.markers || {}).corners || {};
+    let um = 0;
+    for (const [name, pts] of Object.entries(lay ? lay.paths : {})) if (!(corners[name] || {}).done)
+      for (let i = 1; i < pts.length; i++) um += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    const s = speed > 0 ? um / speed : 0;
+    $("grid-m-msg").textContent = s ? `about ${s < 90 ? `${Math.ceil(s)} s` : `${(s / 60).toFixed(1)} min`}` : "";
   }
 
   // The cell under the emitter, from the stage's X and Z (Y is the distance).
@@ -5583,7 +5823,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const lay = gridS.layout;
     if (!lay) return null;
     const rect = $("grid-canvas").getBoundingClientRect();
-    const x = e.clientX - rect.left, y = e.clientY - rect.top, g = lay.g;
+    let x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const g = lay.g, M = gridS.iso && gridS.iso.actual;
+    if (M) { const q = M.inverse().transformPoint(new DOMPoint(x, y)); x = q.x; y = q.y; }   // 3D: on the actual plane
     // "+ 0" turns a rounded -0 into 0.
     const col = Math.round((x - lay.cx(0)) / lay.cw) + 0;
     const row = Math.round((y - lay.cy(0)) / (lay.vs * lay.ch)) + 0;
@@ -5600,43 +5842,56 @@ $("btn-tracker-save").addEventListener("click", async () => {
     return null;
   }
 
+  // gridDraw draws everything that stands still into a layer, when something
+  // changes; gridPaint puts the layer on screen with what follows the stage
+  // over it. Only gridPaint runs at the stage's 30 Hz, so a big grid costs no
+  // more per frame than a small one.
   function gridDraw() {
     const cv = $("grid-canvas");
     if (!cv) return;
+    const layer = gridS.layer = gridS.layer || document.createElement("canvas");
     const dpr = window.devicePixelRatio || 1;
     const W = cv.clientWidth || 380, H = cv.clientHeight || 300;
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
       cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
     }
-    const ctx = cv.getContext("2d");
+    if (layer.width !== cv.width || layer.height !== cv.height) { layer.width = cv.width; layer.height = cv.height; }
+    const ctx = layer.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
     ctx.font = "10px monospace";
     const lay = gridS.layout = gridLayout();
+    gridWsMsg(lay); gridMarkerTime(lay);
     if (!lay) {
       ctx.fillStyle = "#777"; ctx.textAlign = "center";
-      ctx.fillText("Set origin, then Apply grid", W / 2, H / 2);
+      ctx.fillText(gridS.what === "text" ? "Mark the workspace's corners" : "Set origin, then Apply grid", W / 2, H / 2);
+      gridPaint();
       return;
     }
-    const { g, cw, ch } = lay, auto = gridS.mode === "auto", here = gridHere();
+    const { g, cw, ch } = lay, auto = gridS.mode === "auto";
     const gap = Math.min(cw, ch) >= 7 ? 1 : 0, current = gridS.status && gridS.status.busy ? gridS.status.cell : null;
     const selRows = new Set(), selCols = new Set();
+    if (lay.wsPx.length) {
+      ctx.beginPath();
+      lay.wsPx.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+      ctx.fillStyle = "rgba(64,160,255,0.07)"; ctx.fill();
+      ctx.strokeStyle = "#4aa0e0"; ctx.lineWidth = 1; ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
+    }
     for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) {
       const key = gridKey(r, c), runs = gridRuns(key), done = runs.some(q => q.status === "done");
       const x = lay.cx(c) - cw / 2 + gap, y = lay.cy(r) - ch / 2 + gap, w = cw - 2 * gap, h = ch - 2 * gap;
       const picked = auto && gridS.sel.has(key);
       if (picked) { selRows.add(r); selCols.add(c); }
-      ctx.fillStyle = picked ? "#e03030" : done ? "#20a040" : runs.length ? "#7a5a10" : "#2c2c2c";
+      ctx.fillStyle = picked ? "#e03030" : done ? "#20a040" : runs.length ? "#7a5a10" : gridS.view3d ? "#48535e" : "#2c2c2c";
       ctx.fillRect(x, y, w, h);
+      if (gridS.ws.length && !gridInWs(g, c * g.pitch_x_um, r * g.pitch_z_um)) {   // outside the workspace
+        ctx.strokeStyle = "#ff5050"; ctx.lineWidth = 1; ctx.beginPath();
+        ctx.moveTo(x, y); ctx.lineTo(x + w, y + h); ctx.moveTo(x + w, y); ctx.lineTo(x, y + h); ctx.stroke();
+      }
       if (picked && done && Math.min(w, h) >= 8) { ctx.fillStyle = "#20a040"; ctx.fillRect(x + w / 2 - 2, y + h / 2 - 2, 4, 4); }
       if (runs.some(q => q.lossy) && Math.min(w, h) >= 12) { ctx.fillStyle = "#ffb000"; ctx.textAlign = "center"; ctx.fillText("!", x + w - 4, y + 9); }
-      // The emitter's cell: a blue ring, inside the edge so the outlines below still show.
-      if (key === here) {
-        const d = Math.min(w, h) >= 10 ? 2 : 0;
-        ctx.strokeStyle = "#30c0ff"; ctx.lineWidth = 2; ctx.strokeRect(x + d, y + d, w - 2 * d, h - 2 * d);
-      }
-      if (key === current) { ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 2; ctx.strokeRect(x - 1, y - 1, w + 2, h + 2); }
-      else if (key === gridS.detail) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1); }
+      if (key === gridS.detail) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x - 0.5, y - 0.5, w + 1, h + 1); }
     }
     // Each auto run's cells inside one thin outline; the hovered cell's run is lit.
     const hoverKey = gridS.hover && gridS.hover.key, lit = hoverKey ? gridLastAuto(hoverKey) : null;
@@ -5676,8 +5931,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       ctx.strokeRect(lay.cx(c) - cw / 2 + 0.5, lay.cy(r) - ch / 2 + 0.5, cw - 1, ch - 1);
     }
     // Line numbers, outside the markers; a line holding a selected cell is lit.
+    // Not in 3D: skewed, they cannot be read.
+    if (!gridS.view3d) {
     ctx.textAlign = "center";
-    for (let c = 0; c < g.cols; c += Math.ceil(13 / cw)) {
+    for (let c = 0; c < g.cols; c += Math.ceil((g.cols > 100 ? 22 : 13) / cw)) {
       ctx.fillStyle = selCols.has(c) ? "#ff7070" : "#999";
       ctx.fillText(c, lay.cx(c), lay.by + lay.bh + 12);
     }
@@ -5688,18 +5945,169 @@ $("btn-tracker-save").addEventListener("click", async () => {
     }
     // Overall size: width under the grid, height on its left.
     ctx.fillStyle = "#bbb"; ctx.textAlign = "center";
+    if (gridS.what === "text") { if (!lay.wsPx.length) ctx.fillText("Mark the workspace's corners", W / 2, lay.by + lay.bh + 27); }
+    else if (!g.rows) ctx.fillText(lay.wsPx.length ? "Apply grid to place the array" : "Set origin, then Apply grid", W / 2, lay.by + lay.bh + 27);
+    else {
     ctx.fillText(`X  ${gridUm((g.cols - 1) * g.pitch_x_um)}`, (lay.cx(0) + lay.cx(g.cols - 1)) / 2, lay.by + lay.bh + 27);
     ctx.save(); ctx.translate(lay.bx - 34, (lay.cy(0) + lay.cy(g.rows - 1)) / 2); ctx.rotate(-Math.PI / 2);
     ctx.fillText(`Z  ${gridUm((g.rows - 1) * g.pitch_z_um)}`, 0, 0); ctx.restore();
+    }
+    }
     // Alignment markers: red until sprayed, green after, amber while spraying.
     const corners = (gridS.data.markers || {}).corners || {};
-    ctx.lineWidth = 2; ctx.lineJoin = "round";
+    ctx.lineWidth = gridNum("grid-m-thick") > 0 ? 1 : 2; ctx.lineJoin = "round";
     for (const [name, pts] of Object.entries(lay.markers)) {
       ctx.strokeStyle = current === `marker_${name}` ? "#ffb000" : (corners[name] || {}).done ? "#20e020" : "#e03030";
       ctx.beginPath();
       pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
       ctx.stroke();
     }
+    ctx.lineWidth = 1;
+    for (const [color, pts] of lay.texts) {
+      ctx.strokeStyle = color; ctx.beginPath();
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.stroke();
+    }
+    // The workspace's corners by number.
+    ctx.fillStyle = "#7cc4ff";
+    for (const [n, [x, y]] of lay.marks) {
+      ctx.beginPath(); ctx.arc(x, y, 2.5, 0, 7);
+      if ((gridS.data.workspace.corners[n] || {}).auto) { ctx.strokeStyle = "#7cc4ff"; ctx.lineWidth = 1; ctx.stroke(); } else ctx.fill();
+      ctx.textAlign = x > W / 2 ? "right" : "left"; ctx.fillText(n, x + (x > W / 2 ? -5 : 5), y + (y > H / 2 ? -4 : 11));
+    }
+    gridPaint();
+  }
+
+  // What follows the stage, in the layout's pixels: the emitter's cell (blue
+  // ring), the run's cell (amber), the emitter (cross).
+  function gridLive(ctx, lay) {
+    const pos = gridS.status && gridS.status.position, gap = Math.min(lay.cw, lay.ch) >= 7 ? 1 : 0;
+    const ring = (key, color, d) => {
+      if (!/^r\d+c\d+$/.test(key || "")) return;
+      const [r, c] = key.slice(1).split("c").map(Number), w = lay.cw - 2 * gap - 2 * d, h = lay.ch - 2 * gap - 2 * d;
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.strokeRect(lay.cx(c) - w / 2, lay.cy(r) - h / 2, w, h);
+    };
+    if (lay.g.rows) ring(gridHere(), "#30c0ff", Math.min(lay.cw, lay.ch) >= 12 ? 2 : 0);
+    ring(gridS.cell, "#ffb000", -1);
+    if (!pos || !lay.marks.length && !gridS.view3d) return;
+    const [x, y] = lay.spot(pos);
+    ctx.strokeStyle = "#30c0ff"; ctx.lineWidth = 1.5; ctx.beginPath();
+    ctx.moveTo(x - 5, y); ctx.lineTo(x + 5, y); ctx.moveTo(x, y - 5); ctx.lineTo(x, y + 5); ctx.stroke();
+  }
+
+  // The isometric view, as matrices from the layout's pixels to the canvas's:
+  // columns run right and down, Z is upright, +Y (away from the emitter) goes
+  // right and up, all to one scale. A plane seen this way is only a skewed
+  // picture of itself, so the 2D layer is the 3D one, skewed. `original` is flat,
+  // at the origin's Y; `actual` is the slide: its Y now, and the gaps' tilt.
+  function gridIso(lay) {
+    const g = gridDef() || lay.g, pos = gridS.status && gridS.status.position, A = Math.cos(Math.PI / 6), B = 0.5;
+    const dy = pos && g.origin_steps.y != null ? (pos.y - g.origin_steps.y) * g.um_per_step : 0;
+    const span = (g.cols - 1) * g.pitch_x_um, tilted = g.gap_left_um != null && g.gap_right_um != null && span > 0;
+    const lean = tilted ? g.gap_right_um - g.gap_left_um : 0;     // the last column's Y against column 0's
+    const m = tilted ? lean / span * g.dir_x * lay.g.dir_x : 0, q = dy * lay.s - m * (g.cols ? lay.cx(0) : 0);
+    const original = new DOMMatrix([A, B, 0, 1, 0, 0]), actual = new DOMMatrix([A * (1 + m), B * (1 - m), 0, 1, A * q, -B * q]);
+    const x0 = lay.bx - 8, x1 = lay.bx + lay.bw + 8, y0 = lay.by - 8, y1 = lay.by + lay.bh + 8, all = [];
+    // The emitter stands still in Y: Gap c0 short of the original plane.
+    const gap = g.gap_left_um > 0 ? g.gap_left_um : null, back = -((gap || 0) + EMITTER_LONG_UM) * lay.s;
+    const behind = new DOMMatrix([A, B, 0, 1, A * back, -B * back]);
+    for (const M of [original, actual, behind]) for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+      all.push(M.transformPoint(new DOMPoint(x, y)));
+    const lo = k => Math.min(...all.map(p => p[k])), hi = k => Math.max(...all.map(p => p[k]));
+    const k = Math.min((lay.W - 16) / (hi("x") - lo("x")), (lay.H - 46) / (hi("y") - lo("y")), 2);
+    const fit = new DOMMatrix([k, 0, 0, k, lay.W / 2 - k * (lo("x") + hi("x")) / 2, 15 + lay.H / 2 - k * (lo("y") + hi("y")) / 2]);
+    const base = fit.multiply(original);
+    const surface = x => dy + m * (x - (g.cols ? lay.cx(0) : 0)) / lay.s;      // the slide's Y (µm) at a layout x
+    const point = (x, y, yUm) => {                                              // layout x, y and a Y, on the canvas
+      const p = base.transformPoint(new DOMPoint(x, y)), d = k * yUm * lay.s;
+      return { x: p.x + A * d, y: p.y - B * d };
+    };
+    return { original: base, actual: fit.multiply(actual), dy, lean, k, gap, surface, point };
+  }
+
+  function gridPaint() {
+    const cv = $("grid-canvas"), layer = gridS.layer, lay = gridS.layout;
+    if (!cv || !layer) return;
+    const ctx = cv.getContext("2d"), dpr = window.devicePixelRatio || 1;
+    const iso = gridS.iso = gridS.view3d && lay ? gridIso(lay) : null;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    if (!iso) {
+      ctx.drawImage(layer, 0, 0);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (lay) gridLive(ctx, lay);
+      return;
+    }
+    const on = M => ctx.setTransform(new DOMMatrix([dpr, 0, 0, dpr, 0, 0]).multiply(M));
+    const W = lay.W, H = lay.H, g = lay.g;
+    // The outlines: the workspace (else the box of everything drawn) and the array.
+    const box = lay.wsPx.length ? lay.wsPx : [[lay.bx, lay.by], [lay.bx + lay.bw, lay.by], [lay.bx + lay.bw, lay.by + lay.bh], [lay.bx, lay.by + lay.bh]];
+    const X0 = lay.cx(0) - lay.cw / 2, X1 = lay.cx(g.cols - 1) + lay.cw / 2, ya = lay.cy(0), yb = lay.cy(g.rows - 1);
+    const Y0 = Math.min(ya, yb) - lay.ch / 2, Y1 = Math.max(ya, yb) + lay.ch / 2;
+    const outline = (pts, M) => {
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => { const p = M.transformPoint(new DOMPoint(x, y)); i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y); });
+      ctx.closePath();
+    };
+    const flat = () => ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const drawOriginal = () => {
+      flat(); ctx.strokeStyle = "#b9a060"; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+      outline(box, iso.original); ctx.fillStyle = "rgba(220,180,90,0.06)"; ctx.fill(); ctx.stroke();
+      if (g.rows) { outline([[X0, Y0], [X1, Y0], [X1, Y1], [X0, Y1]], iso.original); ctx.stroke(); }
+      ctx.setLineDash([]);
+    };
+    const drawActual = () => {
+      flat(); outline(box, iso.actual); ctx.fillStyle = "rgba(64,160,255,0.08)"; ctx.fill();
+      ctx.strokeStyle = "#4aa0e0"; ctx.lineWidth = 1; ctx.stroke();
+      on(iso.actual); ctx.drawImage(layer, 0, 0, W, H); gridLive(ctx, lay);
+    };
+    if (iso.dy > 0) { drawActual(); drawOriginal(); } else { drawOriginal(); drawActual(); }   // the far one first
+    flat();
+    ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1;      // which corner went where
+    for (const [x, y] of box) {
+      const a = iso.original.transformPoint(new DOMPoint(x, y)), b = iso.actual.transformPoint(new DOMPoint(x, y));
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    const pos = gridS.status && gridS.status.position;
+    ctx.font = "10px monospace"; ctx.textAlign = "left";
+    if (pos) {
+      // The emitter, to scale: a box over the cross, its tip the real distance
+      // from the slide. Without Gap c0 that is not known: the tip is on the slide.
+      const [x, y] = lay.spot(pos), here = iso.surface(x), tip = iso.gap == null ? here : -iso.gap;
+      const far = tip - EMITTER_LONG_UM, w = EMITTER_WIDE_UM / 2 * lay.s, dist = here - tip;
+      const a = iso.point(x, y, tip), b = iso.point(x, y, here);
+      ctx.strokeStyle = "#ffa040"; ctx.lineWidth = 1; ctx.setLineDash([2, 2]);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); ctx.setLineDash([]);
+      const face = (color, pts) => {
+        ctx.beginPath();
+        pts.forEach(([dx, dz, yy], i) => { const p = iso.point(x + dx * w, y + dz * w, yy); i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y); });
+        ctx.closePath(); ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = "#7a3c00"; ctx.lineWidth = 0.5; ctx.stroke();
+      };
+      ctx.globalAlpha = iso.gap == null ? 0.45 : 1;
+      face("#ffb25c", [[-1, -1, far], [1, -1, far], [1, -1, tip], [-1, -1, tip]]);     // top
+      face("#d9741a", [[1, -1, far], [1, 1, far], [1, 1, tip], [1, -1, tip]]);         // side
+      face("#f28c28", [[-1, -1, far], [1, -1, far], [1, 1, far], [-1, 1, far]]);       // near end
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = iso.gap != null && dist <= 0 ? "#ff5050" : "#ffa040";
+      ctx.fillText(iso.gap == null ? "emitter: enter Gap c0 for its distance" : `emitter      ${gridUm(dist)} from the slide`, 8, 40);
+    }
+    ctx.fillStyle = "#d8bc74"; ctx.fillText(`- - original  Y ${(g.origin_steps.y || 0).toFixed(0)} steps`, 8, 14);
+    ctx.fillStyle = "#6cbcf4";
+    ctx.fillText(`--- actual    Y ${iso.dy > 0 ? "+" : ""}${gridUm(iso.dy)}${iso.lean ? ` · last column ${iso.lean > 0 ? "+" : ""}${gridUm(iso.lean)}` : ""}`, 8, 27);
+  }
+
+  // The stage, 30 times a second (it comes with the tracker telemetry). Painted
+  // once per screen frame at most, and only when it moved and can be seen.
+  function gridStage(s) {
+    const st = gridS.status;
+    if (!st) return;
+    const was = st.position || {};
+    if (was.x === s.x && was.y === s.y && was.z === s.z && gridS.cell === s.cell) return;
+    st.position = { x: s.x, y: s.y, z: s.z };
+    gridS.cell = s.cell;                    // the cell in hand, ahead of the status poll
+    if (gridS.painting || $("grid-canvas").offsetParent === null) return;
+    gridS.painting = true;
+    requestAnimationFrame(() => { gridS.painting = false; gridPaint(); });
   }
 
   // Manual lists only scripts without variables; Auto lists all, templates as "~ name".
@@ -5707,7 +6115,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const sel = $("grid-script-sel"), auto = gridS.mode === "auto";
     const want = sel.dataset.want || sel.value;
     const list = gridS.scripts.filter(s => auto || !(s.vars || []).length);
-    sel.innerHTML = `<option value="">Choose script…</option>` + list.map(s =>
+    sel.innerHTML = `<option value="">${auto && gridS.design === "trigger" ? "No script (move only)" : "Choose script…"}</option>` + list.map(s =>
       `<option value="${s.name}">${(s.vars || []).length ? "~ " : ""}${s.name}</option>`).join("");
     sel.value = list.some(s => s.name === want) ? want : "";
     gridRenderVars();
@@ -5720,30 +6128,118 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   // One row per variable of the chosen script, plus the slide distance.
+  // ── Y, in microns or as a field ──
+  // Microns and kV/cm keep their own values, so switching never reads one as the other.
+  const gridYName = () => gridS.yUnit === "kv" ? GRID_E : GRID_Y;
+  const gridField = () => gridS.yUnit === "kv" ? { kv: gridS.kv } : null;
+
+  // The Y row as start, per column, per row. A range is spread over the grid's
+  // columns, its rows, or every cell (row by row).
+  function gridYRamp() {
+    const q = gridS.ramps[gridYName()] || {}, g = gridDef();
+    if (!q.range) return { base: q.base || 0, d_col: q.d_col || 0, d_row: q.d_row || 0 };
+    const cols = g ? g.cols : 1, rows = g ? g.rows : 1, over = q.over || "cols", from = q.from || 0;
+    const n = over === "cols" ? cols : over === "rows" ? rows : rows * cols, step = n > 1 ? ((q.to || 0) - from) / (n - 1) : 0;
+    return { base: from, d_col: over === "rows" ? 0 : step, d_row: over === "rows" ? step : over === "cells" ? step * cols : 0 };
+  }
+
+  // E = kV / (Gap c0 + Y), as field_y_um in gridarray.py. Null: something is missing.
+  function gridFieldY(e) {
+    const gap = (gridDef() || {}).gap_left_um;
+    return gridS.kv > 0 && gap > 0 && e > 0 ? gridS.kv * 1e4 / e - gap : null;
+  }
+
+  function gridYAt(r, c) {
+    const q = gridYRamp(), v = q.base + q.d_col * c + q.d_row * r;
+    return gridS.yUnit === "kv" ? { e: v, y: gridFieldY(v) } : { e: null, y: v };
+  }
+
+  const gridYText = (e, y) => (e == null ? "" : ` · ${+e.toFixed(2)} kV/cm`) + ` · Y ${y == null ? "not set" : gridUm(y)}`;
+
+  // Under the switch: what is missing, or the distances the fields come to.
+  function gridYHint() {
+    const g = gridDef(), lhs = gridS.design === "lhs", q = gridS.lhsVars[GRID_E] || {};
+    const gap = (g || {}).gap_left_um, es = lhs ? (q.vary ? [q.min, q.max] : [q.min || 0])
+      : g ? [[0, 0], [0, g.cols - 1], [g.rows - 1, 0], [g.rows - 1, g.cols - 1]].map(([r, c]) => gridYAt(r, c).e) : [];
+    let text = "", cls = "";
+    if (gridS.yUnit === "kv") {
+      text = !(gridS.kv > 0) ? "enter the kV" : !(gap > 0) ? "enter Gap c0, then Apply grid" : es.some(e => !(e > 0)) ? "kV/cm must be above 0 in every cell" : "";
+      cls = text ? "err" : "ok";
+      if (!text && es.length) {
+        const ys = es.map(gridFieldY), lo = Math.min(...ys), hi = Math.max(...ys);
+        text = `distance ${gridUm(lo + gap)} to ${gridUm(hi + gap)} · Y ${gridUm(lo)} to ${gridUm(hi)}`;
+      }
+    }
+    for (const el of document.querySelectorAll(".grid-y-hint")) setMsg(el, text, `grid-y-hint ${cls}`);
+  }
+
+  // The row above Y: microns or kV/cm, the kV, and (not for LHS) steps or a range.
+  function gridYSwitch(body, lhs) {
+    const tr = document.createElement("tr"), td = document.createElement("td"), row = document.createElement("div");
+    tr.className = "grid-y"; td.colSpan = 4; row.className = "grid-row";
+    const q = gridS.ramps[gridYName()] = gridS.ramps[gridYName()] || { base: 0, d_col: 0, d_row: 0 };
+    const seg = (id, options, value, title, pick) => {
+      const box = document.createElement("span");
+      box.className = "grid-tabs"; box.title = title; box.dataset.seg = id;
+      for (const [v, text] of options) {
+        const b = document.createElement("button");
+        b.className = "btn btn-sm" + (v === value ? " active" : ""); b.textContent = text; b.dataset.v = v;
+        b.addEventListener("click", () => { pick(v); gridS.plan = null; gridPersist(); gridRenderVars(); gridRenderDetail(); });
+        box.appendChild(b);
+      }
+      row.appendChild(box);
+    };
+    seg("unit", [["um", "µm"], ["kv", "kV/cm"]], gridS.yUnit,
+      "Set Y as a distance, or as an estimated field: kV / (Gap c0 + Y)", v => { gridS.yUnit = v; });
+    if (gridS.yUnit === "kv") {
+      const label = document.createElement("label"), inp = document.createElement("input");
+      label.title = "The voltage you have set on the supply. The app does not control it.";
+      inp.type = "number"; inp.min = 0; inp.step = "any"; inp.value = gridS.kv || ""; inp.placeholder = "required"; inp.className = "grid-kv";
+      inp.addEventListener("input", () => { gridS.kv = Number(inp.value) || 0; gridS.plan = null; gridPersist(); gridYHint(); gridLhsMsg(); gridRenderDetail(); });
+      label.append("kV", inp); row.appendChild(label);
+    }
+    if (!lhs) seg("fill", [["steps", "Steps"], ["range", "Range"]], q.range ? "range" : "steps",
+      "Steps: a start, plus so much per column and row. Range: from one value to another, spread over the grid.", v => { q.range = v === "range"; });
+    const hint = document.createElement("div");
+    hint.className = "grid-y-hint msg";
+    td.append(row, hint); tr.appendChild(td); body.appendChild(tr);
+  }
+
   function gridRenderVars() {
     const body = $("grid-vars");
     body.textContent = "";
-    for (const name of [...gridScriptVars(), GRID_Y]) {
+    for (const name of [...gridScriptVars(), gridYName()]) {
+      if (name === gridYName()) gridYSwitch(body, false);
       const ramp = gridS.ramps[name] = gridS.ramps[name] || { base: 0, d_col: 0, d_row: 0 };
       const tr = document.createElement("tr");
       const th = document.createElement("td");
       th.textContent = gridLabel(name);
       if (name === GRID_Y) th.title = "Slide distance, from the origin's Y. Negative is closer.";
+      if (name === GRID_E) th.title = "Estimated field. Higher is closer.";
       tr.appendChild(th);
-      for (const k of ["base", "d_col", "d_row"]) {
+      for (const k of ramp.range ? ["from", "to"] : ["base", "d_col", "d_row"]) {
         const td = document.createElement("td"), inp = document.createElement("input");
-        inp.type = "number"; inp.step = "any"; inp.value = ramp[k];
+        inp.type = "number"; inp.step = "any"; inp.value = ramp[k] ?? "";
+        if (ramp.range) inp.placeholder = k;
         inp.setAttribute("aria-label", `${name} ${k}`);
         inp.addEventListener("input", () => {
           ramp[k] = Number(inp.value) || 0;
-          gridS.plan = null; gridPersist(); gridRenderDetail();
+          gridS.plan = null; gridPersist(); gridYHint(); gridRenderDetail();
         });
         td.appendChild(inp); tr.appendChild(td);
+      }
+      if (ramp.range) {
+        const td = document.createElement("td"), sel = document.createElement("select");
+        sel.title = "What the range is spread over";
+        for (const [v, text] of [["cols", "columns"], ["rows", "rows"], ["cells", "all cells"]]) sel.add(new Option(text, v));
+        sel.value = ramp.over || "cols"; sel.className = "grid-over";
+        sel.addEventListener("change", () => { ramp.over = sel.value; gridS.plan = null; gridPersist(); gridYHint(); gridRenderDetail(); });
+        td.appendChild(sel); tr.appendChild(td);
       }
       body.appendChild(tr);
     }
     gridNpvRows(body, 3);
-    gridRenderLhs();
+    gridRenderLhs(); gridYHint();
   }
 
   // The script's non-programmable values, read-only: they are changed in the script.
@@ -5762,7 +6258,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function gridRenderLhs() {
     const body = $("grid-lhs-vars");
     body.textContent = "";
-    for (const name of [...gridScriptVars(), GRID_Y]) {
+    for (const name of [...gridScriptVars(), gridYName()]) {
+      if (name === gridYName()) gridYSwitch(body, true);
       const q = gridS.lhsVars[name] = gridS.lhsVars[name] || { vary: false, min: 0, max: 0 };
       const tr = document.createElement("tr"), th = document.createElement("td");
       th.textContent = gridLabel(name);
@@ -5785,23 +6282,24 @@ $("btn-tracker-save").addEventListener("click", async () => {
     gridLhsMsg();
   }
 
-  function gridLhsChanged() { gridS.plan = null; gridPersist(); gridLhsMsg(); gridRenderDetail(); }
+  function gridLhsChanged() { gridS.plan = null; gridPersist(); gridLhsMsg(); gridYHint(); gridRenderDetail(); }
 
   function gridLhsRequest() {
     const pick = name => gridS.lhsVars[name] || { vary: false, min: 0, max: 0 };
-    return { vars: Object.fromEntries(gridScriptVars().map(n => [n, pick(n)])), y_um: pick(GRID_Y),
+    return { vars: Object.fromEntries(gridScriptVars().map(n => [n, pick(n)])), y_um: pick(gridYName()),
       replicates: gridNum("grid-lhs-reps") || 1, seed: gridNum("grid-lhs-seed") };
   }
 
   // The generated design, only while the selection, script and settings it was made from still hold.
-  const gridLhsSig = () => JSON.stringify([[...gridS.sel].sort(), $("grid-script-sel").value, gridLhsRequest()]);
+  const gridLhsSig = () => JSON.stringify([[...gridS.sel].sort(), $("grid-script-sel").value, gridLhsRequest(),
+    gridField(), gridField() && (gridDef() || {}).gap_left_um]);
   const gridLhsCurrent = () => gridS.lhs && gridS.lhs.sig === gridLhsSig() ? gridS.lhs.d : null;
 
   function gridLhsMsg() {
     const d = gridLhsCurrent(), el = $("grid-lhs-msg");
     if (!d) { el.textContent = gridS.lhs ? "Changed since Generate: generate again" : ""; return; }
     el.textContent = `${d.n_points} points × ${d.replicates} = ${Object.keys(d.assign).length} cells`
-      + ` · varies ${d.varied.map(n => n === "y_um" ? "Y" : n).join(", ")} · seed ${d.seed}`
+      + ` · varies ${d.varied.map(n => n === "y_um" ? "Y" : n === "field_kv_cm" ? "kV/cm" : n).join(", ")} · seed ${d.seed}`
       + (d.unused.length ? ` · ${d.unused.length} selected cell(s) left out` : "");
   }
 
@@ -5818,11 +6316,37 @@ $("btn-tracker-save").addEventListener("click", async () => {
     gridLhsMsg(); gridDraw(); gridRenderDetail();
   }
 
+  // The trackers there are now. The chosen one stays chosen while it is missing.
+  function gridFillTrackers() {
+    const sel = $("grid-t-tracker"), names = trackersCache.map(t => t.name), sig = JSON.stringify(names);
+    if (sel.dataset.sig === sig) return;
+    sel.dataset.sig = sig;
+    sel.textContent = "";
+    for (const n of ["", ...names]) sel.add(new Option(n || "Choose tracker…", n));
+    sel.value = names.includes(sel.dataset.want) ? sel.dataset.want : "";
+  }
+
+  const gridMs = v => v == null ? "–" : `${+v.toFixed(0)} ms`;
+  const gridTrigText = t => `react ${gridMs(t.react_ms)} · travel ${gridMs(t.travel_ms)} · plug ${gridMs(t.plug_ms)} · spare ${t.spare_ms > 0 ? "+" : ""}${gridMs(t.spare_ms)}`;
+
+  // Is the stage quick enough? The last move's times, and the worst so far.
+  function gridTrigMsg() {
+    const t = gridS.status && gridS.status.trigger, el = $("grid-t-msg");
+    if (!t) return setMsg(el, "");
+    const parts = [t.last ? gridTrigText(t.last) : t.waiting ? "waiting for the first plug" : ""];
+    if (t.worst_spare_ms != null) parts.push(`worst ${t.worst_spare_ms > 0 ? "+" : ""}${gridMs(t.worst_spare_ms)}`);
+    if (t.missed) parts.push(`${t.missed} missed`);
+    setMsg(el, parts.filter(Boolean).join(" · "), t.missed || t.worst_spare_ms < 0 ? "err" : "ok");
+  }
+
   function gridSetDesign(design) {
     gridS.design = design;
     for (const b of $("grid-design").querySelectorAll("button")) b.classList.toggle("active", b.dataset.design === design);
-    $("grid-ramp").hidden = design !== "ramp";
+    $("grid-ramp").hidden = design === "lhs";         // a trigger run's values are a ramp's
     $("grid-lhs").hidden = design !== "lhs";
+    $("grid-trigger").hidden = design !== "trigger";
+    $("grid-auto").classList.toggle("triggered", design === "trigger");
+    gridFillScripts(); gridFillTrackers(); gridSyncButtons();
     gridS.plan = null; gridLhsMsg(); gridDraw(); gridRenderDetail();
   }
 
@@ -5865,12 +6389,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function gridAutoRequest() {
     const vars = {};
     for (const name of gridScriptVars()) vars[name] = gridS.ramps[name] || {};
-    return { cells: [...gridS.sel], script: $("grid-script-sel").value, vars, y_um: gridS.ramps[GRID_Y] || {},
+    return { cells: [...gridS.sel], script: $("grid-script-sel").value, vars, y_um: gridYRamp(), field: gridField(),
       order: { first: $("grid-order").value, serpentine: $("grid-serp").checked },
       waits_ms: Object.fromEntries(Object.entries(GRID_WAITS).map(([k, id]) => [k, gridNum(id) || 0])),
       stage: { speed: gridNum("grid-speed"), accel: gridNum("grid-accel") },
-      split: $("grid-split").checked, record: gridRecordRequest(),
-      design: gridS.design, lhs: gridLhsRequest() };
+      split: $("grid-split").checked && $("grid-record").checked, save: $("grid-record").checked, record: gridRecordRequest(),
+      design: gridS.design, lhs: gridLhsRequest(),
+      trigger: { tracker: $("grid-t-tracker").value, edge: $("grid-t-edge").value, delay_ms: gridNum("grid-t-delay"),
+        min_gap_ms: gridNum("grid-t-gap"), keep_pumps: $("grid-t-keep").checked } };
   }
 
   // The auto run a cell last belonged to: its outline lights on hover.
@@ -5892,11 +6418,12 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const d = gridLhsCurrent(), at = d && d.assign[hit.key];
       if (at) {
         const pt = d.points[at[0]];
-        text += ` · point ${at[0] + 1} rep ${at[1] + 1} · Y ${gridUm(pt.y_um)}`;
+        text += ` · point ${at[0] + 1} rep ${at[1] + 1}${gridYText(pt.field_kv_cm, pt.y_um)}`;
         for (const [name, v] of Object.entries(pt.vars)) text += ` · ${name} = ${gridFmt(v)}`;
       } else if (d) text += " · not in the design";
     } else if (gridS.mode === "auto") {
-      text += ` · Y ${gridUm(gridRamp(GRID_Y, hit.row, hit.col))}`;
+      const at = gridYAt(hit.row, hit.col);
+      text += gridYText(at.e, at.y);
       for (const name of gridScriptVars()) text += ` · ${name} = ${+gridRamp(name, hit.row, hit.col).toFixed(4)}`;
     }
     el.textContent = text;
@@ -5972,11 +6499,18 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("grid-script-sel").dataset.want = e.script;
     if (e.design === "lhs") {
       const l = e.lhs;
-      gridS.lhsVars = { ...gridS.lhsVars, ...structuredClone(l.vars), [GRID_Y]: structuredClone(l.y_um) };
+      gridS.lhsVars = { ...gridS.lhsVars, ...structuredClone(l.vars), [e.field ? GRID_E : GRID_Y]: structuredClone(e.field ? l.field_kv_cm : l.y_um) };
       $("grid-lhs-reps").value = l.replicates; $("grid-lhs-seed").value = l.seed;
       gridS.sel = new Set(e.cells.filter(k => !gridDone(k))); gridSelCount();
-    } else gridS.ramps = { ...gridS.ramps, ...structuredClone(e.vars || {}), [GRID_Y]: structuredClone(e.y_um) };
-    gridSetDesign(e.design === "lhs" ? "lhs" : "ramp");
+    } else gridS.ramps = { ...gridS.ramps, ...structuredClone(e.vars || {}), [e.field ? GRID_E : GRID_Y]: structuredClone(e.field ? e.field.ramp : e.y_um) };
+    gridS.yUnit = e.field ? "kv" : "um";
+    if (e.field) gridS.kv = e.field.kv;
+    if (e.trigger) {
+      for (const [k, id] of Object.entries(GRID_TRIGGER)) $(id).value = e.trigger[k];
+      $("grid-t-tracker").dataset.want = e.trigger.tracker; $("grid-t-tracker").dataset.sig = "";
+      $("grid-t-keep").checked = e.trigger.keep_pumps;
+    }
+    gridSetDesign(e.design || "ramp");
     for (const [k, id] of Object.entries(GRID_WAITS)) $(id).value = e.waits_ms[k];
     $("grid-order").value = e.order.first; $("grid-serp").checked = !!e.order.serpentine;
     $("grid-speed").value = e.stage.speed ?? ""; $("grid-accel").value = e.stage.accel ?? "";
@@ -5995,6 +6529,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
     head.append(tag(run.mode), document.createTextNode(run.script || ""),
       document.createTextNode(gridClock(run, run.t_start_ns)), tag(run.status, run.status));
     const vars = Object.entries(run.vars || {});
+    if (run.field_kv_cm != null) head.append(document.createTextNode(`${+run.field_kv_cm.toFixed(2)} kV/cm at ${run.kv} kV`));
+    if (run.trigger) head.append(document.createTextNode(gridTrigText(run.trigger)));
     if (run.lhs_point != null) head.append(tag(`LHS ${run.lhs_point + 1}.${run.replicate + 1}`));
     if (vars.length) head.append(document.createTextNode(vars.map(([k, v]) => `${k} = ${gridFmt(v)}`).join(", ")));
     if (run.clip) head.append(tag(run.clip_state === "done" ? "clip saved" : `clip ${run.clip_state || ""}`), document.createTextNode(run.clip));
@@ -6016,11 +6552,28 @@ $("btn-tracker-save").addEventListener("click", async () => {
 
   async function gridFetchPlan(key) {
     const req = gridAutoRequest();
-    if (!req.script) return;
+    if (!req.script && req.design !== "trigger") return;
     try {
       const p = await api("POST", "/api/oneoffs/grid/plan", { ...req, cell: key });
       if (gridS.detail === key) { gridS.plan = p; gridRenderDetail(); }
     } catch (e) { if (gridS.detail === key) { gridS.plan = { cell: key, error: e.message }; gridRenderDetail(); } }
+  }
+
+  // The Y (µm from the origin) automatic mode has planned at a cell; null when
+  // none is set (manual mode, or the Y row left at 0), so Y is left alone.
+  function gridPlannedY(key) {
+    if (gridS.mode !== "auto") return null;
+    if (gridS.design === "lhs") {
+      const q = gridS.lhsVars[gridYName()] || {}, d = gridLhsCurrent(), hit = d && d.assign[key];
+      return hit && (q.vary || q.min) ? d.points[hit[0]].y_um : null;
+    }
+    const q = gridYRamp(), [r, c] = key.slice(1).split("c").map(Number);
+    return q.base || q.d_col || q.d_row ? gridYAt(r, c).y : null;
+  }
+
+  async function gridMoveTo(key) {
+    try { await api("POST", "/api/oneoffs/grid/move", { cell: key, y_um: gridPlannedY(key) }); } catch (e) { toast(e.message, "err"); }
+    gridPoll();
   }
 
   // The line under Apply grid: the clicked cell, and the button that goes there.
@@ -6029,7 +6582,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
     $("btn-grid-move").disabled = !cell || !!(gridS.status && gridS.status.busy);
     if (!cell) { $("grid-move-cell").textContent = "click a cell"; return; }
     const [r, c] = key.slice(1).split("c").map(Number);
-    $("grid-move-cell").textContent = `Row ${r}, column ${c} · X ${gridUm(c * g.pitch_x_um)} · Z ${gridUm(r * g.pitch_z_um)}`;
+    const y = gridPlannedY(key);
+    $("grid-move-cell").textContent = `Row ${r}, column ${c} · X ${gridUm(c * g.pitch_x_um)} · Z ${gridUm(r * g.pitch_z_um)}${y == null ? "" : ` · Y ${gridUm(y)}`}`;
   }
 
   function gridRenderDetail() {
@@ -6061,7 +6615,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     for (const run of [...runs].reverse()) box.appendChild(gridRunBlock(run));
     box.hidden = !runs.length;
     // In automatic mode, what WILL happen here, greyed.
-    if (gridS.mode === "auto" && $("grid-script-sel").value
+    if (gridS.mode === "auto" && ($("grid-script-sel").value || gridS.design === "trigger" && $("grid-t-tracker").value)
         && !(gridS.design === "lhs" && !(gridLhsCurrent() || {assign: {}}).assign[key])) {
       const p = gridS.plan && gridS.plan.cell === key ? gridS.plan : null;
       if (!p) { gridFetchPlan(key); return; }
@@ -6070,7 +6624,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       note.className = "subtle grid-planned";
       note.textContent = p.error ? `Cannot run here: ${p.error}`
         : `Planned` + (p.lhs_point != null ? ` · LHS point ${p.lhs_point + 1} rep ${p.replicate + 1}` : "")
-          + ` · Y ${gridUm(p.y_um)}` + (p.tilt_um ? ` (${p.tilt_um > 0 ? "+" : ""}${gridUm(p.tilt_um)} tilt)` : "") + Object.entries(p.vars).map(([k, v]) => ` · ${k} = ${gridFmt(v)}`).join("");
+          + gridYText(p.field_kv_cm, p.y_um) + (p.tilt_um ? ` (${p.tilt_um > 0 ? "+" : ""}${gridUm(p.tilt_um)} tilt)` : "") + Object.entries(p.vars).map(([k, v]) => ` · ${k} = ${gridFmt(v)}`).join("");
       box.appendChild(note);
       if (!p.error) box.appendChild(gridStepsTable(p.steps, null));
     }
@@ -6079,14 +6633,21 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function gridSyncButtons() {
     const s = gridS.status || {}, busy = !!s.busy, auto = gridS.mode === "auto";
     const run = $("btn-grid-run");
-    run.textContent = busy && s.job !== "markers" ? "Stop" : auto ? "Start Scripts" : "Run Script";
+    run.textContent = busy && s.job !== "markers" ? "Stop" : !$("grid-record").checked ? (auto ? "Start Test" : "Run Test")
+      : auto ? (gridS.design === "trigger" ? "Start" : "Start Scripts") : "Run Script";
+    $("grid-split").disabled = !$("grid-record").checked;
     run.classList.toggle("btn-go", !busy); run.classList.toggle("btn-stop", busy && s.job !== "markers");
     run.disabled = busy && s.job === "markers";
     const mk = $("btn-grid-markers");
     mk.textContent = busy && s.job === "markers" ? "Stop" : "Spray markers";
     mk.disabled = busy && s.job !== "markers";
+    const tx = $("btn-grid-text");
+    tx.textContent = busy ? "Stop" : "Spray text"; tx.classList.toggle("btn-stop", busy);
+    gridTextMsg();
     for (const id of ["btn-grid-origin", "btn-grid-apply", "btn-grid-reset"]) $(id).disabled = busy;
-    gridMoveRow();
+    for (const b of $("grid-ws").querySelectorAll("button")) b.disabled = busy;
+    $("btn-grid-ws-clear").disabled = busy;
+    gridMoveRow(); gridTrigMsg();
     const where = s.cell ? ` · ${s.cell.replace("marker_", "marker ")}` : "";
     setMsg($("grid-status"), s.error ? s.error
       : busy ? `${s.job}${where}${s.total > 1 ? ` · ${s.done}/${s.total}` : ""}` : "", s.error ? "err" : "ok");
@@ -6098,11 +6659,13 @@ $("btn-tracker-save").addEventListener("click", async () => {
     let s;
     try { s = await api("GET", "/api/oneoffs/grid/status"); } catch (e) { return; }
     const moved = !gridS.status || gridS.status.cell !== s.cell || gridS.status.busy !== s.busy;
-    const was = gridHere();
+    const at = JSON.stringify((gridS.status || {}).position);
     gridS.status = s;
+    gridFillTrackers();
     if (s.rev !== gridS.rev) {
       try { gridApply(await api("GET", "/api/oneoffs/grid/data")); } catch (e) { /* next tick */ }
-    } else if (moved || was !== gridHere()) gridDraw();
+    } else if (moved) gridDraw();           // a marker being sprayed changes colour
+    else if (at !== JSON.stringify(s.position)) gridPaint();
     gridSyncButtons();
   }
 
@@ -6111,18 +6674,19 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
       else if (gridS.mode === "auto") {
         const req = gridAutoRequest();
-        if (!req.script) return toast("Choose a script first", "err");
+        if (req.design === "trigger" ? !req.trigger.tracker : !req.script)
+          return toast(req.design === "trigger" ? "Choose the tracker that triggers the move" : "Choose a script first", "err");
         if (!req.cells.length) return toast("Select the cells to run on first", "err");
         if (req.design === "lhs" && !gridLhsCurrent()) return toast("Generate the LHS design for this selection first", "err");
         const r = await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/auto/start",
-          { ...req, confirm_rerun }), "Run again on finished cells?");
-        if (r) { gridS.sel.clear(); gridSelCount(); gridSetSelecting(false); }
+          { ...req, confirm_rerun }), "Start anyway?");
+        if (r && req.save) { gridS.sel.clear(); gridSelCount(); gridSetSelecting(false); }   // a test is often run again
       } else {
         const script = $("grid-script-sel").value, cell = gridS.detail;
         if (!cell || cell.startsWith("marker_")) return toast("Click a cell first", "err");
         if (!script) return toast("Choose a script first", "err");
         await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/run",
-          { cell, script, split: $("grid-split").checked, record: gridRecordRequest(), confirm_rerun }),
+          { cell, script, split: $("grid-split").checked && $("grid-record").checked, save: $("grid-record").checked, record: gridRecordRequest(), confirm_rerun }),
           "Run again in this cell?");
       }
     } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
@@ -6134,7 +6698,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     try {
       if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
       else await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/markers/start",
-        { settings, corners, confirm_rerun }), "Spray this marker again?");
+        { settings, corners, confirm_rerun }), "Spray anyway?");
     } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
     gridPoll();
   }
@@ -6190,12 +6754,13 @@ $("btn-tracker-save").addEventListener("click", async () => {
     await gridRefreshScripts();
     gridSetMode(gridS.mode);
     gridSetDesign(gridS.design);
+    gridSetWhat(gridS.what);
     gridWaitSummary();
 
     $("btn-grid-origin").addEventListener("click", () => gridDefine(true));
     $("btn-grid-apply").addEventListener("click", () => gridDefine(false));
     $("btn-grid-reset").addEventListener("click", async () => {
-      const recorded = gridDef() && (Object.values(gridS.data.cells || {}).some(c => (c.runs || []).length)
+      const recorded = ((gridS.data || {}).texts || []).length || gridDef() && (Object.values(gridS.data.cells || {}).some(c => (c.runs || []).length)
         || Object.keys((gridS.data.markers || {}).corners || {}).length);
       if (!await askConfirm({ title: "Reset the grid?",
         body: recorded ? "The current grid_data.json, with its runs, is kept as grid_data_<time>.json."
@@ -6206,12 +6771,34 @@ $("btn-tracker-save").addEventListener("click", async () => {
         setMsg($("grid-msg"), "Grid reset", "ok");
       } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
     });
-    $("btn-grid-run").addEventListener("click", gridRun);
-    $("btn-grid-move").addEventListener("click", async () => {
-      try { await api("POST", "/api/oneoffs/grid/move", { cell: gridS.detail }); } catch (e) { toast(e.message, "err"); }
-      gridPoll();
+    $("btn-grid-max").addEventListener("click", () => { $("grid-speed").value = $("grid-accel").value = STAGE_MAX; gridPersist(); });
+    $("btn-grid-3d").addEventListener("click", e => {
+      gridS.view3d = !gridS.view3d;
+      e.target.textContent = gridS.view3d ? "2D" : "3D";
+      $("grid-canvas").classList.toggle("iso", gridS.view3d);
+      gridPersist(); gridDraw();
     });
+    const setWs = async body => {
+      try { gridApply(await api("POST", "/api/oneoffs/grid/workspace", body)); } catch (e) { toast(e.message, "err"); }
+    };
+    for (const b of $("grid-ws").querySelectorAll("button"))
+      b.addEventListener("click", () => { $("grid-center").checked = true; gridPersist(); setWs({ corner: b.dataset.corner }); });
+    $("grid-record").addEventListener("change", gridSyncButtons);
+    $("grid-record").checked = true;        // some browsers keep a form's state over a reload
+    $("btn-grid-ws-clear").addEventListener("click", () => setWs({ clear: true }));
+    $("grid-t-tracker").addEventListener("change", e => {
+      e.target.dataset.want = e.target.value; gridS.plan = null; gridPersist(); gridRenderDetail();
+    });
+    $("btn-grid-run").addEventListener("click", gridRun);
+    $("btn-grid-move").addEventListener("click", () => gridMoveTo(gridS.detail));
     $("btn-grid-markers").addEventListener("click", () => gridMarkers(null));
+    $("btn-grid-text").addEventListener("click", gridText);
+    for (const b of $("grid-what").querySelectorAll("button"))
+      b.addEventListener("click", () => { gridSetWhat(b.dataset.what); gridPersist(); });
+    let textTimer = null;
+    for (const id of Object.values(GRID_TEXT))
+      $(id).addEventListener("input", () => { clearTimeout(textTimer); textTimer = setTimeout(() => { gridPersist(); gridTextPlan(); }, 200); });
+    $("grid-m-speed").addEventListener("input", gridTextMsg);
     for (const b of $("grid-mode").querySelectorAll("button"))
       b.addEventListener("click", () => { gridSetMode(b.dataset.mode); gridPersist(); });
     for (const b of $("grid-design").querySelectorAll("button"))
@@ -6231,7 +6818,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
         if (!gridDone(gridKey(r, c))) gridS.sel.add(gridKey(r, c));
       gridSelCount(); gridDraw();
     });
-    const settings = [...Object.values(GRID_WAITS), ...Object.values(GRID_MARKERS), "grid-order",
+    const settings = [...Object.values(GRID_WAITS), ...Object.values(GRID_MARKERS), ...Object.values(GRID_TRIGGER),
+      "grid-t-keep", "grid-ws-fit", "grid-center", "grid-order",
       "grid-serp", "grid-speed", "grid-accel", "grid-split"];
     for (const id of settings) $(id).addEventListener("change", () => { gridWaitSummary(); gridPersist(); gridDraw(); });
 
@@ -6266,8 +6854,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       }
       gridS.detail = hit.key; gridS.plan = null;
       gridDraw(); gridRenderDetail();
-      try { await api("POST", "/api/oneoffs/grid/move", { cell: hit.key }); } catch (err) { toast(err.message, "err"); }
-      gridPoll();
+      gridMoveTo(hit.key);
     });
 
     // The workspace is the Recording tab's Folder: follow it.

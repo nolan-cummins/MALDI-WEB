@@ -269,6 +269,7 @@
               <div id="tracker-add-menu" class="dropdown" role="menu" hidden>
                 <button role="menuitem" data-new-tracker="gate">Line gate<span>one line across the channel</span></button>
                 <button role="menuitem" data-new-tracker="array">Array<span>start + end gates along the channel</span></button>
+                <button role="menuitem" data-new-tracker="square">Square wave<span>a test signal, nothing to draw</span></button>
               </div>
             </div>
           </div>
@@ -286,6 +287,13 @@
                 Bx <input id="trk-bx" type="number" /> By <input id="trk-by" type="number" />
                 <button id="btn-trk-fit-gate" class="btn btn-sm"
                   title="Snap the gate to the detected channel walls: wall to wall, and square to the flow, so the sampled strip has a constant width along its length. Opt-in only , a hand-placed gate (at the needle tip, say) is never moved unless you ask.">Fit to walls</button>
+              </div>
+              <div id="trk-wave-fields" class="gate-grid" hidden>
+                <label>Amplitude <input id="trk-w-amplitude" type="number" step="any" min="0" title="Grey levels above and below Offset" /></label>
+                <label>Offset <input id="trk-w-offset" type="number" step="any" min="0" title="Middle of the wave, in grey levels" /></label>
+                <label>Period (ms) <input id="trk-w-period" type="number" step="any" min="20" title="One full cycle, high then low. Read once per camera frame, so keep it well above the frame time." /></label>
+                <label>Duty (%) <input id="trk-w-duty" type="number" step="any" min="1" max="99" title="Share of the period spent high" /></label>
+                <label>Noise <input id="trk-w-noise" type="number" step="any" min="0" title="Random grey levels added (standard deviation), to test flicker at the threshold" /></label>
               </div>
               <div id="trk-array-fields" class="array-fields" hidden>
                 <div class="array-gate-row">
@@ -590,35 +598,51 @@
           </fieldset>
           <fieldset class="groupbox" id="grid-box">
             <legend>Array-wise (hybrid)</legend>
-            <div class="grid-row">
-              <button id="btn-grid-origin" class="btn btn-sm" title="Use the stage position now as cell 0,0. The stage's own zero is not changed.">Set origin</button>
-              <span id="grid-origin" class="subtle" title="Origin in stage steps">no origin</span>
+            <div id="grid-what" class="grid-tabs" role="group" title="Grid: an array of cells. Text: a word sprayed in the middle of the workspace.">
+              <button class="btn btn-sm active" data-what="grid">Grid</button><button class="btn btn-sm" data-what="text">Text</button>
             </div>
-            <div class="grid-fields">
+            <div class="grid-row grid-only">
+              <button id="btn-grid-origin" class="btn btn-sm" title="Use the stage position now as cell 0,0. The stage's own zero is not changed.">Set origin</button>
+              <span id="grid-origin" class="subtle" title="Stage steps. Centered: the workspace's bottom-left corner, and cell 0,0 from it.">no origin</span>
+            </div>
+            <div class="grid-row">
+              <span class="subtle" title="The area you can print on. Jog to three corners and press a number at each; the fourth fills itself in.">Workspace</span>
+              <span id="grid-ws" class="grid-tabs"><button class="btn btn-sm" data-corner="1" title="Corner 1: the stage position now">1</button><button class="btn btn-sm" data-corner="2" title="Corner 2: the stage position now">2</button><button class="btn btn-sm" data-corner="3" title="Corner 3: the stage position now">3</button><button class="btn btn-sm" data-corner="4" title="Corner 4: the stage position now">4</button></span>
+              <button id="btn-grid-ws-clear" class="btn btn-sm" title="Forget the corners">Clear</button>
+              <label class="grid-check" title="Preview: the whole workspace. Off: zoom in on the array."><input id="grid-ws-fit" type="checkbox" checked /> Show all</label>
+              <span id="grid-ws-msg" class="msg" title="Workspace size, and the space left around the outer cells (left, right, top, bottom as drawn)"></span>
+            </div>
+            <div class="grid-fields text-only">
+              <label title="Letters, digits and - + . ! ? Reads the right way round on the sprayed side.">Text<input id="grid-x-text" type="text" maxlength="40" value="Texas" spellcheck="false" /></label>
+              <label title="From the bottom of the text to its top, line thickness included">Height (&micro;m)<input id="grid-x-height" type="number" min="0" step="any" value="2000" /></label>
+            </div>
+            <div class="grid-fields grid-only">
               <label title="Stage direction for the next column. Seen from the emitter, &minus;X moves the stage right, so the spots run left on the slide.">Columns<select id="grid-dir-x"><option value="-1">&minus;X (spots run left)</option><option value="1">+X (spots run right)</option></select></label>
               <label title="Stage direction for the next row. &minus;Z moves the stage down, so the spots run up the slide.">Rows<select id="grid-dir-z"><option value="-1">&minus;Z (spots run up)</option><option value="1">+Z (spots run down)</option></select></label>
               <label>Pitch X (&micro;m)<input id="grid-pitch-x" type="number" min="0" step="any" value="500" /></label>
               <label>Pitch Z (&micro;m)<input id="grid-pitch-z" type="number" min="0" step="any" value="500" /></label>
               <label>Columns<input id="grid-cols" type="number" min="1" max="200" step="1" value="8" /></label>
               <label>Rows<input id="grid-rows" type="number" min="1" max="200" step="1" value="6" /></label>
-              <label title="Emitter-to-slide gap you measured at column 0. With the last-column gap, Y is corrected across the columns to keep the column-0 gap. Blank: no correction.">Gap c0 (&micro;m)<input id="grid-gap-left" type="number" min="0" step="any" placeholder="none" /></label>
-              <label title="Emitter-to-slide gap you measured at the last column">Gap last col (&micro;m)<input id="grid-gap-right" type="number" min="0" step="any" placeholder="none" /></label>
+              <label title="Emitter-to-slide gap you measured at the workspace's left edge, the column-0 side (at column 0 if there is no workspace). With the other gap, Y is corrected across the columns to keep the gap at column 0. On its own: the distance kV/cm needs, at the origin's Y. Blank: no correction.">Gap c0 (&micro;m)<input id="grid-gap-left" type="number" min="0" step="any" placeholder="none" /></label>
+              <label title="Emitter-to-slide gap you measured at the workspace's right edge, the last-column side (at the last column if there is no workspace)">Gap last col (&micro;m)<input id="grid-gap-right" type="number" min="0" step="any" placeholder="none" /></label>
             </div>
-            <div class="grid-row">
+            <div class="grid-row grid-only">
               <button id="btn-grid-apply" class="btn btn-sm" title="Generate the grid from these values">Apply grid</button>
+              <label class="grid-check" title="Apply grid puts the array in the middle of the workspace, at the Y the stage is at now. Off: at Set origin."><input id="grid-center" type="checkbox" checked /> Center in workspace</label>
               <button id="btn-grid-reset" class="btn btn-sm" title="No grid, no origin. A file with runs or markers is kept as grid_data_<time>.json.">Reset grid</button>
               <span id="grid-msg" class="msg"></span>
             </div>
-            <div class="grid-row">
-              <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell. With the gaps set, Y also moves by the tilt, keeping your gap." disabled>Move to</button>
+            <div class="grid-row grid-only">
+              <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell. With the gaps set, Y also moves by the tilt, keeping your gap. In Auto with a Y value set, Y goes where a run would put it." disabled>Move to</button>
               <span id="grid-move-cell" class="subtle">click a cell</span>
             </div>
             <div class="grid-canvas-wrap">
               <canvas id="grid-canvas" title="To scale, triangle marker top-left. Blue ring: the emitter. Purple outline: one auto run. Double-click: move there."></canvas>
+              <button id="btn-grid-3d" class="btn btn-sm" title="3D: the original plane (flat, at the origin's Y) and the actual one (the slide now: its Y, tilted by the gaps). All axes to the same scale.">3D</button>
               <div id="grid-hover" class="grid-hover subtle"></div>
             </div>
 
-            <div class="grid-script">
+            <div class="grid-script grid-only">
               <div id="grid-mode" class="grid-mode" role="group" title="Manual: one cell at a time. Auto: a selection of cells, with per-cell values.">
                 <button class="btn btn-sm active" data-mode="manual">Manual</button><button class="btn btn-sm" data-mode="auto">Auto</button>
               </div>
@@ -633,8 +657,18 @@
                   <button id="btn-grid-none" class="btn btn-sm">None</button>
                   <span id="grid-sel-count" class="subtle"></span>
                 </div>
-                <div id="grid-design" class="grid-tabs" role="group" title="Ramp: values step by column and row. LHS: a Latin hypercube spread over the selected cells.">
-                  <button class="btn btn-sm active" data-design="ramp">Ramp</button><button class="btn btn-sm" data-design="lhs">LHS</button>
+                <div id="grid-design" class="grid-tabs" role="group" title="Ramp: values step by column and row. LHS: a Latin hypercube spread over the selected cells. Trigger: a tracker moves the stage to the next cell.">
+                  <button class="btn btn-sm active" data-design="ramp">Ramp</button><button class="btn btn-sm" data-design="lhs">LHS</button><button class="btn btn-sm" data-design="trigger">Trigger</button>
+                </div>
+                <div id="grid-trigger" hidden>
+                  <div class="grid-fields">
+                    <label title="A line gate close to the tip works best">Tracker<select id="grid-t-tracker"></select></label>
+                    <label title="The change that means oil has arrived. Rising: the gate turns active. Falling: it turns inactive.">Move on<select id="grid-t-edge"><option value="rising">Rising</option><option value="falling">Falling</option></select></label>
+                    <label title="From the plug at the gate to the move: the time it takes to flow from the gate to the tip. The pipeline's own latency counts toward it.">Delay (ms)<input id="grid-t-delay" type="number" min="0" step="any" value="0" /></label>
+                    <label title="Ignore triggers sooner than this after the last one (flicker at the threshold)">Min gap (ms)<input id="grid-t-gap" type="number" min="0" step="any" value="50" /></label>
+                    <label class="grid-check" title="Off: Stop zeroes every pump, as elsewhere. A failure always does."><input id="grid-t-keep" type="checkbox" /> Stop keeps pumps on</label>
+                  </div>
+                  <div id="grid-t-msg" class="msg" title="React: plug seen to move ordered. Travel: to the next cell. Plug: how long it took to pass the gate. Spare: time left when the stage arrived; below 0, move faster. Missed: plugs that came while the stage was still moving."></div>
                 </div>
                 <table id="grid-ramp" class="grid-vars">
                   <thead><tr><th></th><th title="Value at cell 0,0">Start</th><th title="Added for each column">+ / col</th><th title="Added for each row">+ / row</th></tr></thead>
@@ -657,32 +691,43 @@
                 <div class="grid-fields">
                   <label title="Which line is finished first">Order<select id="grid-order"><option value="rows">Row by row</option><option value="cols">Column by column</option></select></label>
                   <label class="grid-check" title="Reverse every other line, so the stage never flies back"><input id="grid-serp" type="checkbox" checked /> Serpentine</label>
-                  <label title="After arriving, before the script">Settle (ms)<input id="grid-w-settle" type="number" min="0" step="any" value="0" /></label>
-                  <label title="After every cell's script">Cell wait (ms)<input id="grid-w-cell" type="number" min="0" step="any" value="0" /></label>
-                  <label title="Added when the next cell is in another row">+ Row (ms)<input id="grid-w-row" type="number" min="0" step="any" value="0" /></label>
-                  <label title="Added when the next cell is in another column">+ Column (ms)<input id="grid-w-col" type="number" min="0" step="any" value="0" /></label>
+                  <label class="grid-wait" title="After arriving, before the script">Settle (ms)<input id="grid-w-settle" type="number" min="0" step="any" value="0" /></label>
+                  <label class="grid-wait" title="After every cell's script">Cell wait (ms)<input id="grid-w-cell" type="number" min="0" step="any" value="0" /></label>
+                  <label class="grid-wait" title="Added when the next cell is in another row">+ Row (ms)<input id="grid-w-row" type="number" min="0" step="any" value="0" /></label>
+                  <label class="grid-wait" title="Added when the next cell is in another column">+ Column (ms)<input id="grid-w-col" type="number" min="0" step="any" value="0" /></label>
                   <label title="Stage speed during the run. Blank: as set in the Stage tab.">Speed<input id="grid-speed" type="number" min="1" step="any" placeholder="as set" /></label>
                   <label title="Stage acceleration during the run. Blank: as set in the Stage tab.">Accel<input id="grid-accel" type="number" min="1" step="any" placeholder="as set" /></label>
+                  <button id="btn-grid-max" class="btn btn-sm" title="Speed and Accel to 50000 for the run">Max</button>
                 </div>
-                <div id="grid-wait-sum" class="subtle"></div>
+                <div id="grid-wait-sum" class="subtle grid-wait"></div>
               </div>
               <div class="grid-row">
+                <label class="grid-check" title="Off: a test run. It moves and sprays the same, but no clips are made and nothing is logged: the cells stay as they are. On again after a reload."><input id="grid-record" type="checkbox" checked /> Record</label>
                 <label class="grid-check" title="One raw clip per cell, not one long recording. Uses the Recording tab's Folder and settings."><input id="grid-split" type="checkbox" /> Split recording</label>
                 <span id="grid-status" class="msg"></span>
               </div>
             </div>
-            <div class="grid-sub">Alignment markers</div>
+            <div class="grid-sub grid-only">Alignment markers</div>
+            <div class="grid-sub text-only">Spray</div>
             <div class="grid-fields">
-              <label title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
-              <label title="Length of each leg. The top-left marker is closed into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
+              <label class="grid-only" title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
+              <label class="grid-only" title="Length of each leg. The top-left marker's corner is filled into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
+              <label title="Width of the lines. A marker's legs grow outward from Offset. 0: a single line.">Thickness (&micro;m)<input id="grid-m-thick" type="number" min="0" step="any" value="200" /></label>
+              <label title="Spacing of the lines that fill it. Smaller: denser, slower.">Hatch (&micro;m)<input id="grid-m-hatch" type="number" min="0" step="any" value="50" /></label>
+              <label title="Stage speed while spraying. Slower puts down more. Blank: as set in the Stage tab.">Speed (&micro;m/s)<input id="grid-m-speed" type="number" min="0" step="any" value="200" placeholder="as set" /></label>
               <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
-              <label title="Spray pressure while tracing the markers; the pump goes back to its previous setpoint after">Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" placeholder="required" /></label>
-              <label title="Slide distance while spraying, from the origin's Y">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
+              <label title="Spray pressure while tracing; the pump goes back to its previous setpoint after">Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" placeholder="required" /></label>
+              <label title="Slide distance while spraying, from the origin's Y (text with no grid: from the Y the stage is at)">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
             </div>
-            <div class="grid-row">
+            <div class="grid-row text-only">
+              <button id="btn-grid-text" class="btn btn-sm" title="Spray the text. The pump goes back to its previous setpoint between strokes.">Spray text</button>
+              <span id="grid-x-msg" class="msg" title="Size, and drawing time"></span>
+            </div>
+            <div class="grid-row grid-only">
               <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done">Spray markers</button>
+              <span id="grid-m-msg" class="subtle" title="Drawing time for the markers not yet sprayed"></span>
             </div>
-            <div id="grid-detail" class="grid-detail" hidden></div>
+            <div id="grid-detail" class="grid-detail grid-only" hidden></div>
           </fieldset>
           </div><!-- /oneoffs pane -->
 

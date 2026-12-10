@@ -1,7 +1,7 @@
 # Trackers
 
-`app/trackers.py`. Two tracker types, both drawn on the stream and evaluated
-every frame.
+`app/trackers.py`. Two tracker types drawn on the stream, and one test signal,
+all evaluated every frame.
 
 Trackers belong to the server session: they are kept in memory and start empty
 after a restart (`trackers.json` is no longer read or written). A
@@ -11,6 +11,18 @@ characterization run restores its own tracker from its `config.json`.
 
 A single line across the channel. When the mean grey along it crosses the
 threshold, the gate fires — an instant detection.
+
+## Square wave
+
+A test signal in place of a gate, for trying out whatever a tracker sets off
+(a script, Array-wise **Trigger**) without droplets. Nothing is drawn.
+
+It reads *Offset* + *Amplitude* for *Duty* % of each *Period* and *Offset* -
+*Amplitude* for the rest, with *Noise* (a standard deviation) added; all but the
+times in grey levels. Threshold, Inverted, edges, the plot and Edge Action work
+as for a line gate. It is sampled at each frame's capture time, so it needs a
+running camera or video, its edges land on frames, and it goes through the same
+pipeline latency a real gate does.
 
 ## Channel array
 
