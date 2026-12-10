@@ -396,6 +396,20 @@ async def stop_checks(td: Path, rig, store, runner):
     check("a respray asks first", "NEEDS_CONFIRM" in (raises(ga.GridError, lambda: runner.start_markers(
         {"settings": settings, "corners": ["a"]})) or ""))
 
+    # Record off: the run happens, nothing is kept
+    before, rig.events[:] = json.dumps(store.data), []
+    runner.start_auto({"cells": ["r0c0", "r2c3"], "script": "spray", "vars": {"P": {"base": 300}}, "split": True,
+                       "save": False}, SPRAY)
+    await idle(runner)
+    kinds = [e[0] for e in rig.events]
+    check("a test run moves and runs the script, done cells included, without a question",
+          kinds.count("script") == 2 and "move_abs" in kinds and not runner.error, (kinds, runner.error))
+    check("and makes no clip", not {"arm", "open"} & set(kinds), kinds)
+    runner.start_manual("r2c3", "plain", PLAIN, split=True, save=False)
+    await idle(runner)
+    check("a manual test too", not runner.error and "arm" not in [e[0] for e in rig.events], runner.error)
+    check("and nothing is logged", json.dumps(store.data) == before)
+
     # editing the grid
     store.define({**GRID, "rows": 5})
     check("growing the grid keeps every cell", len(store.data["cells"]["r1c2"]["runs"]) == 2)
@@ -563,7 +577,10 @@ async def tilt_checks(td: Path):
     check("tilt is 0 at column 0 and the gap difference at the last",
           (ga.cell_tilt_um(tg, 0), ga.cell_tilt_um(tg, 1), ga.cell_tilt_um(tg, 3)) == (0, 50, 150))
     check("no gaps, no tilt", ga.cell_tilt_um(GRID, 3) == 0)
-    check("one gap alone is refused", raises(ga.GridError, lambda: ga.clean_grid({**GRID, "gap_left_um": 3})) is not None)
+    check("the last column's gap alone is refused", raises(
+        ga.GridError, lambda: ga.clean_grid({**GRID, "gap_right_um": 3})) is not None)
+    check("column 0's alone is a distance, not a tilt",
+          ga.cell_tilt_um(ga.clean_grid({**GRID, "gap_left_um": 300}), 3) == 0)
     body = [{"move_wait": {"axis": "y", "distance": 300, "unit": "um"}}, {"move_abs": {"axis": "y", "distance": 10}},
             {"move_abs": {"axis": "x", "distance": 10}}, {"move_rel": {"axis": "y", "distance": 5}},
             {"loop": {"count": 2, "commands": [{"move_wait": {"axis": "y", "distance": 0, "unit": "um"}}]}}]
@@ -584,6 +601,12 @@ async def tilt_checks(td: Path):
     runner.start_move("r0c0"); await idle(runner)
     check("Move to keeps the operator's gap: Y moves by the tilt only",
           y3 == round(500 + 150 / 0.62) and rig.pos["y"] == 500, (y3, rig.pos["y"]))
+    runner.start_move("r1c3", 62); await idle(runner)
+    planned = rig.pos["y"]
+    check("with a planned Y, Move to goes where a run would",
+          planned == ga.bind_cell(store.grid, [], {}, 62, 1, 3)["target_steps"]["y"] == round(50 + 212 / 0.62), planned)
+    runner.start_move("r0c0", 0); await idle(runner)
+    check("a planned Y of 0 is the origin's Y", rig.pos["y"] == 50, rig.pos)
     seen = []
     command = runner.h.command
     runner.h.command = lambda cmd: (seen.append((next(iter(cmd.values()))["axis"], dict(rig.pos))), command(cmd))
@@ -591,12 +614,313 @@ async def tilt_checks(td: Path):
     runner.start_move("r0c0"); await idle(runner)
     runner.h.command = command
     away, closer = seen[:3], seen[3:]
-    check("Y away is sent first; Y closer only once X and Z have arrived",
-          away[0][0] == "y" and [a for a, _ in closer] == ["x", "z", "y"]
-          and closer[2][1]["x"] == ga.cell_steps(store.grid, 0, 0)["x"], seen)
+    check("X, Y and Z are sent together, closer or away",
+          all(sorted(a for a, _ in m) == ["x", "y", "z"] and all(p == m[0][1] for _, p in m)
+              for m in (away, closer)) and len(seen) == 6, seen)
+
+
+def square_wave_checks():
+    from app.trackers import ChannelTracker
+    t = ChannelTracker.from_dict({"name": "sq", "type": "square", "gates": [{"threshold": 100}],
+                                  "wave": {"amplitude": 50, "offset": 100, "period_ms": 800, "duty_pct": 25}})
+    import numpy as np
+    blank = np.zeros((4, 4), np.uint8)
+    res = [t.evaluate(blank, timestamp=i / 100) for i in range(800)]      # 8 s at 100 fps
+    rise = [r.timestamp for r in res if r.edge_event == "rising"]
+    check("a square wave tracker swings offset +/- amplitude", {r.intensity_a for r in res} == {50.0, 150.0})
+    check("one rising edge a period, high for the duty", 9 <= len(rise) <= 10
+          and all(abs(b - a - 0.8) < 0.011 for a, b in zip(rise, rise[1:]))
+          and abs(sum(r.active for r in res) / len(res) - 0.25) < 0.02, rise)
+    check("its settings survive a save", ChannelTracker.from_dict(t.as_dict()).as_dict()["wave"] == t.wave
+          and t.as_dict()["type"] == "square")
+    check("bad settings are refused", all(raises(ValueError, lambda w=w: ChannelTracker.from_dict(
+        {"type": "square", "wave": w})) for w in ({"period_ms": 0}, {"duty_pct": 100}, {"noise": float("nan")})))
+
+
+async def trigger_checks(td: Path):
+    from types import SimpleNamespace
+    rig, store, runner = make(td / "trig")
+    store.define(GRID)
+    problem = [None]
+    runner.h.tracker_problem = lambda name: problem[0]
+    rig.setpoints = [100.0, 200.0]
+
+    async def frame(active, dt_ms=0.0, name="gate"):
+        rig.t += dt_ms / 1000
+        runner.on_tracker([SimpleNamespace(tracker_name=name, active=active, timestamp=rig.perf() / 1e9)])
+        for _ in range(60):              # the edge, the move and the arrival
+            await asyncio.sleep(0)
+
+    req = {"cells": ["r0c0", "r0c1", "r0c2"], "script": "", "design": "trigger",
+           "waits_ms": {"cell": 9999}, "trigger": {"tracker": "gate", "edge": "rising", "min_gap_ms": 45}}
+    check("a trigger run needs a tracker", "tracker" in (raises(ga.GridError, lambda: runner.start_auto(
+        {**req, "trigger": {}}, [])) or ""))
+    problem[0] = "Tracker 'gate' is switched off"
+    check("a tracker that is off is refused", "switched off" in (raises(
+        ga.GridError, lambda: runner.start_auto(req, [])) or ""))
+    problem[0] = None
+    rig.events.clear()
+    runner.start_auto(req, [])
+    await frame(True)                    # oil already there: the baseline, not a trigger
+    await frame(True, 50)
+    check("it waits in the first cell, oil or not", runner.status()["cell"] == "r0c0"
+          and runner.status()["trigger"]["waiting"], runner.status())
+    await frame(False, 50)               # water
+    await frame(True, 50, name="other")  # another tracker's business
+    check("water does not move it, nor does another tracker", runner.status()["cell"] == "r0c0")
+    await frame(True, 50)                # oil: go
+    check("oil moves it to the adjacent cell", runner.status()["cell"] == "r0c1"
+          and rig.pos["x"] == ga.cell_steps(store.grid, 0, 1)["x"], runner.status())
+    await frame(False, 1); await frame(True, 1)
+    check("flicker inside the min gap is ignored", runner.status()["cell"] == "r0c1")
+    await frame(False, 50)
+    rec = store.data["cells"]["r0c0"]["runs"][0]["trigger"]
+    check("the times are measured, flicker left out", rec["plug_ms"] > 50 and rec["travel_ms"] > 0
+          and abs(rec["spare_ms"] - (rec["plug_ms"] - rec["react_ms"] - rec["travel_ms"])) < 0.3, rec)
+    await frame(True, 50)
+    await frame(False, 50); await frame(True, 50)
+    await idle(runner)
+    entry = store.data["auto_runs"][-1]
+    check("one plug per cell, then done", entry["status"] == "done" and entry["trigger_stats"]["fired"] == 3
+          and all(store.is_done(k) for k in req["cells"]), entry)
+    check("no pressure was touched, no wait added", not any(e[0] == "set_pressure" for e in rig.events)
+          and rig.setpoints == [100.0, 200.0] and entry["waits_ms"]["cell"] == 0)
+
+    # a plug while the stage is still moving, the delay, a script, Stop
+    rig.lag = 0
+    trig = ga.Trigger(ga.clean_trigger({"tracker": "g", "edge": "falling", "delay_ms": 20}),
+                      asyncio.get_running_loop())
+    trig.arm()
+    trig.edge(False, 0, 1)
+    trig.edge(True, 30_000_000, 1); trig.edge(False, 60_000_000, 1)
+    trig.moved(25_000_000, 90_000_000)
+    s = trig.summary()
+    check("a plug during travel is missed, and the spare time is negative",
+          s["missed"] == 1 and s["fired"] == 1 and s["worst_spare_ms"] == 30 + 20 - 90, s)
+    for keep, want in ((True, [100.0, 200.0]), (False, [0.0, 0.0])):
+        runner.start_auto({**req, "cells": ["r1c0"], "trigger": {**req["trigger"], "keep_pumps": keep}}, [])
+        for _ in range(60):
+            await asyncio.sleep(0)
+        await runner.stop()
+        check(f"Stop with keep pumps {keep}", rig.setpoints == want and not runner.busy, rig.setpoints)
+    rig.setpoints = [100.0, 200.0]
+    runner.start_auto({**req, "cells": ["r1c0"], "script": "plain", "trigger": {**req["trigger"], "delay_ms": 40}}, PLAIN)
+    for _ in range(60):
+        await asyncio.sleep(0)
+    await frame(False); await frame(True, 50)
+    await idle(runner)
+    run = store.data["cells"]["r1c0"]["runs"][-1]
+    late = (run["steps"][1]["t_ns"] - run["steps"][0]["t_ns"]) / 1e6
+    check("the script runs on the trigger, after the delay", [q["cmd"] for q in run["steps"]][:2]
+          == ["trigger", "set_pressure"] and late >= 40, run["steps"])
+    runner.start_auto({**req, "cells": ["r1c1"]}, [])
+    problem[0] = "Tracker 'gate' does not exist"
+    while runner.busy:
+        await asyncio.sleep(0.05)
+    check("a tracker removed mid-run stops it", "does not exist" in runner.error, runner.error)
+
+
+async def field_checks(td: Path):
+    rig, store, runner = make(td / "field")
+    store.define(GRID)
+    ask = {"cells": ["r0c0", "r0c3"], "script": "plain", "y_um": {"base": 100, "d_col": 50}, "field": {"kv": 5}}
+    check("kV/cm needs Gap c0", "Gap c0" in (raises(ga.GridError, lambda: runner.start_auto(ask, PLAIN)) or ""))
+    store.define({**GRID, "gap_left_um": 400})
+    check("and the kV", "enter the kV" in (raises(ga.GridError, lambda: runner.start_auto({**ask, "field": {"kv": 0}}, PLAIN)) or ""))
+    check("a field of 0 or less is refused, and the cell named", "r0c3" in (raises(ga.GridError, lambda: runner.start_auto(
+        {**ask, "y_um": {"base": 100, "d_col": -50}}, PLAIN)) or ""))
+    p = runner.plan({**ask, "cell": "r0c0"}, PLAIN)
+    check("5 kV at 100 kV/cm is 500 um: Y is 100 past a gap of 400",
+          p["y_um"] == 100 and p["field_kv_cm"] == 100 and p["target_steps"]["y"] == round(50 + 100 / 0.62), p)
+    runner.start_auto(ask, PLAIN)
+    await idle(runner)
+    run, entry = store.data["cells"]["r0c3"]["runs"][-1], store.data["auto_runs"][-1]
+    check("the stage goes to that Y, and the run keeps the field", run["y_um"] == 200 - 400
+          and rig.pos["y"] == round(50 - 200 / 0.62) and run["field_kv_cm"] == 250 and run["kv"] == 5, run)
+    check("so does the run's entry", entry["field"] == {"kv": 5, "gap_um": 400, "ramp": {"base": 100, "d_col": 50, "d_row": 0}}
+          and entry["y_um"] is None, entry)
+    d = runner.lhs({**ask, "cells": [ga.cell_key(r, c) for r in range(3) for c in range(4)],
+                    "lhs": {"y_um": {"vary": True, "min": 50, "max": 250}, "seed": 1}}, PLAIN)
+    es = sorted(q["field_kv_cm"] for q in d["points"])
+    check("LHS spreads the field, one point in each stratum", d["varied"] == ["field_kv_cm"]
+          and all(50 + i * 200 / 12 <= e <= 50 + (i + 1) * 200 / 12 for i, e in enumerate(es))
+          and all(abs(5e4 / q["field_kv_cm"] - 400 - q["y_um"]) < 1e-6 for q in d["points"]), es)
+    check("microns still work as before", runner.plan({**ask, "field": None, "cell": "r0c3"}, PLAIN)["y_um"] == 250)
+
+
+async def workspace_marker_checks(td: Path):
+    poly = ga.workspace_polygon({"1": {"x": 0, "z": 0}, "2": {"x": 1000, "z": 2000}})
+    check("two corners make a box", len(poly) == 4 and ga.in_workspace(poly, 1, 1999)
+          and not ga.in_workspace(poly, 1100, 5), poly)
+    quad = ga.workspace_polygon({"1": {"x": 0, "z": 0}, "2": {"x": 1000, "z": 1100},
+                                 "3": {"x": 1100, "z": 100}, "4": {"x": -100, "z": 1000}})
+    check("four corners in any order make their own shape", len(quad) == 4
+          and ga.in_workspace(quad, 500, 500) and not ga.in_workspace(quad, 1050, 1050), quad)
+    check("on the edge is inside; no workspace holds everything",
+          ga.in_workspace(poly, 1000, 2000) and ga.in_workspace([], 1e9, 0))
+    three = {"1": {"x": 38710, "z": -16129}, "2": {"x": 38710, "z": -31629}, "3": {"x": 6210, "z": -31629}}
+    full = ga.complete_corners(three)
+    check("three corners give the fourth", full["4"] == {"x": 6210, "z": -16129, "auto": True}, full)
+    check("in whichever order they were marked", all(ga.complete_corners(dict(zip("143", p)))["2"]["auto"]
+          and sorted(ga.workspace_polygon(ga.complete_corners(dict(zip("143", p))))) == sorted(ga.workspace_polygon(full))
+          for p in __import__("itertools").permutations(three.values())))
+    moved = ga.complete_corners({**full, "3": {"x": 7210, "z": -31629}})
+    check("it follows when one is marked again; marked by hand it stays",
+          moved["4"]["x"] == 7210 and ga.complete_corners({**full, "4": {"x": 1, "z": 2}})["4"] == {"x": 1, "z": 2}, moved)
+    for dx in (1, -1):
+        for dz in (1, -1):
+            g = ga.clean_grid(ga.center_in(ga.workspace_polygon(full), {
+                "rows": 5, "cols": 10, "dir_x": dx, "dir_z": dz, "um_per_step": 0.62}, -70))
+            a, b = ga.cell_steps(g, 0, 0), ga.cell_steps(g, 4, 9)
+            check(f"the array is centered (dir {dx}, {dz}), origin at the bottom left", abs(a["x"] + b["x"] - 44920) <= 2
+                  and abs(a["z"] + b["z"] + 47758) <= 2 and g["origin_steps"]["y"] == -70 and g["centered"]
+                  and g["workspace_origin_steps"] == {"x": 6210 if dx > 0 else 38710, "z": -16129}, g)
+    _, st, _ = make(td / "center")
+    for n, c in three.items():
+        st.set_workspace(n, c)
+    raw = {"rows": 5, "cols": 10, "dir_x": 1, "dir_z": -1, "um_per_step": 0.62}
+    o = st.define(raw, center_y=5)["origin_steps"]
+    o2 = st.define({**raw, "cols": 12}, center_y=9)["origin_steps"]
+    check("applied again, it is centered again", o2["x"] < o["x"] and o2["y"] == 9, (o, o2))
+    st.cell(0, 0)["runs"].append({"status": "done"})
+    kept = st.define({**raw, "cols": 14}, center_y=5)
+    check("with runs it grows in place, nothing asked", kept["origin_steps"] == o2 and not kept["centered"]
+          and kept["workspace_origin_steps"], kept)
+    check("a change that moves the runs still asks", "NEEDS_CONFIRM" in (raises(
+        ga.GridError, lambda: st.define({**raw, "pitch_x_um": 700}, center_y=5)) or ""))
+
+    rig, store, runner = make(td / "ws")
+    store.define(GRID)
+    for n, (x, z) in {"1": (1000, -200), "2": (-1000, 800)}.items():
+        store.set_workspace(n, {"x": x, "y": 0, "z": z})
+    req = {"cells": ["r0c0", "r0c3"], "script": "plain"}
+    msg = raises(ga.GridError, lambda: runner.start_auto(req, PLAIN))
+    check("a cell outside the workspace asks first", msg and "NEEDS_CONFIRM: 1 cell(s) are outside" in msg, msg)
+    m = {"offset_um": 200, "length_um": 400, "channel": 1, "pressure": 5}
+    check("so does a marker", "outside" in (raises(ga.GridError, lambda: runner.start_markers({"settings": m})) or ""))
+    store.reset()
+    check("the workspace outlives Reset grid", len(store.data["workspace"]["corners"]) == 2
+          and len(ga.GridStore().load(str(td / "ws"))["workspace"]["corners"]) == 2)
+    store.set_workspace(None, None)
+
+    fill = ga.marker_paths_um(GRID, 100, 300, 100, 25)
+    check("thickness grows outward only: never closer than the offset",
+          all(max(u - 1860, v - 620) >= 100 for u, v in fill["d"])
+          and max(u for u, v in fill["d"]) == 1960 + 100, fill["d"])
+    check("every stroke of an L is along an axis, and there are 5 lines",
+          len(fill["d"]) == 15 and all(a[0] == b[0] or a[1] == b[1] for a, b in zip(fill["d"], fill["d"][1:])))
+    check("the triangle stays clear of the corner cell", all(abs(u + v) >= 49 for u, v in fill["a"] if u < 0 and v < 0)
+          and len(fill["a"]) > len(fill["d"]), fill["a"])
+    check("too fine a hatch is refused", raises(ga.GridError, lambda: ga.clean_markers(
+        {"pressure": 1, "thickness_um": 100, "hatch_um": 0.01})) is not None)
+    store.define(GRID)
+    rig.events.clear()
+    runner.start_markers({"settings": {**m, "thickness_um": 60, "hatch_um": 30, "speed_um_s": 62}, "corners": ["d"]})
+    await idle(runner)
+    ev = [(n, v.get("speed", v.get("distance", v.get("pressure")))) for n, v in rig.events
+          if n in ("set_stage", "set_pressure", "move_abs")]
+    on, off = ev.index(("set_pressure", 5.0)), len(ev) - 1 - ev[::-1].index(("set_pressure", 0.0))
+    check("slow while spraying, stage speed before and after",
+          ("set_stage", 100) in ev[:on] and ev.index(("set_stage", 100)) > 2
+          and ev[off + 1:] == [("set_stage", 1000), ("set_stage", 1000)] and not runner.error, (ev, runner.error))
+
+
+async def text_checks(td: Path):
+    from app.oneoffs.strokefont import FONT
+    box = lambda paths: ga._bounds(paths)
+    s = ga.clean_text({"height_um": 2000, "thickness_um": 200, "hatch_um": 50})
+    paths = ga.text_paths_um(s)
+    x0, x1, y0, y1 = box(paths)
+    check("Texas by default: one path per stroke, as high as asked, about its middle",
+          s["text"] == "Texas" and len(paths) == 8 and abs(y1 - y0 - 2000) < 1
+          and abs(x0 + x1) < 1 and abs(y0 + y1) < 1 and x1 - x0 > 4 * (y1 - y0) * 0.9, (x0, x1, y0, y1))
+    check("every letter comes out that high, at any thickness", all(
+        abs(box(ga.text_paths_um({**s, "text": c, "height_um": 1000, "thickness_um": th}))[3] * 2 - 1000) < 1
+        for c in FONT if c not in " -" for th in (0, 60, 250)))
+    bar = ga.thicken([(0.0, 0.0), (100.0, 0.0)], 20, 10)
+    check("a thick line: copies side by side, unbroken",
+          bar == [(0, -10), (100, -10), (100, 0), (0, 0), (0, 10), (100, 10)], bar)
+    check("too thick, no height, no text and unknown letters are refused", all(
+        raises(ga.GridError, lambda q=q: ga.clean_text({**s, **q}))
+        for q in ({"thickness_um": 600}, {"height_um": 0}, {"text": "  "}, {"text": "café"}, {"hatch_um": 0})))
+
+    rig, store, runner = make(td / "text")
+    req = {"text": "Tx", "height_um": 400, "thickness_um": 40, "hatch_um": 20,
+           "settings": {"channel": 2, "pressure": 300, "y_um": 62, "speed_um_s": 62}}
+    check("no workspace: refused", "workspace" in (raises(ga.GridError, lambda: runner.start_text(req, 0.62)) or ""))
+    for n, (x, z) in {"1": (0, 0), "2": (4000, 0), "3": (4000, -2000)}.items():
+        store.set_workspace(n, {"x": x, "y": 0, "z": z})
+    check("no pressure: refused", "Pressure" in (raises(ga.GridError, lambda: runner.start_text(
+        {**req, "settings": {}}, 0.62)) or ""))
+    plan = runner.plan_text(req, 0.62)
+    xs, zs = ([q[i] for p in plan["paths"] for q in p] for i in (0, 1))
+    stem, top = plan["paths"][0], plan["paths"][1]
+    check("it is in the middle of the workspace, upright (up is -Z), T before x (right is +X)",
+          abs(min(xs) + max(xs) - 4000) <= 2 and abs(min(zs) + max(zs) + 2000) <= 2
+          and max(q[1] for q in top) < max(q[1] for q in stem) - 500
+          and min(q[0] for p in plan["paths"][2:] for q in p) > max(q[0] for q in stem)
+          and not plan["outside"] and abs(plan["height_um"] - 400) < 2, plan)
+
+    rig.setpoints = [0.0, 40.0]
+    rig.pos["y"] = rig.target["y"] = 7.0
+    speeds, real = [], rig.command
+
+    def spy(cmd):                           # the speeds each move is made at
+        real(cmd)
+        if "move_abs" in cmd:
+            speeds.append((cmd["move_abs"]["axis"], cmd["move_abs"]["distance"], rig.settings[cmd["move_abs"]["axis"]]["speed"]))
+    runner.h.command = spy
+    runner.start_text(req, 0.62)
+    await idle(runner)
+    rec = store.data["texts"][0]
+    press = [v["pressure"] for n, v in rig.events if n == "set_pressure"]
+    check("each stroke: pump on, along it, pump back", press == [300.0, 40.0] * 4 and not runner.error
+          and rec["status"] == "done" and all(k["done"] for k in rec["strokes"]), (press, runner.error))
+    check("at the Y the stage was at, plus Y", {v["distance"] for n, v in rig.events
+          if n == "move_abs" and v["axis"] == "y"} == {107.0})
+    check("the stage's own speed and acceleration come back",
+          all(rig.settings[a] == {"speed": 1000, "accel": 500} for a in "xyz"), rig.settings)
+    diag, pair = rec["strokes"][2]["path_steps"][:2], None
+    want = {a: abs(diag[1][a] - diag[0][a]) for a in "xz"}
+    for (a, x, sx), (b, z, sz) in zip(speeds, speeds[1:]):
+        if (a, b) == ("x", "z") and (x, z) == (diag[1]["x"], diag[1]["z"]):
+            pair = (sx, sz)
+    check("a slanted line is straight: both axes take as long, 100 steps/s along it",
+          pair and abs(want["x"] / pair[0] - want["z"] / pair[1]) < 0.1 * want["x"] / pair[0]
+          and abs((pair[0] ** 2 + pair[1] ** 2) ** 0.5 - 100) < 2, (want, pair))
+    check("again: it asks", "already sprayed" in (raises(ga.GridError, lambda: runner.start_text(req, 0.62)) or ""))
+    check("too big: it asks", "outside" in (raises(ga.GridError, lambda: runner.start_text(
+        {**req, "height_um": 4000}, 0.62)) or ""))
+    store.define({"rows": 3, "cols": 3, "dir_x": -1, "dir_z": -1, "pitch_x_um": 200, "pitch_z_um": 200,
+                  "um_per_step": 0.62}, center_y=-50)
+    store.cell(1, 1)["runs"].append({"status": "done"})
+    check("over cells with runs: it asks", "1 cell(s) under it" in (raises(
+        ga.GridError, lambda: runner.start_text(req, 0.62)) or ""))
+    check("the same place and way round whichever way the columns go",
+          runner.plan_text(req, 0.62)["paths"] == plan["paths"])
+
+    rig.events.clear()
+    rig.hold = False
+    runner.start_text({**req, "confirm_rerun": True}, 0.62)
+    while not any(n == "set_pressure" for n, _ in rig.events):
+        await asyncio.sleep(0)
+    await runner.stop()
+    rec = store.data["texts"][1]
+    check("with a grid, Y is from the origin's", ("move_abs", 50.0) in [
+        (n, v["distance"]) for n, v in rig.events if n == "move_abs" and v["axis"] == "y"])
+    check("Stop: pumps to 0, the rest not sprayed, speeds back", rig.setpoints == [0.0, 0.0]
+          and rec["status"] == "stopped" and not all(k["done"] for k in rec["strokes"])
+          and rig.settings["x"] == {"speed": 1000, "accel": 500}, (rig.setpoints, rec["status"], rig.settings))
+    check("it is in grid_data.json", len(ga.GridStore().load(str(td / "text"))["texts"]) == 2)
 
 
 async def main():
+    with tempfile.TemporaryDirectory() as td:
+        square_wave_checks()
+        await trigger_checks(Path(td))
+        await workspace_marker_checks(Path(td))
+        await field_checks(Path(td))
+        await text_checks(Path(td))
     await tilt_checks(Path(tempfile.mkdtemp()))
     await move_unit_checks()
     with tempfile.TemporaryDirectory() as td:

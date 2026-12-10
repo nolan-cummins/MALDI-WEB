@@ -19,6 +19,10 @@ Open <http://localhost:8765>. Hardware that isn't installed reports itself as
 `unavailable` in the header and the rest of the app keeps working. Ctrl+C
 stops the server, even with pages open.
 
+To open it as <http://maldi-web.com> on this computer, run
+`powershell -ExecutionPolicy Bypass -File tools\local_domain.ps1` once (it asks
+for administrator rights; `-Port` if not 8765, `-Remove` to undo).
+
 | Option | Use |
 | --- | --- |
 | `--port 8799` | Another port (default 8765) |

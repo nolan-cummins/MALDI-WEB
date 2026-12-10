@@ -7,7 +7,7 @@ cell. The firmware zero is never touched.
 
 Three jobs, one at a time: a script in one cell by hand (manual), a script
 across a selection with per-cell variable values (automatic), and the four
-corner alignment markers. Everything that happens in a cell is appended to
+corner alignment markers or a word sprayed the same way (text). Everything that happens in a cell is appended to
 `grid_data.json` in the workspace folder, with perf_counter_ns times.
 
 Everything outside the logic (running a script, moving, the clock, the clip
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import random
 import time
@@ -27,6 +28,7 @@ from typing import Any, Awaitable, Callable
 
 from ..commands import (CommandError, bind_vars, script_npv, script_vars, strip_npv,
                         validate_command, var_units)
+from .strokefont import FONT
 
 KIND = "array_hybrid"
 VERSION = 1
@@ -82,8 +84,17 @@ def clean_grid(raw: dict | None) -> dict:
         "gap_left_um": _num(raw, "gap_left_um", 0) if raw.get("gap_left_um") is not None else None,
         "gap_right_um": _num(raw, "gap_right_um", 0) if raw.get("gap_right_um") is not None else None,
     }
-    if (grid["gap_left_um"] is None) != (grid["gap_right_um"] is None):
-        raise GridError("Set both gaps (column 0 and the last column), or neither")
+    # Where a centered grid came from: the workspace's bottom-left corner.
+    corner = raw.get("workspace_origin_steps")
+    grid["workspace_origin_steps"] = {a: _num(corner, a) for a in ("x", "z")} if corner else None
+    grid["centered"] = bool(raw.get("centered"))
+    # The gaps as typed, at the workspace's edges; the two above were worked out
+    # from them by the page. Kept only to show them again.
+    edge = raw.get("edge_gaps_um")
+    grid["edge_gaps_um"] = [None if v is None else _num({"gap": v}, "gap") for v in edge[:2]] if edge else None
+    # The column-0 gap alone is fine: kV/cm needs it, and it says nothing of tilt.
+    if grid["gap_left_um"] is None and grid["gap_right_um"] is not None:
+        raise GridError("Set the column-0 gap too, or neither")
     for key in ("dir_x", "dir_z"):
         if grid[key] not in (1, -1):
             raise GridError(f"{key} must be 1 or -1")
@@ -221,6 +232,27 @@ def ramp_value(ramp: dict, row: int, col: int) -> float:
     return ramp["base"] + ramp["d_col"] * col + ramp["d_row"] * row
 
 
+def clean_field(raw: dict | None, grid: dict) -> dict | None:
+    """Y given as a field: {kv, gap_um}, or None when it is given in microns."""
+    if not raw:
+        return None
+    gap = grid.get("gap_left_um")
+    if not gap:
+        raise GridError("kV/cm needs the emitter-to-slide distance: enter Gap c0 and Apply grid")
+    kv = _num(raw, "kv", default=0)
+    if kv <= 0:
+        raise GridError("kV/cm needs the voltage: enter the kV")
+    return {"kv": kv, "gap_um": gap}
+
+
+def field_y_um(field: dict, kv_cm: float) -> float:
+    """The Y that gives this field, taking it as V / d (flat plates) with d the
+    column-0 gap + Y."""
+    if kv_cm <= 0:
+        raise GridError(f"kV/cm must be above 0 in every cell (one is {kv_cm:g})")
+    return field["kv"] * 1e4 / kv_cm - field["gap_um"]
+
+
 def plan_cell(grid: dict, body: list, ramps: dict, y_um: dict, row: int, col: int) -> dict:
     """What a cell will get on a ramp: see bind_cell."""
     values = {name: ramp_value(ramps[name], row, col) for name in script_vars(body)
@@ -337,6 +369,8 @@ def step_row(name: str, value: dict, t_ns: int | None = None) -> dict:
         target, val = value["channel"], value.get("pressure", 0.0)
     elif name in ("wait", "pred_wait"):
         target, val = None, value["ms"]
+    elif name == "trigger":
+        target, val = value["tracker"], value["edge"]
     elif name == "set_stage":
         target = value["axis"]
         val = " ".join(f"{k}={value[k]:g}" for k in ("speed", "accel", "stepsize") if k in value)
@@ -363,13 +397,26 @@ def flatten(body: list) -> list[dict]:
 
 
 # ── alignment markers ───────────────────────────────────────────
+MAX_HATCH_LINES = 300
+
+
 def clean_markers(raw: dict | None) -> dict:
-    raw = raw or {}
+    raw = {k: v for k, v in (raw or {}).items() if v is not None}
     out = {"offset_um": _num(raw, "offset_um", default=500),
            "length_um": _num(raw, "length_um", default=1000),
            "channel": _num(raw, "channel", 1, default=1, integer=True),
            "pressure": _num(raw, "pressure", 0, default=0),
-           "y_um": _num(raw, "y_um", default=0)}
+           "y_um": _num(raw, "y_um", default=0),
+           # 0 thick: one line, as it always was. No speed: as set in the Stage tab.
+           "thickness_um": _num(raw, "thickness_um", 0, default=0),
+           "hatch_um": _num(raw, "hatch_um", default=50),
+           "speed_um_s": _num(raw, "speed_um_s") if "speed_um_s" in raw else None}
+    if out["speed_um_s"] is not None and out["speed_um_s"] <= 0:
+        raise GridError("The spray Speed must be greater than 0")
+    if out["hatch_um"] <= 0:
+        raise GridError("The hatch spacing must be greater than 0")
+    if max(out["thickness_um"], out["length_um"] if out["thickness_um"] else 0) / out["hatch_um"] > MAX_HATCH_LINES:
+        raise GridError(f"The hatch is too fine: more than {MAX_HATCH_LINES} lines")
     if out["offset_um"] <= 0:
         raise GridError("offset_um must be greater than 0 (the legs would run through the outer cells)")
     if out["length_um"] <= 0:
@@ -377,7 +424,7 @@ def clean_markers(raw: dict | None) -> dict:
     if out["pressure"] <= 0:
         # It was allowed, and on the rig a 0 left the marker Pressure field at
         # its default: the pump clicked to 0 mBar at every corner, nothing sprayed.
-        raise GridError("Set the markers' Pressure (mBar): at 0 nothing sprays")
+        raise GridError("Set the spray Pressure (mBar): at 0 nothing sprays")
     return out
 
 
@@ -388,14 +435,41 @@ def triangle_corner(grid: dict) -> str:
     return "a" if grid["dir_z"] > 0 else "c"
 
 
-def marker_paths_um(grid: dict, offset_um: float, length_um: float) -> dict:
+def marker_paths_um(grid: dict, offset_um: float, length_um: float,
+                    thickness_um: float = 0.0, hatch_um: float = 50.0) -> dict:
     """Each corner's L, in grid microns: [far end of leg A, corner, far end of
     leg B]. The corner sits `offset` outside the box of cell centres on both
     axes; the legs run back along the box edges, so the L opens toward the grid.
     The top-left one is closed into a triangle: it says which way round to hold
-    the slide."""
+    the slide.
+
+    With a thickness each marker is hatch-filled, as one unbroken path: the L is
+    repeated every `hatch` microns outward (never toward the cells), outermost
+    first, and the top-left one's corner is then filled with a solid triangle.
+    That triangle's legs stop at 1.3 x offset: at 2 x offset its long side would
+    run through the corner cell. (app.js gridMarkerPaths draws the same.)"""
     width, height = totals_um(grid)
     paths = {}
+    if thickness_um > 0:
+        n = int(thickness_um / hatch_um + 1e-9) + 1
+        for name, (su, sv) in zip(CORNERS, ((-1, -1), (1, -1), (-1, 1), (1, 1))):
+            u = (width if su > 0 else 0.0) + su * offset_um
+            v = (height if sv > 0 else 0.0) + sv * offset_um
+            pts = []
+            for k in range(n - 1, -1, -1):
+                d = k * hatch_um
+                leg = [(u + su * d, v - sv * length_um), (u + su * d, v + sv * d),
+                       (u - su * length_um, v + sv * d)]
+                pts += leg if k % 2 == 0 else leg[::-1]     # k = 0 ends at leg A's far end
+            if name == triangle_corner(grid):
+                g = min(length_um, 1.3 * offset_um)
+                pts.append((u, v))
+                for j in range(1, int(g / hatch_um + 1e-9) + 1):
+                    d = j * hatch_um
+                    row = [(u, v - sv * d), (u - su * (g - d), v - sv * d)]
+                    pts += row if j % 2 else row[::-1]
+            paths[name] = pts
+        return paths
     for name, (su, sv) in zip(CORNERS, ((-1, -1), (1, -1), (-1, 1), (1, 1))):
         u = (width if su > 0 else 0.0) + su * offset_um
         v = (height if sv > 0 else 0.0) + sv * offset_um
@@ -403,6 +477,256 @@ def marker_paths_um(grid: dict, offset_um: float, length_um: float) -> dict:
     closed = paths[triangle_corner(grid)]
     closed.append(closed[0])
     return paths
+
+
+# ── workspace ───────────────────────────────────────────────────
+WORKSPACE_CORNERS = ("1", "2", "3", "4")
+WORKSPACE_TOL_STEPS = 10.0      # a cell on the boundary is inside
+
+
+def workspace_polygon(corners: dict) -> list[tuple[float, float]]:
+    """The area the operator marked, as stage (x, z) steps going round. The
+    corners can be set in any order: four (the fourth is worked out, see
+    complete_corners) give the shape they make, two the box around them."""
+    pts = sorted({(float(c["x"]), float(c["z"])) for c in corners.values()})
+    if len(pts) < 2:
+        return []
+    if len(pts) < 4:
+        x, z = [q[0] for q in pts], [q[1] for q in pts]
+        return [(min(x), min(z)), (max(x), min(z)), (max(x), max(z)), (min(x), max(z))]
+
+    def half(points):                   # convex hull, one side
+        out = []
+        for q in points:
+            while len(out) >= 2 and ((out[-1][0] - out[-2][0]) * (q[1] - out[-2][1])
+                                     <= (out[-1][1] - out[-2][1]) * (q[0] - out[-2][0])):
+                out.pop()
+            out.append(q)
+        return out[:-1]
+    return half(pts) + half(pts[::-1])
+
+
+def complete_corners(corners: dict) -> dict:
+    """With three corners marked, the fourth: across from the one the other two
+    are furthest apart around (the square corner). It is worked out again
+    whenever a marked one changes; marking it by hand makes it one of them."""
+    marked = {n: c for n, c in corners.items() if not c.get("auto")}
+    if len(marked) != 3:
+        return marked
+    pts = list(marked.values())
+    gap = lambda p, q: (p["x"] - q["x"]) ** 2 + (p["z"] - q["z"]) ** 2
+    i = max(range(3), key=lambda i: gap(pts[i - 1], pts[i - 2]))
+    a, b, square = pts[i - 1], pts[i - 2], pts[i]
+    name = next(n for n in WORKSPACE_CORNERS if n not in marked)
+    return {**marked, name: {**{k: a[k] + b[k] - square[k] for k in ("x", "z")}, "auto": True}}
+
+
+def middle(poly: list) -> tuple[float, float]:
+    return tuple(sum(q[i] for q in poly) / len(poly) for i in (0, 1))
+
+
+def center_in(poly: list, raw: dict, y: float) -> dict:
+    """The grid `raw` describes, moved to the middle of the workspace, with Y as
+    given. Its reference is the workspace's bottom-left corner as the preview
+    draws it: first column to the left, and up is -Z."""
+    grid = clean_grid({**raw, "origin_steps": {}})
+    w, h = totals_um(grid)
+    ups = grid["um_per_step"]
+    cx, cz = middle(poly)
+    left = min(poly, key=lambda q: grid["dir_x"] * q[0] - q[1])
+    return {**raw, "centered": True, "workspace_origin_steps": {"x": left[0], "z": left[1]},
+            "origin_steps": {"x": round(cx - grid["dir_x"] * w / 2 / ups), "y": y,
+                             "z": round(cz - grid["dir_z"] * h / 2 / ups)}}
+
+
+def in_workspace(poly: list, x: float, z: float) -> bool:
+    """Inside (or within WORKSPACE_TOL_STEPS of) the polygon; no polygon holds everything."""
+    for (ax, az), (bx, bz) in zip(poly, poly[1:] + poly[:1]):
+        length = ((bx - ax) ** 2 + (bz - az) ** 2) ** 0.5
+        if length and ((bx - ax) * (z - az) - (bz - az) * (x - ax)) / length < -WORKSPACE_TOL_STEPS:
+            return False
+    return True
+
+
+# ── text ────────────────────────────────────────────────────────
+MAX_TEXT = 40
+MAX_TEXT_POINTS = 20000
+# With no Speed set, text is drawn no faster than this: a slanted line is only
+# straight while both motors really run at the speeds they are given.
+TEXT_STEPS_S = 1000
+
+
+def clean_text(raw: dict | None) -> dict:
+    """What to write and how wide the pen is; not yet what it takes to spray it."""
+    raw = {k: v for k, v in (raw or {}).items() if v is not None}
+    out = {"text": str(raw.get("text", "Texas")).strip(),
+           "height_um": _num(raw, "height_um", default=2000),
+           "thickness_um": _num(raw, "thickness_um", 0, default=0),
+           "hatch_um": _num(raw, "hatch_um", default=50)}
+    if not out["text"]:
+        raise GridError("Type the text to spray")
+    if len(out["text"]) > MAX_TEXT:
+        raise GridError(f"The text is longer than {MAX_TEXT} characters")
+    missing = sorted(set(out["text"]) - set(FONT))
+    if missing:
+        raise GridError(f"No letter for {' '.join(missing)}")
+    if out["height_um"] <= 0:
+        raise GridError("The text's height must be greater than 0")
+    if out["thickness_um"] > out["height_um"] / 4:
+        raise GridError("Too thick to read: Thickness must be under a quarter of the Height")
+    if out["hatch_um"] <= 0:
+        raise GridError("The hatch spacing must be greater than 0")
+    if out["thickness_um"] / out["hatch_um"] > MAX_HATCH_LINES:
+        raise GridError(f"The hatch is too fine: more than {MAX_HATCH_LINES} lines")
+    return out
+
+
+def thicken(pts: list, thickness: float, hatch: float) -> list:
+    """A line made `thickness` wide: copies of it `hatch` apart, side by side
+    about the original, joined end to end into one unbroken path."""
+    n = int(thickness / hatch + 1e-9) + 1
+    if n == 1:
+        return pts
+    m, closed = len(pts) - 1, pts[0] == pts[-1]
+    normals = []                            # of each segment, to its left
+    for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+        length = math.hypot(bx - ax, by - ay)
+        normals.append((-(by - ay) / length, (bx - ax) / length))
+    shift = []                              # of each point, for 1 micron of offset
+    for i in range(m + 1):
+        ax, ay = normals[i - 1 if i else (m - 1 if closed else 0)]
+        bx, by = normals[i if i < m else (0 if closed else m - 1)]
+        # Along the corner's bisector, longer the sharper it is, up to 2.
+        k = 1 / max(0.5, math.sqrt(max(0.0, (1 + ax * bx + ay * by) / 2)))
+        sx, sy = ax + bx, ay + by
+        length = math.hypot(sx, sy) or 1.0
+        shift.append((sx / length * k, sy / length * k))
+    path = []
+    for j in range(n):
+        d = (j - (n - 1) / 2) * hatch
+        line = [(x + sx * d, y + sy * d) for (x, y), (sx, sy) in zip(pts, shift)]
+        path += line[::-1] if j % 2 else line
+    return path
+
+
+def _bounds(paths: list) -> tuple[float, float, float, float]:
+    x, y = [p[0] for path in paths for p in path], [p[1] for path in paths for p in path]
+    return min(x), max(x), min(y), max(y)
+
+
+def text_paths_um(s: dict) -> list:
+    """The text's strokes, letter by letter, in microns about its middle (x
+    right, y up). The whole of it, pen width included, is height_um high."""
+    pen, strokes = 0.0, []
+    for letter in s["text"]:
+        width, lines = FONT[letter]
+        strokes += [[(pen + x, y) for x, y in line] for line in lines]
+        pen += width
+    _, _, lo, hi = _bounds(strokes)
+    tall = (hi - lo) or 21.0                # "-" has no height: as big as beside a capital
+
+    def at(scale):
+        return [thicken([(x * scale, y * scale) for x, y in line], s["thickness_um"], s["hatch_um"])
+                for line in strokes]
+    scale = (s["height_um"] - s["thickness_um"]) / tall
+    paths = at(scale)
+    if hi > lo:                             # what the pen's width really added
+        _, _, y0, y1 = _bounds(paths)
+        paths = at(scale + (s["height_um"] - (y1 - y0)) / tall)
+    x0, x1, y0, y1 = _bounds(paths)
+    return [[(x - (x0 + x1) / 2, y - (y0 + y1) / 2) for x, y in path] for path in paths]
+
+
+# ── trigger ─────────────────────────────────────────────────────
+def clean_trigger(raw: dict | None) -> dict:
+    raw = {k: v for k, v in (raw or {}).items() if v is not None}
+    out = {"tracker": str(raw.get("tracker") or ""), "edge": raw.get("edge", "rising"),
+           "delay_ms": _num(raw, "delay_ms", 0, 60_000, default=0),
+           "min_gap_ms": _num(raw, "min_gap_ms", 0, 60_000, default=0),
+           "keep_pumps": bool(raw.get("keep_pumps"))}
+    if not out["tracker"]:
+        raise GridError("Choose the tracker that triggers the move")
+    if out["edge"] not in ("rising", "falling"):
+        raise GridError("The trigger edge must be rising or falling")
+    return out
+
+
+class Trigger:
+    """The tracker a trigger run waits on.
+
+    `feed` gets the gate's state for every frame, on the tracker thread; a
+    change of state is handed to the event loop, where everything else here
+    runs. The trigger edge ends the cell in hand. The opposite edge is when the
+    plug has passed the gate: how long the stage had to get to the next cell.
+    A trigger edge while the stage is not waiting in a cell (delay, script,
+    travel) is a plug that went by too soon: counted as missed, not acted on."""
+
+    def __init__(self, settings: dict, loop):
+        self.s, self.loop = settings, loop
+        self.state: bool | None = None          # tracker thread only
+        self.fired: asyncio.Future | None = None
+        self.rec: dict | None = None            # the latest trigger's times
+        self.last_ns: int | None = None
+        self.missed = 0
+        self.recs: list[dict] = []
+
+    def feed(self, active: bool, t_s: float, seen_ns: int) -> None:
+        was, self.state = self.state, bool(active)
+        if was is None or was == self.state:
+            return                              # the first frame is the baseline
+        self.loop.call_soon_threadsafe(self.edge, self.state, int(t_s * 1e9), seen_ns)
+
+    def edge(self, active: bool, t_ns: int, seen_ns: int) -> None:
+        rec = self.rec
+        if active != (self.s["edge"] == "rising"):
+            if rec is not None and rec["t_clear_ns"] is None:
+                rec["t_clear_ns"] = t_ns
+                self.measure(rec)
+            return
+        if self.last_ns is not None and t_ns - self.last_ns < self.s["min_gap_ms"] * 1e6:
+            if rec is not None:                 # chatter: the plug has not passed yet
+                rec["t_clear_ns"] = None
+                self.measure(rec)
+            return
+        if self.fired is None or self.fired.done():
+            if rec is not None:
+                self.last_ns = t_ns
+                self.missed += 1
+                rec["missed"] += 1
+            return
+        self.last_ns = t_ns
+        self.rec = {"t_frame_ns": t_ns, "t_seen_ns": seen_ns, "t_move_ns": None,
+                    "t_arrived_ns": None, "t_clear_ns": None, "missed": 0}
+        self.recs.append(self.rec)
+        self.fired.set_result(self.rec)
+
+    def arm(self) -> None:
+        self.fired = self.loop.create_future()
+
+    def moved(self, t_move_ns: int, t_arrived_ns: int) -> None:
+        if self.rec is not None:
+            self.rec["t_move_ns"], self.rec["t_arrived_ns"] = t_move_ns, t_arrived_ns
+            self.measure(self.rec)
+
+    def measure(self, rec: dict) -> None:
+        """What the times say. react: plug at the gate (the frame's capture) to
+        the move order, delay included. spare: the time left when the stage
+        arrived before the plug's end reached the tip; below 0, too slow."""
+        t0, move, there, clear = (rec[k] for k in ("t_frame_ns", "t_move_ns", "t_arrived_ns", "t_clear_ns"))
+        ms = lambda b, a: None if a is None or b is None else round((b - a) / 1e6, 1)
+        rec["react_ms"], rec["travel_ms"], rec["plug_ms"] = ms(move, t0), ms(there, move), ms(clear, t0)
+        spent = ms(there, t0)
+        rec["spare_ms"] = (None if spent is None or rec["plug_ms"] is None
+                           else round(rec["plug_ms"] + self.s["delay_ms"] - spent, 1))
+
+    def summary(self) -> dict:
+        last = next((r for r in reversed(self.recs) if r["t_arrived_ns"] is not None), None)
+        spares = [r["spare_ms"] for r in self.recs if r.get("spare_ms") is not None]
+        keys = ("react_ms", "travel_ms", "plug_ms", "spare_ms")
+        return {"waiting": self.fired is not None and not self.fired.done(),
+                "fired": len(self.recs), "missed": self.missed,
+                "last": {k: last.get(k) for k in keys} if last else None,
+                "worst_spare_ms": min(spares) if spares else None}
 
 
 # ── grid_data.json ──────────────────────────────────────────────
@@ -416,7 +740,7 @@ def _now_iso() -> str:
 
 def _blank() -> dict:
     return {"kind": KIND, "version": VERSION, "grid": None, "auto_runs": [], "cells": {},
-            "markers": {"settings": {}, "corners": {}}}
+            "markers": {"settings": {}, "corners": {}}, "texts": [], "workspace": {"corners": {}}}
 
 
 class GridStore:
@@ -464,6 +788,7 @@ class GridStore:
                 raise GridError(f"{target} is not an Array-wise grid file")
             for key, value in _blank().items():
                 data.setdefault(key, value)
+            data["workspace"]["corners"] = complete_corners(data["workspace"]["corners"])
         self.folder, self.data = path, data
         self.text = json.dumps(data, indent=1)
         self.rev += 1
@@ -488,24 +813,33 @@ class GridStore:
     def used(self) -> list[str]:
         return [k for k, c in self.data["cells"].items() if c.get("runs")]
 
-    def define(self, raw: dict, confirm: bool = False) -> dict:
-        """Set the grid. A change that would orphan recorded cells needs
+    def define(self, raw: dict, confirm: bool = False, center_y: float | None = None) -> dict:
+        """Set the grid. With `center_y`, in the middle of the workspace (if one
+        is marked) at that Y, unless that would only move cells that already
+        have runs or markers: then it stays where it is. A change that would orphan recorded cells needs
         `confirm`; the old file is then kept as grid_data_<stamp>.json and a
         new grid starts."""
         if self.folder is None:
             raise GridError("Choose the recording Folder first")
-        grid = clean_grid(raw)
         old, markers = self.grid, self.data["markers"]
         sprayed = any(m.get("done") for m in markers["corners"].values())
-        if destructive(old, grid, self.used()) or (
-                sprayed and any(old[k] != grid[k] for k in _SHAPE)):
+        orphans = lambda g: destructive(old, g, self.used()) or (
+            sprayed and any(old[k] != g[k] for k in _SHAPE))
+        poly = workspace_polygon(self.data["workspace"]["corners"])
+        if center_y is not None and poly:
+            stay = {**raw, "origin_steps": (old or {}).get("origin_steps"), "centered": False,
+                    "workspace_origin_steps": (old or {}).get("workspace_origin_steps")}
+            in_use = old is not None and bool(sprayed or self.used())
+            raw = stay if in_use and not orphans(clean_grid(stay)) else center_in(poly, raw, center_y)
+        grid = clean_grid(raw)
+        if orphans(grid):
             if not confirm:
                 raise GridError("NEEDS_CONFIRM: this moves cells that already have runs or markers. "
                                 "The current grid_data.json will be archived and a new grid started.")
             target = self.folder / FILE
             if target.is_file():
                 os.replace(target, self.folder / f"grid_data_{_stamp()}.json")
-            self.data = _blank()
+            self.data = {**_blank(), "workspace": self.data["workspace"]}
         elif sprayed and (old["rows"], old["cols"]) != (grid["rows"], grid["cols"]):
             # The grid grew: the sprayed brackets mark the OLD corners. Keep the
             # record, and let the new corners start pending.
@@ -524,13 +858,32 @@ class GridStore:
             raise GridError("Choose the recording Folder first")
         kept = None
         target = self.folder / FILE
-        recorded = self.used() or self.data["auto_runs"] or self.data["markers"]["corners"]
+        recorded = self.used() or self.data["auto_runs"] or self.data["markers"]["corners"] or self.data["texts"]
         if recorded and target.is_file():
             kept = f"grid_data_{_stamp()}.json"
             os.replace(target, self.folder / kept)
-        self.data = _blank()
+        # The workspace is where the slide is, not the grid: it stays.
+        self.data = {**_blank(), "workspace": self.data["workspace"]}
         self.save()
         return kept
+
+    def set_workspace(self, corner: str | None, position: dict | None) -> None:
+        """Mark one corner at `position`; no corner clears them all."""
+        if self.folder is None:
+            raise GridError("Choose the recording Folder first")
+        if corner is None:
+            self.data["workspace"] = {"corners": {}}
+        elif corner not in WORKSPACE_CORNERS:
+            raise GridError(f"Bad corner {corner!r}")
+        else:
+            self.data["workspace"]["corners"][corner] = {a: float(position[a]) for a in ("x", "z")}
+            self.data["workspace"]["corners"] = complete_corners(self.data["workspace"]["corners"])
+        self.save()
+
+    def outside(self, points) -> bool:
+        """Any of these {x, z} steps outside the marked workspace?"""
+        poly = workspace_polygon(self.data["workspace"]["corners"])
+        return any(not in_workspace(poly, q["x"], q["z"]) for q in points)
 
     def cell(self, row: int, col: int) -> dict:
         grid = self.grid
@@ -561,6 +914,8 @@ class GridHooks:
     clips(run_dir, request)    -> a clip recorder, or None when unavailable:
                                arm() awaitable, open(key, on_done) -> info dict,
                                close(), finish() awaitable
+    tracker_problem(name)      why that tracker cannot trigger, or None
+    mark_trigger(t_s)          start pred_wait's clock at this perf_counter time
     """
     run_script: Callable[[list, Callable], Awaitable[None]]
     stop_script: Callable[[], None]
@@ -572,6 +927,8 @@ class GridHooks:
     stage_stop: Callable[[], None]
     recording_folder: Callable[[], str | None] = lambda: None
     clips: Callable[[Path, dict], Any] | None = None
+    tracker_problem: Callable[[str], str | None] = lambda name: None
+    mark_trigger: Callable[[float], None] = lambda t_s: None
     perf_ns: Callable[[], int] = time.perf_counter_ns
     wall: Callable[[], float] = time.time
     clock: Callable[[], float] = time.monotonic
@@ -595,6 +952,9 @@ class GridRunner:
         self._clips = None
         self._manual_run: str | None = None     # run id shared by a manual session
         self._manual_clips = None
+        self._trigger: Trigger | None = None    # only while a trigger run goes
+        self.trigger_info: dict | None = None   # the last one's numbers
+        self._keep_pumps = False                # Stop leaves the pumps as they are
 
     @property
     def busy(self) -> bool:
@@ -609,7 +969,18 @@ class GridRunner:
         return {"busy": self.busy, "job": self.job if self.busy else None, "cell": self.cell,
                 "done": self.done, "total": self.total, "error": self.error,
                 "folder": str(self.store.folder) if self.store.folder else None,
+                "trigger": self._trigger.summary() if self._trigger else self.trigger_info,
                 "rev": self.store.rev}
+
+    def on_tracker(self, results) -> None:
+        """Every frame's tracker results, on the TRACKER thread."""
+        trig = self._trigger
+        if trig is None:
+            return
+        seen = self.h.perf_ns()
+        for r in results:
+            if r.tracker_name == trig.s["tracker"]:
+                trig.feed(r.active, r.timestamp, seen)
 
     # ── plumbing ────────────────────────────────────────────────
     def _need_grid(self) -> dict:
@@ -622,6 +993,7 @@ class GridRunner:
             coro.close()
             raise GridError("BUSY: another Array-wise job is running; stop it first")
         self.job, self.error, self.done, self.total = job, "", 0, 0
+        self._keep_pumps = False
         self._task = asyncio.get_running_loop().create_task(self._guard(coro))
 
     async def _guard(self, coro) -> None:
@@ -636,11 +1008,13 @@ class GridRunner:
         finally:
             self._steps = None
 
-    def _safe_state(self) -> None:
+    def _safe_state(self, keep_pumps: bool = False) -> None:
         """Pumps to zero first, so spraying ends; then the stage stops where it
-        is. Nothing is re-zeroed and nothing moves."""
+        is. Nothing is re-zeroed and nothing moves. `keep_pumps`: the operator
+        asked for Stop to leave the flow running (a trigger run); a failure
+        still zeroes them."""
         self.h.stop_script()
-        for i, _ in enumerate(self.h.pump_setpoints()):
+        for i, _ in enumerate([] if keep_pumps else self.h.pump_setpoints()):
             self._do({"set_pressure": {"channel": i + 1, "pressure": 0}}, source="stop")
         self.h.stage_stop()
         for clips in (self._clips, self._manual_clips):
@@ -654,7 +1028,7 @@ class GridRunner:
             return
         # Safe state BEFORE the cancel: the pumps are zeroed at once, and the
         # zero rows land in the timeline the cancelled job is about to save.
-        self._safe_state()
+        self._safe_state(self._keep_pumps)
         task.cancel()
         try:
             await task
@@ -700,22 +1074,11 @@ class GridRunner:
 
 
     async def _move_to(self, target: dict, log: bool = False) -> None:
-        """Move and wait until the stage reports it is there. -Y is closer to
-        the emitter: a Y move closer waits for X and Z to arrive, since it is
-        quick and they are not, and sent together it would close the gap over
-        the cell the stage is leaving (on a tilted slide, the nearer side).
-        A Y move away goes first, with X and Z."""
+        """Move every axis at once and wait until the stage reports it is there.
+        (Y used to wait for X and Z when it was coming closer; the operator
+        wants them together, always.) The stage is on its way once the commands
+        are out: that is when a deferred grid_data.json write costs nothing."""
         start = self.h.position()
-        if "y" in target and len(target) > 1 and target["y"] < start["y"]:
-            await self._go({a: v for a, v in target.items() if a != "y"}, start, log)
-            await self._go({"y": target["y"]}, self.h.position(), log)
-        else:
-            await self._go(target, start, log)
-
-    async def _go(self, target: dict, start: dict, log: bool) -> None:
-        """Send the moves, Y first, and wait for arrival. The stage is on its
-        way once the commands are out: that is when a deferred grid_data.json
-        write costs nothing (travel time)."""
         for axis in ("y", "x", "z"):
             if axis in target:
                 cmd = {"move_abs": {"axis": axis, "distance": target[axis]}}
@@ -759,11 +1122,14 @@ class GridRunner:
                 "recording": self.h.recording_folder()}
 
     async def _cell(self, run: dict, row: int, col: int, body: list, clips,
-                    settle: float = 0.0, after: float = 0.0) -> None:
-        """Open the clip, settle, run the script, wait, close the clip. The run
-        is recorded however it ends. Nothing here waits on an encoder."""
+                    settle: float = 0.0, after: float = 0.0, trig: "Trigger | None" = None,
+                    save: bool = True) -> None:
+        """Open the clip, settle, (wait for the trigger,) run the script, wait,
+        close the clip. The run is recorded however it ends. Nothing here waits
+        on an encoder."""
         key = cell_key(row, col)
-        self.store.cell(row, col)["runs"].append(run)
+        if save:
+            self.store.cell(row, col)["runs"].append(run)
         self._steps = run["steps"]
         run["position_steps"] = self.h.position()
         opened = False
@@ -771,14 +1137,18 @@ class GridRunner:
             if clips is not None:
                 if not clips.ready:         # only ever true if arming fell behind
                     await clips.arm()
-                meta = {k: run[k] for k in ("vars", "y_um", "lhs_point", "replicate") if k in run}
+                meta = {k: run[k] for k in ("vars", "y_um", "field_kv_cm", "kv", "lhs_point", "replicate")
+                        if k in run}
                 run.update(clips.open(key, lambda info, run=run: (run.update(info), self.store.touch()),
                                       meta))
                 run["t_clip_open_ns"] = self.h.perf_ns()
                 opened = True
             run["t_start_ns"] = self.h.perf_ns()
             await self._wait(settle)
-            await self.h.run_script(body, self._log_step)
+            if trig is not None:
+                await self._await_trigger(trig, run)
+            if body or trig is None:
+                await self.h.run_script(body, self._log_step)
             await self._wait(after)
             run["status"] = "done"
         except asyncio.CancelledError:
@@ -792,7 +1162,24 @@ class GridRunner:
             if opened:
                 clips.close()
                 run["t_clip_close_ns"] = self.h.perf_ns()
-            self.store.touch()
+            if save:
+                self.store.touch()
+
+    async def _await_trigger(self, trig: "Trigger", run: dict) -> None:
+        """Wait for the plug, then for the delay, counted from the frame that
+        showed it (so the pipeline's own latency is inside it, not on top)."""
+        while not trig.fired.done():
+            await asyncio.wait([trig.fired], timeout=0.5)
+            why = None if trig.fired.done() else self.h.tracker_problem(trig.s["tracker"])
+            if why:
+                raise GridError(why)
+        rec = run["trigger"] = trig.fired.result()
+        self._log_step("trigger", trig.s, rec["t_frame_ns"], "auto")
+        left = rec["t_frame_ns"] / 1e9 + trig.s["delay_ms"] / 1e3 - self.h.perf_ns() / 1e9
+        if left > 0:
+            await self.h.sleep(left)
+        if run["script_body"]:
+            self.h.mark_trigger(rec["t_frame_ns"] / 1e9)
 
     def _make_clips(self, run_id: str, record: dict):
         clips = self.h.clips(self.store.folder / run_id, record) if self.h.clips else None
@@ -801,7 +1188,9 @@ class GridRunner:
         return clips
 
     # ── move, manual ────────────────────────────────────────────
-    def start_move(self, key: str) -> None:
+    def start_move(self, key: str, y_um: float | None = None) -> None:
+        """To a cell. With `y_um` (the Y automatic mode has planned there), Y
+        goes where a run would put it."""
         self._free()
         row, col = self._cell_rc(key)
         # X and Z; by hand, the distance (Y) is the operator's. With a tilt set,
@@ -809,7 +1198,10 @@ class GridRunner:
         # gap the operator set is kept.
         grid = self.store.grid
         target = cell_steps(grid, row, col)
-        if grid.get("gap_left_um") is not None and self.h.has_stage():
+        if y_um is not None:
+            y = _num({"Y": y_um}, "Y")
+            target["y"] = round(grid["origin_steps"]["y"] + (y + cell_tilt_um(grid, col)) / grid["um_per_step"])
+        elif grid.get("gap_right_um") is not None and self.h.has_stage():
             pos = self.h.position()
             u_now = (pos["x"] - grid["origin_steps"]["x"]) * grid["dir_x"] * grid["um_per_step"]
             dy = cell_tilt_um(grid, col) - tilt_um(grid, u_now)
@@ -821,13 +1213,13 @@ class GridRunner:
         self._start("move", job())
 
     def start_manual(self, key: str, name: str, body: list, *, split: bool = False,
-                     record: dict | None = None, confirm_rerun: bool = False) -> None:
+                     record: dict | None = None, confirm_rerun: bool = False, save: bool = True) -> None:
         self._free()
         row, col = self._cell_rc(key)
         names = script_vars(body)
         if names:
             raise GridError(f"'{name}' uses variables ({', '.join(names)}); use automatic mode")
-        if self.store.is_done(key) and not confirm_rerun:
+        if save and self.store.is_done(key) and not confirm_rerun:
             raise GridError(f"NEEDS_CONFIRM: {key} already has a run")
         target = cell_steps(self.store.grid, row, col)
         pos = self.h.position()
@@ -837,13 +1229,13 @@ class GridRunner:
 
         async def job():
             self.cell, self.total = key, 1
-            clips = await self._manual_session(split, record or {})
+            clips = await self._manual_session(split and save, record or {})
             grid = self.store.grid
             tilt = cell_tilt_um(grid, col)
             bound = tilt_body(body, tilt, grid["um_per_step"])
             run = self._new_run("manual", self._manual_run, name, bound, script_npv(body), target)
             run["tilt_um"] = tilt
-            await self._cell(run, row, col, bound, clips)
+            await self._cell(run, row, col, bound, clips, save=save)
             self.done = 1
         self._start("manual", job())
 
@@ -880,7 +1272,10 @@ class GridRunner:
     def _design(self, req: dict, body: list):
         """(cells to visit, at(row, col) -> (vars, y_um, extra), record): the
         per-cell values of a ramp (`design` "ramp", the default) or of a Latin
-        hypercube ("lhs"); `record` is what the auto_runs entry keeps of it."""
+        hypercube ("lhs"); `record` is what the auto_runs entry keeps of it.
+        "trigger" is a ramp whose cells each wait for a tracker. With `field`
+        ({kv}), the Y values are kV/cm and each cell's Y is worked out."""
+        field = clean_field(req.get("field"), self._need_grid())
         keys = [cell_key(*self._cell_rc(k)) for k in (req.get("cells") or [])]
         npv = {"non_programmable_variables": script_npv(body)}
         if req.get("design") == "lhs":
@@ -889,20 +1284,37 @@ class GridRunner:
             # rounds them anyway, and the record should say what it did).
             whole = {k for k, u in var_units(body).items() if u in ("int", "steps")}
             d = lhs_design(keys, lhs, whole)
+            npv["field"] = field
+            if field:                       # sampled evenly in kV/cm, not in distance
+                lhs["field_kv_cm"] = lhs.pop("y_um")
+                d["varied"] = ["field_kv_cm" if v == "y_um" else v for v in d["varied"]]
+                for pt in d["points"]:
+                    pt["field_kv_cm"] = pt["y_um"]
+                    pt["y_um"] = field_y_um(field, pt["field_kv_cm"])
 
             def at(row, col):
                 hit = d["assign"].get(cell_key(row, col))
                 if hit is None:
                     raise GridError(f"{cell_key(row, col)} is not in the LHS design")
                 pt = d["points"][hit[0]]
-                return pt["vars"], pt["y_um"], {"lhs_point": hit[0], "replicate": hit[1]}
+                extra = {"field_kv_cm": pt["field_kv_cm"], "kv": field["kv"]} if field else {}
+                return pt["vars"], pt["y_um"], {"lhs_point": hit[0], "replicate": hit[1], **extra}
             return list(d["assign"]), at, {"design": "lhs", "lhs": {**lhs, **d}, **npv}
         ramps, y_um = self._ramps(req, body)
 
         def at(row, col):
-            return ({n: ramp_value(r, row, col) for n, r in ramps.items()},
-                    ramp_value(y_um, row, col), {})
-        return keys, at, {"design": "ramp", "vars": ramps, "y_um": y_um, **npv}
+            y, extra = ramp_value(y_um, row, col), {}
+            if field:
+                try:
+                    y, extra = field_y_um(field, y), {"field_kv_cm": y, "kv": field["kv"]}
+                except GridError as exc:
+                    raise GridError(f"{cell_key(row, col)}: {exc}")
+            return {n: ramp_value(r, row, col) for n, r in ramps.items()}, y, extra
+        record = {"design": "ramp", "vars": ramps, "y_um": None if field else y_um,
+                  "field": {**field, "ramp": y_um} if field else None, **npv}
+        if req.get("design") == "trigger":
+            record.update(design="trigger", trigger=clean_trigger(req.get("trigger")))
+        return keys, at, record
 
     def lhs(self, req: dict, body: list) -> dict:
         """The design Start would run, for the preview (and its seed)."""
@@ -913,12 +1325,13 @@ class GridRunner:
     def plan(self, req: dict, body: list) -> dict:
         """What one cell WILL get, from the same code that will run it."""
         row, col = self._cell_rc(req.get("cell"))
-        _, at, _ = self._design(req, body)
+        _, at, record = self._design(req, body)
         values, y, extra = at(row, col)
+        first = [step_row("trigger", record["trigger"])] if "trigger" in record else []
         p = bind_cell(self.store.grid, body, values, y, row, col)
         return {"cell": cell_key(row, col), "vars": p["vars"], "y_um": p["y_um"],
                 "tilt_um": p["tilt_um"], **extra,
-                "target_steps": p["target_steps"], "steps": flatten(p["body"])}
+                "target_steps": p["target_steps"], "steps": first + flatten(p["body"])}
 
     def start_auto(self, req: dict, body: list) -> str:
         self._free()
@@ -926,11 +1339,14 @@ class GridRunner:
         keys = [cell_key(*self._cell_rc(k)) for k in (req.get("cells") or [])]
         if not keys:
             raise GridError("Select at least one cell")
-        done = [k for k in keys if self.store.is_done(k)]
-        if done and not req.get("confirm_rerun"):
-            raise GridError(f"NEEDS_CONFIRM: {len(done)} selected cell(s) already have a run")
         cells, at, record = self._design(req, body)
-        waits = clean_waits(req.get("waits_ms"))
+        trigger = record.get("trigger")
+        if trigger:
+            why = self.h.tracker_problem(trigger["tracker"])
+            if why:
+                raise GridError(why)
+        # A trigger run's timing is the trigger and its delay, nothing else.
+        waits = clean_waits({} if trigger else req.get("waits_ms"))
         raw_order = req.get("order") or {}
         order = {"first": "cols" if raw_order.get("first") == "cols" else "rows",
                  "serpentine": bool(raw_order.get("serpentine", True))}
@@ -941,22 +1357,32 @@ class GridRunner:
         for r, c in order_cells(cells, **order):
             values, y, extra = at(r, c)
             plan.append((r, c, {**bind_cell(grid, body, values, y, r, c), "extra": extra}))
+        save = req.get("save") is not False     # False: a test run, nothing kept of it
+        done = sum(self.store.is_done(k) for k in set(keys)) if save else 0
+        out = sum(self.store.outside([p["target_steps"]]) for _, _, p in plan)
+        ask = ([f"{done} selected cell(s) already have a run"] if done else []) + (
+            [f"{out} cell(s) are outside the workspace"] if out else [])
+        if ask and not req.get("confirm_rerun"):
+            raise GridError("NEEDS_CONFIRM: " + "; ".join(ask))
         entry = {"id": f"run_{_stamp()}_auto", "started": _now_iso(), "status": "running",
                  "script": str(req.get("script") or ""), "script_body": body, **record,
                  "order": order, "waits_ms": waits, "stage": stage,
-                 "split_recording": bool(req.get("split")),
+                 "split_recording": bool(req.get("split")) and save,
                  "cells": [cell_key(r, c) for r, c, _ in plan], "error": ""}
-        self.store.data["auto_runs"].append(entry)
-        self.store.save()
-        self._start("auto", self._job_auto(entry, plan, waits, stage, req.get("record") or {}))
+        if save:
+            self.store.data["auto_runs"].append(entry)
+            self.store.save()
+        self._start("auto", self._job_auto(entry, plan, waits, stage, req.get("record") or {}, save))
+        self._keep_pumps = bool(trigger and trigger["keep_pumps"])
         return entry["id"]
 
-    async def _job_auto(self, entry: dict, plan: list, waits: dict, stage: dict, record: dict) -> None:
+    async def _job_auto(self, entry: dict, plan: list, waits: dict, stage: dict, record: dict,
+                        save: bool = True) -> None:
         self.total = len(plan)
         await self.end_manual_session()
         self._manual_run = None
         saved = {a: dict(self.h.stage_settings().get(a) or {}) for a in "xyz"}
-        clips = None
+        clips = trig = None
         self.store.deferred = True          # writes go into travel, not into cells
         try:
             if stage:
@@ -965,6 +1391,8 @@ class GridRunner:
             if entry["split_recording"]:
                 clips = self._clips = self._make_clips(entry["id"], record)
                 await clips.arm()               # before the first move, not at a cell
+            if entry.get("trigger"):
+                trig = self._trigger = Trigger(entry["trigger"], asyncio.get_running_loop())
             for i, (row, col, p) in enumerate(plan):
                 self.cell = cell_key(row, col)
                 nxt = plan[i + 1][:2] if i + 1 < len(plan) else None
@@ -975,8 +1403,11 @@ class GridRunner:
                 run["t_move_ns"] = self.h.perf_ns()
                 await self._move_to(p["target_steps"])      # the only variable gap
                 run["t_arrived_ns"] = self.h.perf_ns()
+                if trig is not None:
+                    trig.moved(run["t_move_ns"], run["t_arrived_ns"])
+                    trig.arm()
                 await self._cell(run, row, col, p["body"], clips, waits["settle"],
-                                 wait_after(waits, (row, col), nxt))
+                                 wait_after(waits, (row, col), nxt), trig, save)
                 self.done = i + 1
             entry["status"] = "done"
         except asyncio.CancelledError:
@@ -987,6 +1418,9 @@ class GridRunner:
             raise
         finally:
             entry["ended"] = _now_iso()
+            if trig is not None:
+                self._trigger = None
+                self.trigger_info = entry["trigger_stats"] = {**trig.summary(), "waiting": False}
             self.store.deferred = False
             if stage:
                 for axis, was in saved.items():
@@ -1006,24 +1440,38 @@ class GridRunner:
         recorded = self.store.data["markers"]["corners"]
         asked = [c for c in (req.get("corners") or []) if c in CORNERS]
         if asked:
-            if any(recorded.get(c, {}).get("done") for c in asked) and not req.get("confirm_rerun"):
-                raise GridError("NEEDS_CONFIRM: that marker is already sprayed")
+            ask = ["that marker is already sprayed"] if any(
+                recorded.get(c, {}).get("done") for c in asked) else []
         else:
             asked = [c for c in CORNERS if not recorded.get(c, {}).get("done")]
             if not asked:
                 raise GridError("Every marker is already sprayed")
+            ask = []
+        paths = self._marker_paths(grid, settings)
+        out = [c.upper() for c in asked if self.store.outside(paths[c])]
+        if out:
+            ask.append(f"marker {', '.join(out)} is outside the workspace")
+        if ask and not req.get("confirm_rerun"):
+            raise GridError("NEEDS_CONFIRM: " + "; ".join(ask))
         self.store.data["markers"]["settings"] = settings
         self._start("markers", self._job_markers(grid, settings, asked))
 
+    @staticmethod
+    def _marker_paths(grid: dict, s: dict) -> dict:
+        """Each corner's path in stage steps."""
+        return {name: [to_steps(grid, u, v) for u, v in pts] for name, pts in marker_paths_um(
+            grid, s["offset_um"], s["length_um"], s["thickness_um"], s["hatch_um"]).items()}
+
     async def _job_markers(self, grid: dict, s: dict, corners: list) -> None:
         self.total = len(corners)
-        paths = marker_paths_um(grid, s["offset_um"], s["length_um"])
+        paths = self._marker_paths(grid, s)
         y = round(grid["origin_steps"]["y"] + s["y_um"] / grid["um_per_step"])
         recorded = self.store.data["markers"]["corners"]
         for i, name in enumerate(corners):
             self.cell = f"marker_{name}"
-            path = [to_steps(grid, u, v) for u, v in paths[name]]
-            y_here = y + round(tilt_um(grid, paths[name][0][0]) / grid["um_per_step"])
+            path = paths[name]
+            u0 = (path[0]["x"] - grid["origin_steps"]["x"]) * grid["dir_x"] * grid["um_per_step"]
+            y_here = y + round(tilt_um(grid, u0) / grid["um_per_step"])
             rec = {"done": False, "status": "running", "started": _now_iso(),
                    "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
                    "path_steps": path, "steps": [],
@@ -1033,13 +1481,7 @@ class GridRunner:
             recorded[name] = rec
             self._steps = rec["steps"]
             try:
-                await self._move_to({**path[0], "y": y_here}, log=True)    # pressure untouched
-                channel = s["channel"]
-                before = ([*self.h.pump_setpoints()] + [0.0] * channel)[channel - 1]
-                self._do({"set_pressure": {"channel": channel, "pressure": s["pressure"]}})
-                for point in path[1:]:                                # one continuous line
-                    await self._move_to(point, log=True)
-                self._do({"set_pressure": {"channel": channel, "pressure": before}})
+                await self._spray(path, y_here, s, grid["um_per_step"])
                 rec["done"], rec["status"] = True, "done"
             except asyncio.CancelledError:
                 rec["status"] = "stopped"
@@ -1051,4 +1493,138 @@ class GridRunner:
                 rec["t_end_ns"] = self.h.perf_ns()
                 self.store.save()
             self.done = i + 1
+
+    async def _spray(self, path: list, y: float, s: dict, ups: float, straight: bool = False) -> None:
+        """To the start of a path (stage steps) at this Y, then along it with
+        the pump on: one continuous line. Slow only while spraying; the trip
+        there is at stage speed, pressure untouched.
+
+        `straight`: the two motors each run at their own speed, so a move that
+        is neither along an axis nor at 45 degrees would bend where the shorter
+        one finishes. Their speeds and accelerations are shared out for each
+        move so both arrive together."""
+        await self._move_to({**path[0], "y": y}, log=True)
+        was = {a: {k: v for k, v in (self.h.stage_settings().get(a) or {}).items()
+                   if k in ("speed", "accel") and v} for a in "xz"}
+        speed = None if s["speed_um_s"] is None else max(1, round(s["speed_um_s"] / ups))
+        if straight and speed is None:
+            speed = min([TEXT_STEPS_S, *(w["speed"] for w in was.values() if "speed" in w)])
+        accel = min((w["accel"] for w in was.values() if "accel" in w), default=500)
+        now: dict = {}
+
+        def set_axis(axis, **values):
+            if now.get(axis) != values:
+                now[axis] = values
+                self.h.command({"set_stage": {"axis": axis, **values}})
+        channel = s["channel"]
+        try:
+            if speed and not straight:
+                for a in "xz":
+                    set_axis(a, speed=speed)
+            before = ([*self.h.pump_setpoints()] + [0.0] * channel)[channel - 1]
+            self._do({"set_pressure": {"channel": channel, "pressure": s["pressure"]}})
+            for here, point in zip(path, path[1:]):
+                if straight:
+                    d = {a: abs(point[a] - here[a]) for a in "xz"}
+                    length = math.hypot(d["x"], d["z"])
+                    for a in "xz":
+                        if d[a]:
+                            set_axis(a, speed=max(1, round(speed * d[a] / length)),
+                                     accel=max(1, round(accel * d[a] / length)))
+                await self._move_to(point, log=True)
+            self._do({"set_pressure": {"channel": channel, "pressure": before}})
+        finally:
+            for a in now:
+                back = {k: was[a][k] for k in now[a] if k in was[a]}
+                if back:
+                    self.h.command({"set_stage": {"axis": a, **back}})
+
+    # ── text ────────────────────────────────────────────────────
+    def _text(self, req: dict, ups: float) -> tuple[dict, list]:
+        """The text's settings, and its strokes in stage steps: in the middle of
+        the workspace, to be read on the sprayed side (seen from the emitter, a
+        spot further right is +X and one higher up is -Z)."""
+        poly = workspace_polygon(self.store.data["workspace"]["corners"])
+        if not poly:
+            raise GridError("Mark the workspace's corners first: the text goes in its middle")
+        s = clean_text(req)
+        cx, cz = middle(poly)
+        paths = []
+        for path in text_paths_um(s):
+            pts = [{"x": round(cx + u / ups), "z": round(cz - v / ups)} for u, v in path]
+            pts = pts[:1] + [q for p, q in zip(pts, pts[1:]) if q != p]
+            paths.append(pts)
+        if sum(map(len, paths)) > MAX_TEXT_POINTS:
+            raise GridError("Too many lines: use a wider Hatch or a shorter text")
+        return s, paths
+
+    def _text_ups(self, ups: float) -> float:
+        return self.store.grid["um_per_step"] if self.store.grid else ups
+
+    def plan_text(self, req: dict, ups: float) -> dict:
+        """What start_text would draw, for the preview."""
+        ups = self._text_ups(ups)
+        s, paths = self._text(req, ups)
+        flat = [q for path in paths for q in path]
+        size = lambda a: (max(q[a] for q in flat) - min(q[a] for q in flat)) * ups
+        return {"paths": [[[q["x"], q["z"]] for q in path] for path in paths],
+                "width_um": size("x"), "height_um": size("z"), "outside": self.store.outside(flat),
+                "length_um": sum(math.hypot(q["x"] - p["x"], q["z"] - p["z"])
+                                 for path in paths for p, q in zip(path, path[1:])) * ups}
+
+    def start_text(self, req: dict, ups: float) -> None:
+        self._free()
+        if self.store.folder is None:
+            raise GridError("Choose the recording Folder first")
+        ups, grid = self._text_ups(ups), self.store.grid
+        s, paths = self._text(req, ups)
+        # The markers' own spray settings; where a marker goes is no concern here.
+        spray = clean_markers({**(req.get("settings") or {}), **s, "offset_um": 1, "length_um": 1})
+        s.update({k: spray[k] for k in ("channel", "pressure", "y_um", "speed_um_s")})
+        flat = [q for path in paths for q in path]
+        ask = ["it runs outside the workspace"] if self.store.outside(flat) else []
+        if any(k["done"] for rec in self.store.data["texts"] for k in rec["strokes"]):
+            ask.append("a text is already sprayed here")
+        if grid:
+            low, high = ({a: f(q[a] for q in flat) for a in "xz"} for f in (min, max))
+            spots = [cell_steps(grid, *parse_key(k)) for k in self.store.used()]
+            n = sum(all(low[a] <= q[a] <= high[a] for a in "xz") for q in spots)
+            if n:
+                ask.append(f"{n} cell(s) under it already have runs")
+        if ask and not req.get("confirm_rerun"):
+            raise GridError("NEEDS_CONFIRM: " + "; ".join(ask))
+        # Y as for a marker: from the origin's. With no grid, from where it is now.
+        y = (grid["origin_steps"] if grid else self.h.position())["y"] + s["y_um"] / ups
+        self._start("text", self._job_text(grid, s, paths, y, ups))
+
+    async def _job_text(self, grid: dict | None, s: dict, paths: list, y: float, ups: float) -> None:
+        """Each stroke like a marker: there with the pump as it is, pump on,
+        along it, pump back."""
+        self.total = len(paths)
+        rec = {"text": s["text"], "settings": s, "status": "running", "started": _now_iso(),
+               "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
+               "strokes": [{"path_steps": path, "done": False} for path in paths],
+               "steps": [], "t_start_ns": self.h.perf_ns(), "t_end_ns": None}
+        self.store.data["texts"].append(rec)
+        self._steps = rec["steps"]
+        self.store.save()
+        try:
+            for i, path in enumerate(paths):
+                self.cell = f"text_{i}"
+                tilt = tilt_um(grid, (path[0]["x"] - grid["origin_steps"]["x"]) * grid["dir_x"] * ups) if grid else 0
+                await self._spray(path, round(y + tilt / ups), s, ups, straight=True)
+                rec["strokes"][i]["done"] = True
+                self.done = i + 1
+                self.store.save()
+            rec["status"] = "done"
+        except asyncio.CancelledError:
+            rec["status"] = "stopped"
+            raise
+        except Exception as exc:
+            rec["status"], rec["error"] = "error", str(exc)
+            raise
+        finally:
+            rec["t_end_ns"] = self.h.perf_ns()
+            self.store.save()
+
 

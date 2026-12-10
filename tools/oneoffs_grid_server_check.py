@@ -309,7 +309,7 @@ try:
     a = [(x["cmd"], x["target"], x["value"]) for x in corners["a"]["steps"]]
     # origin (1000, 50, -200), 0.5 um/step, columns toward -X, rows toward +Z
     check("corner a (the triangle): leg end, pressure on, corner, other leg end, back, pressure back",
-          a == [("move_abs", "x", 800.0), ("move_abs", "z", -400.0), ("move_abs", "y", 100.0),
+          a == [("move_abs", "y", 100.0), ("move_abs", "x", 800.0), ("move_abs", "z", -400.0),
                 ("set_pressure", 2, 300.0),
                 ("move_abs", "x", 1200.0), ("move_abs", "z", -400.0),
                 ("move_abs", "x", 1200.0), ("move_abs", "z", 0.0),
@@ -322,6 +322,23 @@ try:
     check("a respray asks first",
           api("POST", "/api/oneoffs/grid/markers/start", {**marks, "corners": ["a"]},
               expect=409).startswith("NEEDS_CONFIRM"))
+
+    # ── text ────────────────────────────────────────────────────
+    api("POST", "/api/oneoffs/grid/workspace", {"clear": True})
+    word = {"text": "Hi", "height_um": 400, "thickness_um": 40, "hatch_um": 20, "settings": {"channel": 2, "pressure": 300}}
+    check("text needs a workspace", "workspace" in api("POST", "/api/oneoffs/grid/text/plan", word, expect=400))
+    for corner, x, z in (("1", 60000, 60000), ("2", 64000, 62000)):
+        for axis, value in (("x", x), ("z", z)):
+            api("POST", f"/api/stage/move_abs?axis={axis}&value={value}")
+        api("POST", "/api/oneoffs/grid/workspace", {"corner": corner})
+    plan = api("POST", "/api/oneoffs/grid/text/plan", word)
+    check("the plan is as high as asked", abs(plan["height_um"] - 400) < 2 and not plan["outside"], plan["height_um"])
+    api("POST", "/api/oneoffs/grid/text/start", word)
+    wait_idle()
+    rec = api("GET", "/api/oneoffs/grid/data")["data"]["texts"][-1]
+    check("every stroke is sprayed, where the plan said", rec["status"] == "done" and [
+        [[q["x"], q["z"]] for q in k["path_steps"]] for k in rec["strokes"]] == plan["paths"], rec["status"])
+    check("text again: it asks", api("POST", "/api/oneoffs/grid/text/start", word, expect=409).startswith("NEEDS_CONFIRM"))
 finally:
     api("POST", "/api/oneoffs/grid/stop")
     api("POST", "/api/stage/calibration", {"um_per_step": cal_before})

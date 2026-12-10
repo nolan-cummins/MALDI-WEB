@@ -317,6 +317,14 @@ marks the cell under the emitter. Each automatic run's cells sit inside a thin
 purple outline; hovering a cell lights its latest run's outline and names the
 run in the readout.
 
+**3D** (top right of the canvas) switches to an isometric view, all axes to one
+scale. The dashed amber plane is the original: flat, at the origin's Y. The blue
+one is the actual: the slide now, at the stage's Y and tilted by the gaps. The
+orange box is the emitter, to scale: 200 µm wide and 1 mm long (a stand-in), over
+the cross, its tip Gap c0 from the original plane. Without Gap c0 its distance is
+not known, so it is faint and touches the slide. Clicks and selection work on the actual plane. Both views
+follow the stage at 30 Hz.
+
 **Slide tilt.** A slide that is not square to the emitter changes the gap
 across the columns. Measure the emitter-to-slide gap at column 0 and at the last
 column and enter them as **Gap c0** and **Gap last col** (then Apply grid). Y
@@ -326,15 +334,21 @@ middle one):
 
 - **Move to** moves Y by the change in tilt from where the stage is, so the
   gap you set by hand is kept.
+- In Auto, with a value in the `Y (µm)` row, Move to and a double-click move Y
+  to the cell's planned Y as well (from the origin's Y), as a run would.
 - **Automatic** cells add it to their Y target, and every absolute Y move in
   the script (`move_abs`, `move_wait` on `y`) is shifted by it, in that move's
   unit. Relative moves are left alone. Each run records `tilt_um`.
 - Manual runs shift the script's absolute Y moves the same way; markers add the
   tilt at their start.
+- With a workspace marked, both gaps are the ones at its left and right edges as
+  drawn, not at the cells. Apply grid works out the gap at column 0 and at the
+  last column along the line between them (the message says what they come to),
+  and those are what `grid_data.json` holds and what kV/cm uses.
 - Blank gaps: no correction.
-- Every grid move that brings Y closer (`-Y`) waits for X and Z to arrive
-  first; a move away goes first. Sent together, the quick Y move would close
-  the gap while the stage is still over the cell it is leaving.
+- X, Y and Z always move together. Y is quick, so a move closer can close the
+  gap while the stage is still over the cell it is leaving: leave room for that
+  on a tilted slide.
 
 Distances are in microns. They become stage steps through **µm / step** in the
 Stage tab (default 0.62, one value for all axes, kept in `config.json` as
@@ -346,6 +360,8 @@ Stage tab (default 0.62, one value for all axes, kept in `config.json` as
    lives there, one grid per folder, and loads when the folder is chosen.
 2. **Set origin.** Stores the stage's X, Y, Z as cell 0,0. This is a soft
    origin: the stage's own zero is not touched.
+   Or mark a [Workspace](#workspace) instead, and Apply grid centers the array
+   in it: no Set origin needed.
 3. **Directions, pitch, columns, rows, Apply grid.** The total width is shown
    under the grid and the total height on its left. **Reset grid** clears the
    grid and origin; a file with runs or markers is first kept as
@@ -381,6 +397,17 @@ The switch at the top right of the script box turns Manual into Auto.
   `Start + (per col x column) + (per row x row)`. Hover a cell to see its
   values at the bottom right of the grid. Click one (Select cells off) to see
   the exact calls it will get, greyed.
+- **Y as a field.** The switch above Y changes it from `µm` to `kV/cm`. Enter
+  the **kV** on the supply (the app does not control it) and **Gap c0**, the
+  emitter-to-slide distance at the origin's Y (then Apply grid). The field is
+  estimated as `kV / (Gap c0 + Y)`, so each cell's Y is `kV / field - Gap c0`.
+  The line under the switch gives the distances that comes to; look at it before
+  starting, since a high field is a small distance. Each unit keeps its own
+  values. In LHS, Min and Max are then kV/cm. Each run records `field_kv_cm` and
+  `kv`; the `auto_runs` entry, `field` (`kv`, `gap_um`, the ramp in kV/cm).
+- **Steps or Range.** *Steps* is Start, + / col, + / row. *Range* goes from one
+  value to another, spread over the grid's columns, its rows, or all its cells
+  (row by row). For Y, in either unit.
 - **LHS** (the tab beside *Ramp*). Instead of stepping values by column and
   row, a Latin hypercube spreads them over the selection. Tick **Vary** for
   each variable (and Y) to map, with its Min and Max; one not ticked stays at
@@ -395,6 +422,8 @@ The switch at the top right of the script box turns Manual into Auto.
   same cells, settings and seed give the same design. Hover a cell for its
   point and values. Changing the selection, the script or a field needs
   Generate again before Start.
+- **Trigger** (the tab beside *LHS*). A tracker moves the stage; see
+  [Trigger](#trigger).
 - Non-programmable variables of the script (see
   [CONSOLE.md](CONSOLE.md#non-programmable-variables)) are listed greyed in
   both tables and recorded with every cell.
@@ -409,10 +438,68 @@ The switch at the top right of the script box turns Manual into Auto.
   cell would get a value the script cannot take (a negative pressure, say),
   nothing moves.
 
-Per cell: move (X, Z, then Y) and wait until the stage reports it is exactly
+Per cell: move (X, Y and Z together) and wait until the stage reports it is exactly
 on the target (the stage reports about 4 times a second once it stops, so this
 can add up to a quarter second to the travel);
 settle; script; wait. Tracker script actions are held off while a job runs.
+
+### Trigger
+
+For droplets that make themselves: the pumps run on, untouched, and each oil
+plug moves the stage to the next cell. Water, oil, move, water, oil, move.
+
+Per cell: arrive; wait until the chosen **Tracker** changes the way **Move on**
+says (*Rising*: the gate turns active); wait **Delay**; run the script, if one
+is chosen; move on. The cell order, Y values, Speed, Accel and Split recording
+are as for a ramp; Settle and the cell waits do not apply.
+
+- Use a line gate close to the tip. A gate that already shows oil on arrival
+  does not fire: it must see water first.
+- **Delay** is the time the plug needs to flow from the gate to the tip. It is
+  counted from the capture of the frame that showed it, so the camera and
+  tracker latency is inside it. A script's `pred_wait` uses the same clock.
+- **Min gap** ignores triggers that soon after the last (threshold flicker).
+- The script may be left out. Variables take the ramp table's values.
+- **Stop** zeroes the pumps as always, unless *Stop keeps pumps on* is ticked.
+  A failure zeroes them either way. A run that finishes leaves them alone, so
+  droplets keep landing on the last cell: give it a spare one.
+
+To test without droplets, use a [square wave](TRACKERS.md#square-wave) tracker.
+The cells it visits are recorded as runs, like any others.
+
+The line under the fields says whether the stage is quick enough:
+
+| | |
+|---|---|
+| react | plug seen (frame capture) to move ordered; includes Delay and the script |
+| travel | move ordered to arrived; the arrival is noticed up to ~60 ms late |
+| plug | how long the oil took to pass the gate |
+| spare | plug + Delay - react - travel. Below 0: water reached the tip before the stage stopped. Raise Speed or Accel |
+| missed | whole plugs that came while the stage was not waiting in a cell; not acted on |
+
+Each cell's run keeps its own in `trigger`, with the times (`t_frame_ns`,
+`t_seen_ns`, `t_move_ns`, `t_arrived_ns`, `t_clear_ns`); the `auto_runs` entry
+keeps `trigger` (settings) and `trigger_stats`.
+
+### Workspace
+
+Jog to three corners of the area you can print on and press a number at each, in
+any order; the fourth is worked out (a hollow dot; press it to set it by hand).
+
+With **Center in workspace** ticked, Apply grid puts the array in the middle, at
+the Y the stage is at when you press it. The origin readout then gives the
+workspace's bottom-left corner, as drawn, and how far cell 0,0 is from it. An
+array that already has runs or sprayed markers stays where it is (so it can
+grow), unless the change starts a new grid anyway. Set origin unticks the box;
+marking a corner ticks it.
+
+The preview
+outlines it, with the emitter as a cross, and the line beside it gives its size
+and the room left around the outer cells (left, right, top, bottom as drawn):
+that is what the markers' Offset + Thickness has to fit in. Cells outside are
+crossed, and a run or marker outside asks before it starts. *Show all* off
+zooms in on the array. It is kept in `grid_data.json` (`workspace.corners`, in
+stage steps, so zeroing the stage invalidates it) and survives Reset grid.
 
 ### Stop
 
@@ -430,6 +517,14 @@ is recorded as stopped and stays pending; the zero orders are in its timeline.
 - Growing the grid keeps every cell. Changing the origin, a direction, the
   pitch or µm/step under recorded cells asks first, then archives the file as
   `grid_data_<time>.json` and starts a new grid.
+
+### Record
+
+Unticked, a run is a test: it moves and sprays the same, but makes no clips and
+logs nothing. No cell or `auto_runs` entry is written, finished cells are not
+asked about, and the selection is kept for the next try. The Start button says
+Test. It is ticked again after a page reload. Alignment markers, and a normal
+recording started with the Record button, are not affected.
 
 ### Split recording
 
@@ -474,6 +569,31 @@ the L into a triangle: hold the slide with the triangle top-left and it matches
 the canvas. Markers are drawn at their real place and size, red until sprayed,
 green after. Click one for its timeline or to respray it.
 
+- **Thickness** hatch-fills each marker: the L is repeated every **Hatch**
+  microns, outward from Offset, as one unbroken path, and the top-left one's
+  corner is filled solid (legs of at most 1.3 x Offset, to stay off the corner
+  cell). 0 is the single line described above.
+- **Speed** (µm/s) applies only while spraying; the trips between markers are
+  at stage speed. The time beside the button is for the markers still to do.
+
+### Text
+
+**Grid / Text** at the top switches to spraying a word ("Texas" until changed)
+in the middle of the workspace, with the markers' Thickness, Hatch, Speed, Pump,
+Pressure and Y. It needs the workspace's corners, not a grid.
+
+- **Height** is bottom to top of the whole word, line thickness included.
+- It reads the right way round on the sprayed side, whichever way the columns
+  go, and the preview in Text is seen from the emitter.
+- Each pen stroke is one path: the stage goes there at stage speed, the pump
+  comes on, and it goes back to its previous setpoint at the end. X and Z are
+  given speeds that make slanted lines straight. With Speed blank the text is
+  drawn at 1000 steps/s at most, for the same reason.
+- Y is the origin's plus **Y** (with the tilt), as for markers; with no grid, the
+  stage's own Y plus **Y**.
+- It asks first when it would leave the workspace, cover cells that have runs,
+  or go over a text already sprayed. Starting again sprays the whole word.
+
 ### `grid_data.json`
 
 Rewritten whole on every change. During an automatic run the writes wait for
@@ -494,6 +614,7 @@ writes everything.
   automatic runs `t_move_ns`, `t_arrived_ns`; with split recording
   `t_clip_open_ns`, `t_clip_close_ns`, `clip`, `clip_state`, `lossy`.
 - `markers`: the settings and each corner's path and timeline.
+- `texts`: each text sprayed: its settings, strokes (path, done) and timeline.
 
 Every time is `perf_counter_ns`, the clock `data_frames.csv` uses.
 `perf_counter` restarts with the server, so each run carries a `clock` pair
