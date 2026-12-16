@@ -479,7 +479,44 @@ The line under the fields says whether the stage is quick enough:
 
 Each cell's run keeps its own in `trigger`, with the times (`t_frame_ns`,
 `t_seen_ns`, `t_move_ns`, `t_arrived_ns`, `t_clear_ns`); the `auto_runs` entry
-keeps `trigger` (settings) and `trigger_stats`.
+keeps `trigger` (settings), `trigger_stats` and `trigger_edges`: every edge as
+`[frame perf_counter_ns, 1 active / 0 not]`, matching `data_frames.csv`.
+
+**Start & end at markers** (on by default): the run starts at the inside corner
+of the marker nearest its first cell and ends at the one nearest its last. *Go
+to start* moves there; tune the flow, then *Start*. The next plug at the start
+point sends the stage to the first cell, as a cell's plug sends it on. After
+the last cell's plug the stage goes to the end point, and the rest of the flow
+lands on that marker. Neither way crosses a cell: straight from a corner cell,
+else out of the array first and along it (a cell inside the array is refused).
+The preview draws them, S and E, dashed.
+
+**Split recording** with a trigger is one continuous recording cut in clips:
+each cut is the first opposite edge after a plug (the water back), so a cell's
+clip is its drop and then the plug that ends it. The next clip takes over on the
+same frame. Each run keeps `clip_start_edge_ns` and `clip_end_edge_ns`; each
+`clip.json` keeps `start_edge_frame_ns`, `end_edge_frame_ns` and `plug_frame_ns`,
+and every edge is in the clip's `data.events.jsonl` (`trigger_edge`). The last
+clip waits up to 10 s for its water; then it is closed anyway (`last_cut`).
+
+### Several arrays
+
+*Arrays*, *Margin* and *Spacing*, then **Lay out arrays**: that many copies of
+the grid, each with its own four markers, side by side along the workspace's
+longer side, centred, at least Margin in from its edges and Spacing apart
+(markers included). The workspace can be two opposite corners. The array size
+comes from the marker fields (Offset, Length, Thickness), so set those first.
+Y is the stage's now; the gaps are taken at the workspace's edges.
+
+The numbered buttons pick the array everything works on: cells, runs, Move to,
+Go to start. The others are drawn dimmed and numbered. **Spray markers** does
+every array's unsprayed markers. Each array's run ids end in `_a1`, `_a2`, ...
+In `grid_data.json`, the active array's `grid`, `cells` and `markers` are at the
+top as before; the others wait in `arrays.parked`. Apply grid is refused while
+arrays are laid out; lay them out again or Reset grid.
+
+The marker fields' **Defaults** are the 7 Dec run's: offset 1000 µm, length
+1000, thickness 200, hatch 50, 500 µm/s, 400 mBar on pump 1.
 
 ### Workspace
 

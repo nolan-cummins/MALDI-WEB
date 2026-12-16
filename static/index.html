@@ -632,6 +632,15 @@
               <button id="btn-grid-reset" class="btn btn-sm" title="No grid, no origin. A file with runs or markers is kept as grid_data_<time>.json.">Reset grid</button>
               <span id="grid-msg" class="msg"></span>
             </div>
+            <div class="grid-fields grid-only">
+              <label title="How many separate arrays, each this grid with its own four markers">Arrays<input id="grid-a-count" type="number" min="1" max="12" step="1" value="3" /></label>
+              <label title="Workspace edge to the nearest marker">Margin (&micro;m)<input id="grid-a-margin" type="number" min="0" step="any" value="1000" /></label>
+              <label title="Between neighbouring arrays' markers">Spacing (&micro;m)<input id="grid-a-spacing" type="number" min="0" step="any" value="2000" /></label>
+            </div>
+            <div class="grid-row grid-only">
+              <button id="btn-grid-arrays" class="btn btn-sm" title="Fit the arrays, markers included, inside the workspace, side by side along its longer side, at the Y the stage is at now. Uses the grid and marker fields; the gaps are taken at the workspace's edges.">Lay out arrays</button>
+              <span id="grid-arrays-row" hidden><span class="subtle" title="The array everything works on: cells, runs, Move to">Array</span> <span id="grid-arrays" class="grid-tabs"></span></span>
+            </div>
             <div class="grid-row grid-only">
               <button id="btn-grid-move" class="btn btn-sm" title="Move the stage's X and Z to the clicked cell. With the gaps set, Y also moves by the tilt, keeping your gap. In Auto with a Y value set, Y goes where a run would put it." disabled>Move to</button>
               <span id="grid-move-cell" class="subtle">click a cell</span>
@@ -667,6 +676,12 @@
                     <label title="From the plug at the gate to the move: the time it takes to flow from the gate to the tip. The pipeline's own latency counts toward it.">Delay (ms)<input id="grid-t-delay" type="number" min="0" step="any" value="0" /></label>
                     <label title="Ignore triggers sooner than this after the last one (flicker at the threshold)">Min gap (ms)<input id="grid-t-gap" type="number" min="0" step="any" value="50" /></label>
                     <label class="grid-check" title="Off: Stop zeroes every pump, as elsewhere. A failure always does."><input id="grid-t-keep" type="checkbox" /> Stop keeps pumps on</label>
+                    <label class="grid-check" title="Start: wait at the marker corner by the first cell for a plug, then go to the first cell. End: after the last cell's plug, go to the marker corner by the last cell, the rest of the flow lands there. The way never crosses a cell."><input id="grid-t-dumps" type="checkbox" checked /> Start &amp; end at markers</label>
+                  </div>
+                  <div class="grid-row">
+                    <button id="btn-grid-go-start" class="btn btn-sm" title="Go to the start point to tune the flow before Start">Go to start</button>
+                    <button id="btn-grid-go-end" class="btn btn-sm" title="Go to the end point">Go to end</button>
+                    <span id="grid-t-dump-msg" class="msg"></span>
                   </div>
                   <div id="grid-t-msg" class="msg" title="React: plug seen to move ordered. Travel: to the next cell. Plug: how long it took to pass the gate. Spare: time left when the stage arrived; below 0, move faster. Missed: plugs that came while the stage was still moving."></div>
                 </div>
@@ -703,20 +718,20 @@
               </div>
               <div class="grid-row">
                 <label class="grid-check" title="Off: a test run. It moves and sprays the same, but no clips are made and nothing is logged: the cells stay as they are. On again after a reload."><input id="grid-record" type="checkbox" checked /> Record</label>
-                <label class="grid-check" title="One raw clip per cell, not one long recording. Uses the Recording tab's Folder and settings."><input id="grid-split" type="checkbox" /> Split recording</label>
+                <label class="grid-check" title="One raw clip per cell, not one long recording. Trigger: one continuous recording, cut each time the gate goes back after a plug, so a clip is a cell's drop and the plug that ends it. Uses the Recording tab's Folder and settings."><input id="grid-split" type="checkbox" /> Split recording</label>
                 <span id="grid-status" class="msg"></span>
               </div>
             </div>
             <div class="grid-sub grid-only">Alignment markers</div>
             <div class="grid-sub text-only">Spray</div>
             <div class="grid-fields">
-              <label class="grid-only" title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="500" /></label>
+              <label class="grid-only" title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="1000" /></label>
               <label class="grid-only" title="Length of each leg. The top-left marker's corner is filled into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
               <label title="Width of the lines. A marker's legs grow outward from Offset. 0: a single line.">Thickness (&micro;m)<input id="grid-m-thick" type="number" min="0" step="any" value="200" /></label>
               <label title="Spacing of the lines that fill it. Smaller: denser, slower.">Hatch (&micro;m)<input id="grid-m-hatch" type="number" min="0" step="any" value="50" /></label>
-              <label title="Stage speed while spraying. Slower puts down more. Blank: as set in the Stage tab.">Speed (&micro;m/s)<input id="grid-m-speed" type="number" min="0" step="any" value="200" placeholder="as set" /></label>
+              <label title="Stage speed while spraying. Slower puts down more. Blank: as set in the Stage tab.">Speed (&micro;m/s)<input id="grid-m-speed" type="number" min="0" step="any" value="500" placeholder="as set" /></label>
               <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
-              <label title="Spray pressure while tracing; the pump goes back to its previous setpoint after">Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" placeholder="required" /></label>
+              <label title="Spray pressure while tracing; the pump goes back to its previous setpoint after">Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" value="400" placeholder="required" /></label>
               <label title="Slide distance while spraying, from the origin's Y (text with no grid: from the Y the stage is at)">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
             </div>
             <div class="grid-row text-only">
@@ -724,7 +739,8 @@
               <span id="grid-x-msg" class="msg" title="Size, and drawing time"></span>
             </div>
             <div class="grid-row grid-only">
-              <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done">Spray markers</button>
+              <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done, on every array">Spray markers</button>
+              <button id="btn-grid-m-defaults" class="btn btn-sm" title="The marker settings of the 7 Dec run, which came out well">Defaults</button>
               <span id="grid-m-msg" class="subtle" title="Drawing time for the markers not yet sprayed"></span>
             </div>
             <div id="grid-detail" class="grid-detail grid-only" hidden></div>

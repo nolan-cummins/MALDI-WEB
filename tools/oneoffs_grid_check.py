@@ -202,7 +202,12 @@ class FakeClips:
         self.rig.events.append(("arm", None))
         self.ready = True
 
-    def open(self, key, on_done, meta=None):
+    def note(self, event):
+        self.rig.events.append(("note", event))
+
+    def open(self, key, on_done, meta=None, end_meta=None):
+        if self.is_open:                 # handed over: the one open ends here
+            self.rig.events.append(("handover", end_meta))
         self.rig.events.append(("open", key))
         self.rig.meta = meta
         self.is_open = True
@@ -212,9 +217,9 @@ class FakeClips:
         self.cbs.append(on_done)
         return {"clip": f"{self.dir.name}/clip_{key}", "clip_state": "encoding"}
 
-    def close(self):
+    def close(self, meta=None):
         if self.is_open:
-            self.rig.events.append(("close", None))
+            self.rig.events.append(("close", meta))
         self.is_open = False
 
     async def finish(self):
@@ -914,8 +919,190 @@ async def text_checks(td: Path):
     check("it is in grid_data.json", len(ga.GridStore().load(str(td / "text"))["texts"]) == 2)
 
 
+ARRAY_RAW = {"rows": 10, "cols": 10, "pitch_x_um": 750, "pitch_z_um": 750, "dir_x": 1, "dir_z": -1,
+             "um_per_step": 0.62}
+ARRAY_GEO = {"offset_um": 1000, "length_um": 1000, "thickness_um": 200, "hatch_um": 50}
+ARRAY_LAYOUT = {"count": 3, "margin_um": 1000, "spacing_um": 2000}
+MARKS = {**ARRAY_GEO, "channel": 1, "pressure": 400, "speed_um_s": 500}
+
+
+def arrays_layout_checks(td: Path):
+    rig, store, runner = make(td / "arrays")
+    for n, c in {"1": (0, 0), "3": (60000, -20000)}.items():
+        store.set_workspace(n, {"x": c[0], "z": c[1]})
+    poly = ga.workspace_polygon(store.data["workspace"]["corners"])
+    store.make_arrays(ARRAY_RAW, ARRAY_LAYOUT, ARRAY_GEO, 77, (250, 300))
+    views = [store.array_view(k) for k in range(3)]
+    boxes = []
+    for v in views:
+        g = v["grid"]
+        u0, u1, v0, v1 = ga.footprint_um(g, ARRAY_GEO)
+        xs = sorted(ga.to_steps(g, u, 0)["x"] for u in (u0, u1))
+        zs = sorted(ga.to_steps(g, 0, w)["z"] for w in (v0, v1))
+        boxes.append((xs, zs))
+        paths = runner._marker_paths(g, ga.clean_markers(MARKS))
+        check("each array's markers are inside the workspace",
+              not store.outside([q for p in paths.values() for q in p]), g["origin_steps"])
+    gaps = [(boxes[i + 1][0][0] - boxes[i][0][1]) * 0.62 for i in range(2)]
+    check("three arrays, first on the left, spacing apart", store.n_arrays() == 3
+          and all(abs(d - 2000) < 2 for d in gaps), gaps)
+    edge = (boxes[0][0][0] * 0.62, (60000 - boxes[2][0][1]) * 0.62)
+    check("the group is in the middle, past the margin", abs(edge[0] - edge[1]) < 2 and edge[0] >= 1000, edge)
+    check("at the Y given, side by side in Z", all(v["grid"]["origin_steps"]["y"] == 77
+          and boxes[0][1] == b[1] for v, b in zip(views, boxes)), boxes)
+    g0, g2 = views[0]["grid"], views[2]["grid"]
+    check("the gaps typed at the workspace edges become each array's own",
+          250 < g0["gap_left_um"] < g0["gap_right_um"] < g2["gap_left_um"] < g2["gap_right_um"] < 300, (g0, g2))
+    too = raises(ga.GridError, lambda: store.make_arrays(ARRAY_RAW, {**ARRAY_LAYOUT, "count": 4}, ARRAY_GEO, 0))
+    check("arrays that do not fit are refused, with the sizes", too and "workspace is 37.2 x 12.4 mm" in too, too)
+    flipped = ga.lay_out(poly, {**ARRAY_RAW, "dir_x": -1}, ga.clean_layout(ARRAY_LAYOUT), ARRAY_GEO, 0)
+    check("with -X columns the first array is still the one drawn left (largest X)",
+          flipped[0]["origin_steps"]["x"] > flipped[2]["origin_steps"]["x"])
+    check("Apply grid is refused while arrays are laid out",
+          "Arrays are laid out" in (raises(ga.GridError, lambda: store.define(ARRAY_RAW)) or ""))
+
+    store.cell(0, 0)["runs"].append({"status": "done"})
+    store.select_array(1)
+    check("each array has its own cells", store.grid == views[1]["grid"] and not store.data["cells"]
+          and store.data["arrays"]["parked"][0]["cells"]["r0c0"], store.data["arrays"]["active"])
+    again = ga.GridStore()
+    again.load(str(td / "arrays"))
+    check("the active array is kept in the file", again.data["arrays"]["active"] == 1
+          and again.grid == store.grid)
+    check("a bad array number is refused", raises(ga.GridError, lambda: store.select_array(3)))
+    check("laying out again over runs asks first", "NEEDS_CONFIRM" in (raises(
+        ga.GridError, lambda: store.make_arrays(ARRAY_RAW, ARRAY_LAYOUT, ARRAY_GEO, 0)) or ""))
+    store.make_arrays(ARRAY_RAW, ARRAY_LAYOUT, ARRAY_GEO, 77, confirm=True)
+    check("confirmed, the old file is kept and the arrays start clean",
+          not store.recorded() and list((td / "arrays").glob("grid_data_*.json")))
+
+    g = views[0]["grid"]
+    check("nearest markers: first cell a, last cell d", ga.nearest_marker(g, 0, 0, 1000) == "a"
+          and ga.nearest_marker(g, 9, 9, 1000) == "d" and ga.nearest_marker(g, 9, 0, 1000) == "c")
+    end = ga.marker_vertex_um(g, "a", 1000)
+    check("from a corner cell: straight to its marker", ga.route_um(g, 0, 0, end) == [end])
+    way = ga.route_um(g, 0, 3, end)
+    check("from mid-edge: out of the array first, then along it", way == [(2250, -1000), end], way)
+    check("from inside the array: refused", raises(ga.GridError, lambda: ga.route_um(g, 4, 4, end)))
+    return rig, store, runner
+
+
+async def arrays_run_checks(rig, store, runner):
+    from types import SimpleNamespace
+    store.select_array(2)
+    runner.start_markers({"settings": MARKS})
+    await idle(runner)
+    done = [all(store.array_view(k)["markers"]["corners"].get(c, {}).get("done") for c in "abcd")
+            for k in range(3)]
+    check("Spray markers does every array, and the active one is active again",
+          all(done) and store.data["arrays"]["active"] == 2 and runner.done == 12, (done, runner.status()))
+    check("a marker sprayed again on its own is the active array's alone",
+          "already sprayed" in (raises(ga.GridError, lambda: runner.start_markers(
+              {"settings": MARKS, "corners": ["a"]})) or ""))
+    check("other marker sizes than laid out ask first", "laid out for other marker sizes" in (raises(
+        ga.GridError, lambda: runner.start_markers({"settings": {**MARKS, "offset_um": 500}, "corners": ["b"],
+                                                    "confirm_rerun": False})) or ""))
+
+    async def frame(active, dt_ms=50.0):
+        rig.t += dt_ms / 1000
+        runner.on_tracker([SimpleNamespace(tracker_name="gate", active=active, timestamp=rig.perf() / 1e9)])
+        for _ in range(80):
+            await asyncio.sleep(0)
+
+    store.select_array(1)
+    g = store.grid
+    req = {"cells": ["r0c0", "r0c1", "r0c2"], "script": "", "design": "trigger", "split": True,
+           "dumps": True, "markers": MARKS, "y_um": {"base": 10},
+           "trigger": {"tracker": "gate", "edge": "falling", "min_gap_ms": 20}}
+    d = runner.plan_dumps(req, [])
+    check("start at the marker by the first cell, end by the last (out of the array first)",
+          d["start"]["corner"] == "a" and d["end"]["corner"] == "a" and d["start"]["via"] == []
+          and d["end"]["via"] == [ga.to_steps(g, 1500, -1000)], d)
+    runner.start_move_dump(req, [], "start")
+    await idle(runner)
+    check("Go to start puts the stage on the start point at the cells' Y",
+          rig.pos == {a: float(v) for a, v in d["start"]["target_steps"].items()}
+          and d["start"]["target_steps"]["y"] > g["origin_steps"]["y"], (rig.pos, d["start"]))
+    rig.events.clear()
+    run_id = runner.start_auto(req, [])
+    await frame(True); await frame(True)  # water: the baseline, once the run is up
+    check("it waits on the start point", runner.status()["cell"] == "start_a" and not any(
+        e[0] == "open" for e in rig.events), runner.status())
+    await frame(False)                   # plug at the start: to the first cell
+    check("the start's plug sends it to the first cell", runner.status()["cell"] == "r0c0")
+    for _ in range(3):
+        await frame(True); await frame(False)
+    check("after the last cell's plug it goes to the end point", runner.status()["cell"] == "end_a"
+          and rig.pos == {a: float(v) for a, v in d["end"]["target_steps"].items()}, (runner.status(), rig.pos))
+    check("and waits for the water to close the last clip", runner.busy)
+    await frame(True)
+    await idle(runner)
+    entry = store.data["auto_runs"][-1]
+    clips = [e for e in rig.events if e[0] in ("open", "handover", "close")]
+    check("one recording cut where the water comes back: open, hand over twice, close",
+          [e[0] for e in clips] == ["open", "handover", "open", "handover", "open", "close"]
+          and [e[1] for e in clips if e[0] == "open"] == ["r0c0", "r0c1", "r0c2"], clips)
+    runs = [store.data["cells"][k]["runs"][-1] for k in req["cells"]]
+    check("each clip's edges are kept: it starts where the last ended", all(
+        a["clip_end_edge_ns"] == b["clip_start_edge_ns"] for a, b in zip(runs, runs[1:]))
+          and clips[-1][1]["end_edge_frame_ns"] == runs[-1]["clip_end_edge_ns"], runs)
+    notes = [e[1] for e in rig.events if e[0] == "note"]
+    check("every edge is in the record and in the clips", len(entry["trigger_edges"]) == 8
+          and len(notes) == 8 and notes[0]["type"] == "trigger_edge", (entry["trigger_edges"], notes))
+    check("the run is the array's, sliced, done", run_id.endswith("_a2") and entry["array"] == 1
+          and entry["sliced_recording"] and entry["status"] == "done"
+          and entry["dumps"]["start"]["trigger"]["t_frame_ns"], entry)
+
+    rig.events.clear()
+    runner.start_auto({**req, "cells": ["r1c0", "r1c1"], "dumps": False}, [])
+    await frame(True); await frame(True)
+    check("without a start point the first clip opens on arrival",
+          [e for e in rig.events if e[0] == "open"] == [("open", "r1c0")], rig.events)
+    await frame(False); await frame(True); await frame(False)
+    check("no end point: the stage stays on the last cell", runner.status()["cell"] == "r1c1" and runner.busy)
+    await frame(True)
+    await idle(runner)
+    check("and the last clip closes on the water", [e[0] for e in rig.events if e[0] in ("open", "handover", "close")]
+          == ["open", "handover", "open", "close"] and not runner.busy, rig.events)
+
+
+async def clip_handover_checks(td: Path):
+    """The real ClipSession, with a fake encoder: opening the next clip hands
+    over from the one open without shutting the gate between them."""
+    from types import SimpleNamespace
+    from app import cliprec
+    from app.state import state
+    events = []
+    saver = lambda: SimpleNamespace(stop=lambda: None, stats=lambda: {"written": 0},
+                                    write_sidecars=lambda folder: None, write_frame=lambda p, n: True)
+    logger = lambda: SimpleNamespace(on_command=events.append, on_frame=lambda *a, **k: None,
+                                     close=lambda summary=None: None)
+
+    def build(folder):
+        folder.mkdir(parents=True)
+        return cliprec.Clip(folder, saver(), logger(), lambda f, s: f)
+    session = cliprec.ClipSession(td / "handover", build)
+    await session.arm()
+    saved = []
+    session.open("r0c0", saved.append, {"start_edge_frame_ns": 1})
+    first = state.rec_clip
+    await session.arm()
+    session.note({"type": "trigger_edge"})
+    session.open("r0c1", saved.append, {"start_edge_frame_ns": 2}, {"end_edge_frame_ns": 2})
+    check("the next clip takes the gate straight from the last", state.rec_clip is not None
+          and state.rec_clip is not first and first.meta["end_edge_frame_ns"] == 2)
+    session.close({"end_edge_frame_ns": 3})
+    await session.finish()
+    metas = [json.loads(p.read_text()) for p in sorted((td / "handover").glob("*/clip.json"))]
+    check("each clip.json has where it was cut", [(m["cell"], m["start_edge_frame_ns"], m["end_edge_frame_ns"])
+          for m in metas] == [("r0c0", 1, 2), ("r0c1", 2, 3)] and len(saved) == 2, metas)
+    check("trigger edges go into the open clip's events", {"type": "trigger_edge"} in events)
+
+
 async def main():
     with tempfile.TemporaryDirectory() as td:
+        await clip_handover_checks(Path(td))
+        await arrays_run_checks(*arrays_layout_checks(Path(td)))
         square_wave_checks()
         await trigger_checks(Path(td))
         await workspace_marker_checks(Path(td))

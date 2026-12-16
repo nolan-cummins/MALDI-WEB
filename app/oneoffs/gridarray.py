@@ -548,6 +548,132 @@ def in_workspace(poly: list, x: float, z: float) -> bool:
     return True
 
 
+# ── several arrays ──────────────────────────────────────────────
+MAX_ARRAYS = 12
+
+
+def clean_layout(raw: dict | None) -> dict:
+    """{count, margin_um, spacing_um, side}: `count` copies of the grid side by
+    side along `side` ("auto": the workspace's longer one), each with its own
+    four markers. Margin: workspace edge to the nearest marker. Spacing:
+    between neighbouring arrays' markers."""
+    raw = {k: v for k, v in (raw or {}).items() if v not in (None, "")}
+    out = {"count": _num(raw, "count", 1, MAX_ARRAYS, default=3, integer=True),
+           "margin_um": _num(raw, "margin_um", 0, default=1000),
+           "spacing_um": _num(raw, "spacing_um", 0, default=2000),
+           "side": raw.get("side", "auto")}
+    if out["side"] not in ("auto", "x", "z"):
+        raise GridError("side must be auto, x or z")
+    return out
+
+
+def marker_geometry(raw: dict | None) -> dict:
+    """The marker settings that make up an array's size; nothing about spraying."""
+    raw = {k: v for k, v in (raw or {}).items() if v not in (None, "")}
+    out = {k: _num(raw, k, 0, default=d) for k, d in
+           (("offset_um", 1000), ("length_um", 1000), ("thickness_um", 0), ("hatch_um", 50))}
+    if not (out["offset_um"] > 0 and out["length_um"] > 0 and out["hatch_um"] > 0):
+        raise GridError("Set the markers' Offset, Length and Hatch first: they make up each array's size")
+    return out
+
+
+def footprint_um(grid: dict, geo: dict) -> tuple[float, float, float, float]:
+    """(u0, u1, v0, v1): what one array covers, markers included, in its own
+    grid microns (cell 0,0 at 0, 0)."""
+    paths = marker_paths_um(grid, geo["offset_um"], geo["length_um"], geo["thickness_um"], geo["hatch_um"])
+    u0, u1, v0, v1 = _bounds(list(paths.values()))
+    w, h = totals_um(grid)
+    return min(u0, 0.0), max(u1, w), min(v0, 0.0), max(v1, h)
+
+
+def lay_out(poly: list, raw: dict, layout: dict, geo: dict, y: float) -> list[dict]:
+    """The grid `raw` describes, `count` times over inside the workspace's box,
+    `spacing` apart and at least `margin` in from its edges, the group in the
+    middle. Numbered as the preview draws them: the first at the left (side
+    by side across) or at the top (one above the other). Returns raw grids."""
+    grid = clean_grid({**raw, "origin_steps": {}})
+    ups = grid["um_per_step"]
+    u0, u1, v0, v1 = footprint_um(grid, geo)
+    xs, zs = [q[0] for q in poly], [q[1] for q in poly]
+    room = {"x": (max(xs) - min(xs)) * ups, "z": (max(zs) - min(zs)) * ups}
+    n, m, s = layout["count"], layout["margin_um"], layout["spacing_um"]
+    side = layout["side"] if layout["side"] != "auto" else ("x" if room["x"] >= room["z"] else "z")
+    other = "z" if side == "x" else "x"
+    size = {"x": u1 - u0, "z": v1 - v0}
+    need = {side: n * size[side] + (n - 1) * s + 2 * m, other: size[other] + 2 * m}
+    if need["x"] > room["x"] + 1e-6 or need["z"] > room["z"] + 1e-6:
+        mm = lambda d: f"{d['x'] / 1000:.1f} x {d['z'] / 1000:.1f} mm"
+        raise GridError(f"{n} arrays with their markers need {mm(need)} (X by Z); the workspace is "
+                        f"{mm(room)}. Fewer or smaller arrays, or less margin or spacing")
+    cx, cz = (min(xs) + max(xs)) / 2, (min(zs) + max(zs)) / 2
+    cu, cv = (u0 + u1) / 2, (v0 + v1) / 2            # the footprint's middle, from cell 0,0
+    out = []
+    for i in range(n):
+        # Drawn left to right is +u (dir_x * X); drawn top to bottom is +Z.
+        d = (i - (n - 1) / 2) * (size[side] + s) / ups
+        mx, mz = (cx + grid["dir_x"] * d, cz) if side == "x" else (cx, cz + d)
+        out.append({**raw, "centered": True, "workspace_origin_steps": None,
+                    "origin_steps": {"x": round(mx - grid["dir_x"] * cu / ups), "y": y,
+                                     "z": round(mz - grid["dir_z"] * cv / ups)}})
+    return out
+
+
+def column_gaps(poly: list, grid: dict, left, right) -> tuple:
+    """The gaps typed at the workspace's left and right edges (as drawn), as
+    this grid's own at column 0 and at its last column: the slide is flat, so
+    along a straight line. One gap: no tilt. (app.js gridDefine, for one grid.)"""
+    if left is None:
+        return None, None
+    right = left if right is None else right
+    if len(poly) < 4:
+        return left, right
+    us = sorted((x - grid["origin_steps"]["x"]) * grid["dir_x"] * grid["um_per_step"] for x, _ in poly)
+    a, b = (us[0] + us[1]) / 2, (us[-2] + us[-1]) / 2
+    if b <= a:
+        return left, right
+    at = lambda u: left + (right - left) * (u - a) / (b - a)
+    return at(0.0), at((grid["cols"] - 1) * grid["pitch_x_um"])
+
+
+# ── where a run starts and ends ─────────────────────────────────
+_SIGNS = dict(zip(CORNERS, ((-1, -1), (1, -1), (-1, 1), (1, 1))))
+
+
+def marker_vertex_um(grid: dict, name: str, offset_um: float) -> tuple[float, float]:
+    """The inside corner of marker `name`'s L: `offset` out from its corner
+    cell on both axes (see marker_paths_um)."""
+    (su, sv), (w, h) = _SIGNS[name], totals_um(grid)
+    return (w if su > 0 else 0.0) + su * offset_um, (h if sv > 0 else 0.0) + sv * offset_um
+
+
+def nearest_marker(grid: dict, row: int, col: int, offset_um: float) -> str:
+    here = cell_um(grid, row, col)
+    return min(CORNERS, key=lambda n: math.dist(here, marker_vertex_um(grid, n, offset_um)))
+
+
+def _seg_gap(p, a, b) -> float:
+    """Distance from point p to the segment a-b."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t = 0.0 if not (dx or dy) else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)))
+    return math.dist(p, (a[0] + t * dx, a[1] + t * dy))
+
+
+def route_um(grid: dict, row: int, col: int, end: tuple) -> list[tuple[float, float]]:
+    """A way from a cell to `end` that keeps half a pitch from every other
+    cell: straight if it can, else one leg along each axis (out of the array
+    first). The points after the cell, `end` last. A cell inside the array has
+    no such way: an error.
+    ponytail: every cell checked against every leg, O(cells); fine to 200 x 200."""
+    start, clear = cell_um(grid, row, col), 0.5 * min(grid["pitch_x_um"], grid["pitch_z_um"])
+    others = [cell_um(grid, r, c) for r in range(grid["rows"]) for c in range(grid["cols"])
+              if (r, c) != (row, col)]
+    for way in ([end], [(start[0], end[1]), end], [(end[0], start[1]), end]):
+        pts = [start, *way]
+        if all(_seg_gap(q, a, b) > clear - 1e-9 for a, b in zip(pts, pts[1:]) for q in others):
+            return way
+    raise GridError(f"{cell_key(row, col)} is inside the array: no way to a marker passes no other cell")
+
+
 # ── text ────────────────────────────────────────────────────────
 MAX_TEXT = 40
 MAX_TEXT_POINTS = 20000
@@ -651,6 +777,9 @@ def clean_trigger(raw: dict | None) -> dict:
     return out
 
 
+LAST_CUT_S = 10.0   # after the last cell, how long to wait for its plug's water to close its clip
+
+
 class Trigger:
     """The tracker a trigger run waits on.
 
@@ -669,6 +798,12 @@ class Trigger:
         self.last_ns: int | None = None
         self.missed = 0
         self.recs: list[dict] = []
+        # For the record: on_edge(active, t_ns) gets every edge. on_clear(tag,
+        # rec, t_ns) gets the first opposite edge after each plug (the water
+        # back), with the tag the trigger was armed with when that plug came.
+        self.on_edge: Callable | None = None
+        self.on_clear: Callable | None = None
+        self.tag = self.rec_tag = None
 
     def feed(self, active: bool, t_s: float, seen_ns: int) -> None:
         was, self.state = self.state, bool(active)
@@ -678,10 +813,17 @@ class Trigger:
 
     def edge(self, active: bool, t_ns: int, seen_ns: int) -> None:
         rec = self.rec
+        if self.on_edge is not None:
+            self.on_edge(active, t_ns)
         if active != (self.s["edge"] == "rising"):
             if rec is not None and rec["t_clear_ns"] is None:
                 rec["t_clear_ns"] = t_ns
                 self.measure(rec)
+                if self.on_clear is not None and not rec.get("cut_ns"):
+                    # ponytail: a flicker cuts here, not at the settled edge;
+                    # every edge is in the record to cut again offline.
+                    rec["cut_ns"] = t_ns
+                    self.on_clear(self.rec_tag, rec, t_ns)
             return
         if self.last_ns is not None and t_ns - self.last_ns < self.s["min_gap_ms"] * 1e6:
             if rec is not None:                 # chatter: the plug has not passed yet
@@ -698,10 +840,11 @@ class Trigger:
         self.rec = {"t_frame_ns": t_ns, "t_seen_ns": seen_ns, "t_move_ns": None,
                     "t_arrived_ns": None, "t_clear_ns": None, "missed": 0}
         self.recs.append(self.rec)
+        self.rec_tag = self.tag
         self.fired.set_result(self.rec)
 
-    def arm(self) -> None:
-        self.fired = self.loop.create_future()
+    def arm(self, tag=None) -> None:
+        self.fired, self.tag = self.loop.create_future(), tag
 
     def moved(self, t_move_ns: int, t_arrived_ns: int) -> None:
         if self.rec is not None:
@@ -740,7 +883,13 @@ def _now_iso() -> str:
 
 def _blank() -> dict:
     return {"kind": KIND, "version": VERSION, "grid": None, "auto_runs": [], "cells": {},
-            "markers": {"settings": {}, "corners": {}}, "texts": [], "workspace": {"corners": {}}}
+            "markers": {"settings": {}, "corners": {}}, "texts": [], "workspace": {"corners": {}},
+            "arrays": None}
+
+
+# One array's own part of the data. The active array's is at the top level,
+# where everything else reads it; the others' wait in arrays["parked"].
+PARKED = ("grid", "cells", "markers")
 
 
 class GridStore:
@@ -821,6 +970,8 @@ class GridStore:
         new grid starts."""
         if self.folder is None:
             raise GridError("Choose the recording Folder first")
+        if self.data.get("arrays"):
+            raise GridError("Arrays are laid out: change them with Lay out arrays, or Reset grid first")
         old, markers = self.grid, self.data["markers"]
         sprayed = any(m.get("done") for m in markers["corners"].values())
         orphans = lambda g: destructive(old, g, self.used()) or (
@@ -858,7 +1009,7 @@ class GridStore:
             raise GridError("Choose the recording Folder first")
         kept = None
         target = self.folder / FILE
-        recorded = self.used() or self.data["auto_runs"] or self.data["markers"]["corners"] or self.data["texts"]
+        recorded = self.recorded() or self.data["auto_runs"] or self.data["texts"]
         if recorded and target.is_file():
             kept = f"grid_data_{_stamp()}.json"
             os.replace(target, self.folder / kept)
@@ -866,6 +1017,69 @@ class GridStore:
         self.data = {**_blank(), "workspace": self.data["workspace"]}
         self.save()
         return kept
+
+    # ── several arrays ──────────────────────────────────────────
+    def n_arrays(self) -> int:
+        a = self.data.get("arrays")
+        return len(a["parked"]) if a else 0
+
+    def array_view(self, k: int) -> dict:
+        """Array k's grid, cells and markers, wherever they are kept."""
+        a = self.data.get("arrays")
+        if not a or k == a["active"]:
+            return {key: self.data[key] for key in PARKED}
+        return a["parked"][k]
+
+    def recorded(self) -> bool:
+        """Does any array have a run or a marker?"""
+        return any(any(c.get("runs") for c in v["cells"].values()) or v["markers"]["corners"]
+                   for v in map(self.array_view, range(self.n_arrays() or 1)))
+
+    def select_array(self, k) -> None:
+        """Make array k the one everything works on."""
+        a = self.data.get("arrays")
+        if not a:
+            raise GridError("No arrays are laid out")
+        if not isinstance(k, int) or isinstance(k, bool) or not 0 <= k < len(a["parked"]):
+            raise GridError(f"There is no array {k}")
+        if k != a["active"]:
+            a["parked"][a["active"]] = {key: self.data[key] for key in PARKED}
+            self.data.update(a["parked"][k])
+            a["parked"][k], a["active"] = None, k
+            self.save()
+
+    def make_arrays(self, raw: dict, layout: dict, geo: dict, y: float,
+                    gaps: tuple = (None, None), confirm: bool = False) -> None:
+        """Lay out `count` arrays of the grid `raw` describes in the workspace
+        (see lay_out), at this Y, the first one active. Doing it again where
+        any has runs or markers needs `confirm`: the file is then kept as
+        grid_data_<stamp>.json and everything starts over."""
+        if self.folder is None:
+            raise GridError("Choose the recording Folder first")
+        poly = workspace_polygon(self.data["workspace"]["corners"])
+        if not poly:
+            raise GridError("Mark the workspace first (two opposite corners will do): the arrays go inside it")
+        layout, geo = clean_layout(layout), marker_geometry(geo)
+        grids = []
+        for g in lay_out(poly, raw, layout, geo, y):
+            g["gap_left_um"], g["gap_right_um"] = column_gaps(poly, clean_grid(g), *gaps)
+            g["edge_gaps_um"] = list(gaps) if gaps[0] is not None else None
+            grids.append(clean_grid(g))
+        keep = {"workspace": self.data["workspace"]}
+        if self.recorded():
+            if not confirm:
+                raise GridError("NEEDS_CONFIRM: cells or markers already have runs. The current "
+                                "grid_data.json will be archived and new arrays started.")
+            target = self.folder / FILE
+            if target.is_file():
+                os.replace(target, self.folder / f"grid_data_{_stamp()}.json")
+        else:
+            keep.update(texts=self.data["texts"], auto_runs=self.data["auto_runs"])
+        fresh = lambda g: {"grid": g, "cells": {}, "markers": {"settings": {}, "corners": {}}}
+        self.data = {**_blank(), **keep, **fresh(grids[0]),
+                     "arrays": {"layout": layout, "markers": geo, "active": 0,
+                                "parked": [None] + [fresh(g) for g in grids[1:]]}}
+        self.save()
 
     def set_workspace(self, corner: str | None, position: dict | None) -> None:
         """Mark one corner at `position`; no corner clears them all."""
@@ -955,6 +1169,7 @@ class GridRunner:
         self._trigger: Trigger | None = None    # only while a trigger run goes
         self.trigger_info: dict | None = None   # the last one's numbers
         self._keep_pumps = False                # Stop leaves the pumps as they are
+        self._slice: dict | None = None         # a trigger run's cut recording
 
     @property
     def busy(self) -> bool:
@@ -970,7 +1185,7 @@ class GridRunner:
                 "done": self.done, "total": self.total, "error": self.error,
                 "folder": str(self.store.folder) if self.store.folder else None,
                 "trigger": self._trigger.summary() if self._trigger else self.trigger_info,
-                "rev": self.store.rev}
+                "array": (self.store.data.get("arrays") or {}).get("active"), "rev": self.store.rev}
 
     def on_tracker(self, results) -> None:
         """Every frame's tracker results, on the TRACKER thread."""
@@ -1165,21 +1380,25 @@ class GridRunner:
             if save:
                 self.store.touch()
 
-    async def _await_trigger(self, trig: "Trigger", run: dict) -> None:
+    async def _await_trigger(self, trig: "Trigger", run: dict | None) -> dict:
         """Wait for the plug, then for the delay, counted from the frame that
-        showed it (so the pipeline's own latency is inside it, not on top)."""
+        showed it (so the pipeline's own latency is inside it, not on top).
+        No run: at the start point, before the first cell."""
         while not trig.fired.done():
             await asyncio.wait([trig.fired], timeout=0.5)
             why = None if trig.fired.done() else self.h.tracker_problem(trig.s["tracker"])
             if why:
                 raise GridError(why)
-        rec = run["trigger"] = trig.fired.result()
+        rec = trig.fired.result()
         self._log_step("trigger", trig.s, rec["t_frame_ns"], "auto")
         left = rec["t_frame_ns"] / 1e9 + trig.s["delay_ms"] / 1e3 - self.h.perf_ns() / 1e9
         if left > 0:
             await self.h.sleep(left)
-        if run["script_body"]:
-            self.h.mark_trigger(rec["t_frame_ns"] / 1e9)
+        if run is not None:
+            run["trigger"] = rec
+            if run["script_body"]:
+                self.h.mark_trigger(rec["t_frame_ns"] / 1e9)
+        return rec
 
     def _make_clips(self, run_id: str, record: dict):
         clips = self.h.clips(self.store.folder / run_id, record) if self.h.clips else None
@@ -1333,13 +1552,67 @@ class GridRunner:
                 "tilt_um": p["tilt_um"], **extra,
                 "target_steps": p["target_steps"], "steps": first + flatten(p["body"])}
 
-    def start_auto(self, req: dict, body: list) -> str:
-        self._free()
+    def _auto_plan(self, req: dict, body: list):
+        """(selected keys, [(row, col, bound cell)] in visiting order, record,
+        order). The whole plan is built, and so validated, before anything moves."""
         grid = self._need_grid()
         keys = [cell_key(*self._cell_rc(k)) for k in (req.get("cells") or [])]
         if not keys:
             raise GridError("Select at least one cell")
         cells, at, record = self._design(req, body)
+        raw_order = req.get("order") or {}
+        order = {"first": "cols" if raw_order.get("first") == "cols" else "rows",
+                 "serpentine": bool(raw_order.get("serpentine", True))}
+        plan = []
+        for r, c in order_cells(cells, **order):
+            values, y, extra = at(r, c)
+            plan.append((r, c, {**bind_cell(grid, body, values, y, r, c), "extra": extra}))
+        return keys, plan, record, order
+
+    def _dumps(self, req: dict, plan: list) -> dict:
+        """Where a run starts and ends: the inside corner of the marker nearest
+        its first cell, and of the one nearest its last, at those cells' Y.
+        `via`: the points between the start and the first cell, and between
+        the last cell and the end, so the way passes no other cell. The
+        markers' Offset is the sprayed one, else the one in the form."""
+        grid = self.store.grid
+        offset = (self.store.data["markers"].get("settings") or {}).get("offset_um") \
+            or marker_geometry(req.get("markers"))["offset_um"]
+        ups, o = grid["um_per_step"], grid["origin_steps"]
+        out = {}
+        for which, (r, c, p) in (("start", plan[0]), ("end", plan[-1])):
+            name = nearest_marker(grid, r, c, offset)
+            end = marker_vertex_um(grid, name, offset)
+            way = route_um(grid, r, c, end)
+            target = to_steps(grid, *end)
+            target["y"] = round(o["y"] + (p["y_um"] + tilt_um(grid, end[0])) / ups)
+            via = [to_steps(grid, *q) for q in way[:-1]]
+            out[which] = {"corner": name, "cell": cell_key(r, c), "target_steps": target,
+                          "via": via[::-1] if which == "start" else via}
+        return out
+
+    def plan_dumps(self, req: dict, body: list) -> dict:
+        """What start_auto with `dumps` would use, for the preview. A trigger
+        run's cells are a ramp's: no tracker needed to know where they are."""
+        if req.get("design") == "trigger":
+            req = {**req, "design": "ramp"}
+        return self._dumps(req, self._auto_plan(req, body)[1])
+
+    def start_move_dump(self, req: dict, body: list, which: str) -> None:
+        """Straight to the start (or end) point of the run `req` describes."""
+        self._free()
+        if which not in ("start", "end"):
+            raise GridError("which must be start or end")
+        d = self.plan_dumps(req, body)[which]
+
+        async def job():
+            self.cell = f"{which}_{d['corner']}"
+            await self._move_to(d["target_steps"])
+        self._start("move", job())
+
+    def start_auto(self, req: dict, body: list) -> str:
+        self._free()
+        keys, plan, record, order = self._auto_plan(req, body)
         trigger = record.get("trigger")
         if trigger:
             why = self.h.tracker_problem(trigger["tracker"])
@@ -1347,24 +1620,21 @@ class GridRunner:
                 raise GridError(why)
         # A trigger run's timing is the trigger and its delay, nothing else.
         waits = clean_waits({} if trigger else req.get("waits_ms"))
-        raw_order = req.get("order") or {}
-        order = {"first": "cols" if raw_order.get("first") == "cols" else "rows",
-                 "serpentine": bool(raw_order.get("serpentine", True))}
         stage = {k: _num(req.get("stage") or {}, k, 1) for k in ("speed", "accel")
                  if (req.get("stage") or {}).get(k) not in (None, "")}
-        # The whole plan is built (and so validated) before anything moves.
-        plan = []
-        for r, c in order_cells(cells, **order):
-            values, y, extra = at(r, c)
-            plan.append((r, c, {**bind_cell(grid, body, values, y, r, c), "extra": extra}))
+        dumps = self._dumps(req, plan) if req.get("dumps") else None
         save = req.get("save") is not False     # False: a test run, nothing kept of it
         done = sum(self.store.is_done(k) for k in set(keys)) if save else 0
         out = sum(self.store.outside([p["target_steps"]]) for _, _, p in plan)
         ask = ([f"{done} selected cell(s) already have a run"] if done else []) + (
             [f"{out} cell(s) are outside the workspace"] if out else [])
+        if dumps and self.store.outside([d["target_steps"] for d in dumps.values()]):
+            ask.append("the start or end point is outside the workspace")
         if ask and not req.get("confirm_rerun"):
             raise GridError("NEEDS_CONFIRM: " + "; ".join(ask))
-        entry = {"id": f"run_{_stamp()}_auto", "started": _now_iso(), "status": "running",
+        array = self.store.data["arrays"]["active"] if self.store.n_arrays() else None
+        entry = {"id": f"run_{_stamp()}_auto" + ("" if array is None else f"_a{array + 1}"),
+                 "array": array, "dumps": dumps, "started": _now_iso(), "status": "running",
                  "script": str(req.get("script") or ""), "script_body": body, **record,
                  "order": order, "waits_ms": waits, "stage": stage,
                  "split_recording": bool(req.get("split")) and save,
@@ -1393,22 +1663,62 @@ class GridRunner:
                 await clips.arm()               # before the first move, not at a cell
             if entry.get("trigger"):
                 trig = self._trigger = Trigger(entry["trigger"], asyncio.get_running_loop())
-            for i, (row, col, p) in enumerate(plan):
-                self.cell = cell_key(row, col)
-                nxt = plan[i + 1][:2] if i + 1 < len(plan) else None
+                edges = entry["trigger_edges"] = []     # [frame perf_counter_ns, 1 active / 0 not]
+                trig.on_edge = lambda active, t_ns: self._note_edge(edges, active, t_ns)
+            # A trigger run's clips are one recording, cut where the water comes
+            # back after each plug: a cell's clip holds its drop and then the oil
+            # that ends it. Every other run: a clip per cell, as it always was.
+            sliced = entry["sliced_recording"] = trig is not None and clips is not None
+            if sliced:
+                self._slice = {"clips": clips, "open": None, "late": None, "closed": asyncio.Event()}
+                trig.on_clear = self._cut
+            runs = []
+            for row, col, p in plan:
                 run = self._new_run("auto", entry["id"], entry["script"], p["body"],
                                     p["vars"], p["target_steps"])
                 run["y_um"], run["tilt_um"] = p["y_um"], p["tilt_um"]
                 run.update(p["extra"])
+                runs.append((cell_key(row, col), run))
+            dumps, via = entry.get("dumps"), []
+            if dumps and trig is not None:
+                # The flow is tuned at the start point; its next plug sends the
+                # stage to the first cell, as a cell's plug sends it to the next.
+                start = dumps["start"]
+                self.cell = f"start_{start['corner']}"
+                await self._move_to(start["target_steps"])   # no time after Go to start
+                trig.arm(runs[0])
+                start["trigger"] = await self._await_trigger(trig, None)
+                via = start["via"]
+            for i, (row, col, p) in enumerate(plan):
+                key, run = runs[i]
+                self.cell = key
+                nxt = plan[i + 1][:2] if i + 1 < len(plan) else None
                 run["t_move_ns"] = self.h.perf_ns()
+                for q in via if i == 0 else ():
+                    await self._move_to(q)
                 await self._move_to(p["target_steps"])      # the only variable gap
                 run["t_arrived_ns"] = self.h.perf_ns()
+                if sliced and i == 0 and not dumps:
+                    self._open_clip(runs[0], None)          # no plug before it to cut at
                 if trig is not None:
                     trig.moved(run["t_move_ns"], run["t_arrived_ns"])
-                    trig.arm()
-                await self._cell(run, row, col, p["body"], clips, waits["settle"],
+                    trig.arm(runs[i + 1] if i + 1 < len(runs) else None)
+                await self._cell(run, row, col, p["body"], None if sliced else clips, waits["settle"],
                                  wait_after(waits, (row, col), nxt), trig, save)
                 self.done = i + 1
+            if dumps:                                       # the rest of the flow goes on a marker
+                end, t0 = dumps["end"], self.h.perf_ns()
+                self.cell = f"end_{end['corner']}"
+                for q in [*end["via"], end["target_steps"]]:
+                    await self._move_to(q)
+                if trig is not None:
+                    trig.moved(t0, self.h.perf_ns())
+            if sliced and not self._slice["closed"].is_set():
+                try:                                        # the last clip ends with its plug's water
+                    await asyncio.wait_for(self._slice["closed"].wait(), LAST_CUT_S)
+                except asyncio.TimeoutError:
+                    entry["last_cut"] = "timeout"
+                    clips.close({"end": f"no edge within {LAST_CUT_S:g} s"})
             entry["status"] = "done"
         except asyncio.CancelledError:
             entry["status"] = "stopped"
@@ -1418,6 +1728,7 @@ class GridRunner:
             raise
         finally:
             entry["ended"] = _now_iso()
+            self._slice = None
             if trig is not None:
                 self._trigger = None
                 self.trigger_info = entry["trigger_stats"] = {**trig.summary(), "waiting": False}
@@ -1432,6 +1743,62 @@ class GridRunner:
                 self._clips = None
                 self._spawn(clips.finish())     # encodes outlive the run
 
+    # ── a trigger run's one recording, cut per cell ─────────────
+    def _note_edge(self, edges: list, active: bool, t_ns: int) -> None:
+        """Every gate edge, into grid_data.json and the open clip's events,
+        with the time of the frame that showed it (data_frames.csv's
+        perf_counter_ns), so any cut can be made again from the files."""
+        edges.append([t_ns, int(active)])
+        if self._clips is not None:
+            self._clips.note({"type": "trigger_edge", "tracker": self._trigger.s["tracker"],
+                              "active": bool(active), "frame_perf_ns": t_ns})
+
+    def _cut(self, tagged, rec: dict, t_ns: int) -> None:
+        """The water is back after a plug: the clip of the cell that plug ended
+        closes and the next cell's opens, on the same frame. `tagged` is that
+        next cell, (key, run); None after the last one."""
+        sl = self._slice
+        if sl is None:
+            return
+        end = {"end_edge_frame_ns": t_ns, "plug_frame_ns": rec["t_frame_ns"]}
+        if sl["open"] is not None:
+            sl["open"][1]["clip_end_edge_ns"] = t_ns
+        if tagged is None:
+            sl["clips"].close(end if sl["open"] else None)
+            sl["open"] = sl["late"] = None
+            sl["closed"].set()
+        else:
+            self._open_clip(tagged, t_ns, end)
+        self.store.touch()
+
+    def _open_clip(self, tagged, t_ns: int | None, end: dict | None = None) -> None:
+        """Open the clip of `tagged` = (key, run), handing over from the one open."""
+        sl = self._slice
+        key, run = tagged
+        if not sl["clips"].ready:           # arming fell behind: the open one records on
+            sl["late"] = (tagged, t_ns, end)
+            self._spawn(self._open_late(sl))
+            return
+        meta = {k: run[k] for k in ("vars", "y_um", "field_kv_cm", "kv", "lhs_point", "replicate")
+                if k in run}
+        meta["start_edge_frame_ns"] = t_ns
+        run.update(sl["clips"].open(key, lambda info, run=run: (run.update(info), self.store.touch()),
+                                    meta, end))
+        run["t_clip_open_ns"], run["clip_start_edge_ns"] = self.h.perf_ns(), t_ns
+        sl["open"] = tagged
+
+    async def _open_late(self, sl: dict) -> None:
+        try:
+            await sl["clips"].arm()
+        except Exception as exc:
+            self.h.log(f"Clip: {exc}")
+            return
+        if self._slice is sl and sl["late"] is not None:
+            (tagged, t_ns, end), sl["late"] = sl["late"], None
+            if t_ns is not None:
+                tagged[1]["clip_late_ms"] = round((self.h.perf_ns() - t_ns) / 1e6, 1)
+            self._open_clip(tagged, t_ns, end)
+
     # ── alignment markers ───────────────────────────────────────
     def start_markers(self, req: dict) -> None:
         self._free()
@@ -1443,18 +1810,45 @@ class GridRunner:
             ask = ["that marker is already sprayed"] if any(
                 recorded.get(c, {}).get("done") for c in asked) else []
         else:
-            asked = [c for c in CORNERS if not recorded.get(c, {}).get("done")]
-            if not asked:
-                raise GridError("Every marker is already sprayed")
-            ask = []
-        paths = self._marker_paths(grid, settings)
-        out = [c.upper() for c in asked if self.store.outside(paths[c])]
-        if out:
-            ask.append(f"marker {', '.join(out)} is outside the workspace")
+            asked, ask = None, []
+        # With arrays, Spray markers does every array's that are not yet
+        # sprayed; one picked by hand is the active array's alone.
+        n = self.store.n_arrays()
+        here = self.store.data["arrays"]["active"] if n else 0
+        plan = []
+        for k in ([here] if asked or not n else range(n)):
+            view = self.store.array_view(k)
+            corners = asked or [c for c in CORNERS if not view["markers"]["corners"].get(c, {}).get("done")]
+            paths = self._marker_paths(view["grid"], settings)
+            out = [c.upper() for c in corners if self.store.outside(paths[c])]
+            if out:
+                ask.append(f"marker {', '.join(out)}{f' of array {k + 1}' if n else ''} is outside the workspace")
+            if corners:
+                plan.append((k, corners))
+        if not plan:
+            raise GridError("Every marker is already sprayed")
+        geo = (self.store.data.get("arrays") or {}).get("markers")
+        if geo and any(abs(geo[k] - settings[k]) > 1e-6 for k in ("offset_um", "length_um", "thickness_um")):
+            ask.append("the arrays were laid out for other marker sizes (Lay out arrays again to fit these)")
         if ask and not req.get("confirm_rerun"):
             raise GridError("NEEDS_CONFIRM: " + "; ".join(ask))
-        self.store.data["markers"]["settings"] = settings
-        self._start("markers", self._job_markers(grid, settings, asked))
+        self._start("markers", self._job_markers_all(plan, settings))
+
+    async def _job_markers_all(self, plan: list, s: dict) -> None:
+        """Each array's in turn, that one active while it sprays; the one active
+        before is active again after."""
+        self.total = sum(len(c) for _, c in plan)
+        n = self.store.n_arrays()
+        back = self.store.data["arrays"]["active"] if n else None
+        try:
+            for k, corners in plan:
+                if n:
+                    self.store.select_array(k)
+                self.store.data["markers"]["settings"] = s
+                await self._job_markers(self.store.grid, s, corners, self.done)
+        finally:
+            if n:
+                self.store.select_array(back)
 
     @staticmethod
     def _marker_paths(grid: dict, s: dict) -> dict:
@@ -1462,8 +1856,7 @@ class GridRunner:
         return {name: [to_steps(grid, u, v) for u, v in pts] for name, pts in marker_paths_um(
             grid, s["offset_um"], s["length_um"], s["thickness_um"], s["hatch_um"]).items()}
 
-    async def _job_markers(self, grid: dict, s: dict, corners: list) -> None:
-        self.total = len(corners)
+    async def _job_markers(self, grid: dict, s: dict, corners: list, done_before: int = 0) -> None:
         paths = self._marker_paths(grid, s)
         y = round(grid["origin_steps"]["y"] + s["y_um"] / grid["um_per_step"])
         recorded = self.store.data["markers"]["corners"]
@@ -1492,7 +1885,7 @@ class GridRunner:
             finally:
                 rec["t_end_ns"] = self.h.perf_ns()
                 self.store.save()
-            self.done = i + 1
+            self.done = done_before + i + 1
 
     async def _spray(self, path: list, y: float, s: dict, ups: float, straight: bool = False) -> None:
         """To the start of a path (stage steps) at this Y, then along it with
