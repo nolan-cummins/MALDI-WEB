@@ -620,6 +620,9 @@
               <button id="btn-grid-i-load" class="btn btn-sm" title="A spot file exported from slidesplitter's pattern page (.json), or its project (.pattern.json)">Load pattern</button>
               <input id="grid-i-file" type="file" accept=".json,application/json" hidden />
               <span id="grid-i-name" class="subtle">no pattern</span>
+              <select id="grid-i-view" aria-label="Preview" title="Speckle: how slidesplitter predicts it comes out. Spots: one circle per spot, green once sprayed. 3D: the spots on the tilted slide.">
+                <option value="speckle">Speckle</option><option value="spots">Spots</option><option value="3d">3D</option>
+              </select>
             </div>
             <div class="grid-fields image-only">
               <label title="Pump at Pressure this long, per pulse">Pulse width (ms)<input id="grid-i-pulse" type="number" min="0" step="any" value="200" /></label>
@@ -655,8 +658,8 @@
               <span id="grid-move-cell" class="subtle">click a cell</span>
             </div>
             <div class="grid-canvas-wrap">
-              <canvas id="grid-canvas" title="To scale, triangle marker top-left. Blue ring: the emitter. Purple outline: one auto run. Double-click: move there."></canvas>
-              <button id="btn-grid-3d" class="btn btn-sm" title="3D: the original plane (flat, at the origin's Y) and the actual one (the slide now: its Y, tilted by the gaps). All axes to the same scale.">3D</button>
+              <canvas id="grid-canvas" title="To scale, triangle marker top-left. Blue ring: the emitter. Purple outline: one auto run. Double-click: move there. Wheel: zoom. Ctrl- or middle-drag: pan."></canvas>
+              <button id="btn-grid-3d" class="btn btn-sm no-image" title="3D: the original plane (flat, at the origin's Y) and the actual one (the slide now: its Y, tilted by the gaps). All axes to the same scale.">3D</button>
               <div id="grid-hover" class="grid-hover subtle"></div>
             </div>
 
@@ -751,6 +754,7 @@
               <button id="btn-grid-image" class="btn btn-sm" title="Spray the pattern in the middle of the workspace: to each spot, then its pulses. Y follows the grid's tilt.">Spray image</button>
               <span id="grid-i-msg" class="msg" title="Size, spots, pulses, and estimated time"></span>
             </div>
+            <progress id="grid-i-prog" class="image-only" max="1" value="0" hidden title="Pulses sprayed; time left from the rate so far"></progress>
             <div class="grid-row grid-only">
               <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done, on every array">Spray markers</button>
               <button id="btn-grid-m-defaults" class="btn btn-sm" title="The marker settings of the 7 Dec run, which came out well">Defaults</button>

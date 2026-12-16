@@ -5466,7 +5466,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     pressure: "grid-m-pressure", y_um: "grid-m-y", thickness_um: "grid-m-thick", hatch_um: "grid-m-hatch",
     speed_um_s: "grid-m-speed" };
   const GRID_TEXT = { text: "grid-x-text", height_um: "grid-x-height", thickness_um: "grid-m-thick", hatch_um: "grid-m-hatch" };
-  const GRID_IMAGE = { pulse_ms: "grid-i-pulse", delay_ms: "grid-i-delay" };
+  const GRID_IMAGE = { pulse_ms: "grid-i-pulse", delay_ms: "grid-i-delay", view: "grid-i-view" };
   const GRID_TRIGGER = { edge: "grid-t-edge", delay_ms: "grid-t-delay", min_gap_ms: "grid-t-gap" };
   const GRID_ARRAYS = { count: "grid-a-count", margin_um: "grid-a-margin", spacing_um: "grid-a-spacing" };
   const GRID_Y = "Y (µm)";       // the vars-table row that is the slide distance, not a script variable
@@ -5765,9 +5765,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
     }
     if (!(u1 > u0 && v1 > v0)) [u0, u1, v0, v1] = box0;
-    const s = Math.min((W - L - R) / (u1 - u0), (H - T - B) / (v1 - v0), 40 / Math.max(pw, ph));
-    const bw = (u1 - u0) * s, bh = (v1 - v0) * s, vs = g.dir_z > 0 ? 1 : -1;
-    const bx = L + (W - L - R - bw) / 2, by = T + (H - T - B - bh) / 2;
+    let s = Math.min((W - L - R) / (u1 - u0), (H - T - B) / (v1 - v0), 40 / Math.max(pw, ph));
+    let bw = (u1 - u0) * s, bh = (v1 - v0) * s, bx = L + (W - L - R - bw) / 2, by = T + (H - T - B - bh) / 2;
+    const vs = g.dir_z > 0 ? 1 : -1, Z = !gridS.view3d && gridS.zoom;   // 2D zooms the layout, so it stays sharp; 3D zooms its view (gridIso)
+    if (Z) { s *= Z.a; bw *= Z.a; bh *= Z.a; bx = Z.a * bx + Z.e; by = Z.a * by + Z.f; }
     const px = u => bx + (u - u0) * s, py = v => (vs > 0 ? by + (v - v0) * s : by + (v1 - v) * s);
     const markers = {};
     for (const [name, pts] of Object.entries(paths)) markers[name] = pts.map(([u, v]) => [px(u), py(v)]);
@@ -5829,11 +5830,18 @@ $("btn-tracker-save").addEventListener("click", async () => {
       + (p.outside ? " · outside the workspace" : ""), p.outside ? "err" : "");
   }
 
+  function gridSet3d(on) {
+    if (on !== gridS.view3d) gridS.zoom = null;    // 2D and 3D zoom different things
+    gridS.view3d = on; $("btn-grid-3d").textContent = on ? "2D" : "3D";
+    $("grid-canvas").classList.toggle("iso", on);
+  }
+
   function gridSetWhat(what) {
-    gridS.what = what; gridS.hover = null;
+    gridS.what = what; gridS.hover = null; gridS.zoom = null;
     for (const b of $("grid-what").querySelectorAll("button")) b.classList.toggle("active", b.dataset.what === what);
     $("grid-box").classList.toggle("text", what !== "grid");
     $("grid-box").classList.toggle("image", what === "image");
+    if (what === "image") gridSet3d($("grid-i-view").value === "3d");
     gridDraw(); gridTextMsg(); gridTextPlan(); gridImagePlan();
   }
 
@@ -5869,6 +5877,66 @@ $("btn-tracker-save").addEventListener("click", async () => {
     return out;
   }
 
+  // slidesplitter's deposit preview, speckle on (pattern.html drawDeposit): each
+  // pulse sprays m dots into its spot's disk, denser at the centre (exp(-3 rho^q)),
+  // Pareto-bright and dimmer at the rim, dots of one pulse kept sep µm apart.
+  // Drawn once into a bitmap in the pattern's microns: white, the deposit as alpha.
+  function gridSpeckle(im) {
+    const L = im.look || {}, key = [im.name, im.spots.length, JSON.stringify(L)].join();
+    if (gridS.speckle && gridS.speckle.key === key) return gridS.speckle;
+    const val = (k, d) => (L[k] != null && L[k] !== "" && isFinite(L[k]) ? +L[k] : d);
+    const W = im.width_um, H = im.height_um, px = 2400 / Math.max(W, H);   // slidesplitter's 2× zoom, for zooming in
+    const cw = Math.max(1, Math.round(W * px)), ch = Math.max(1, Math.round(H * px)), acc = new Float32Array(cw * ch);
+    const a = val("a", 0.9), e = val("e", 0.1), m = Math.max(0, Math.round(val("m", 100))), A = Math.max(0, Math.min(1, val("A", 0.9)));
+    const rd = Math.max(0.5, val("d", 4.5) / 2 * px), sep = Math.max(0, val("sep", 8)), sep2 = sep * sep, cell = Math.max(1, sep * 2.5);
+    const R = (im.spot_um || 150) / 2, q = 2 / (1 - a), flat = a >= 0.999, KP = 2.5, BMED = Math.pow(2, 1 / KP);
+    const dim = rho => 1 - (1 - e) * rho * rho;
+    const rng = seed => () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+    const splat = (X, Y, rad, al) => {
+      if (rad <= 0.75) {   // sub-pixel dot: its area, shared bilinearly between the 4 nearest pixels
+        const v = al * Math.min(1, Math.PI * rad * rad), fx = X - 0.5, fy = Y - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy), wx = fx - x0, wy = fy - y0;
+        const add = (xx, yy, w) => { if (xx >= 0 && yy >= 0 && xx < cw && yy < ch) acc[yy * cw + xx] += v * w; };
+        add(x0, y0, (1 - wx) * (1 - wy)); add(x0 + 1, y0, wx * (1 - wy)); add(x0, y0 + 1, (1 - wx) * wy); add(x0 + 1, y0 + 1, wx * wy);
+        return;
+      }
+      const xa = Math.max(0, Math.floor(X - rad)), xb = Math.min(cw - 1, Math.ceil(X + rad)), ya = Math.max(0, Math.floor(Y - rad)), yb = Math.min(ch - 1, Math.ceil(Y + rad));
+      for (let yy = ya; yy <= yb; yy++) for (let xx = xa; xx <= xb; xx++) {
+        const c = rad + 0.5 - Math.hypot(xx + 0.5 - X, yy + 0.5 - Y);
+        if (c > 0) acc[yy * cw + xx] += al * Math.min(1, c);
+      }
+    };
+    // ponytail: ~1 µs a dot on the page's thread (about a second for 7000 pulses), once per pattern
+    im.spots.forEach(([x, y, k], idx) => {
+      const r = rng(idx * 2654435761 + 1);
+      for (let pulse = 0; pulse < k; pulse++) {
+        const placed = new Map();
+        for (let d = 0, tries = 0; d < m && tries < m * 60; tries++) {
+          const rho = Math.sqrt(r()), t = r() * 2 * Math.PI;
+          if (!flat && r() > Math.exp(-3 * rho ** q)) continue;
+          const ux = x + R * rho * Math.cos(t), uy = y + R * rho * Math.sin(t), b = Math.min(64, Math.pow(1 - r(), -1 / KP)) * dim(rho) / BMED;
+          const f = Math.min(2.5, Math.max(0.4, Math.pow(b, 0.6)));
+          if (sep > 0) {
+            const gx = Math.floor(ux / cell), gy = Math.floor(uy / cell);
+            let hit = false;
+            for (let j = -1; j <= 1 && !hit; j++) for (let i = -1; i <= 1 && !hit; i++)
+              for (const [qx, qy, qf] of placed.get((gx + i) * 65536 + gy + j) || [])
+                if ((qx - ux) ** 2 + (qy - uy) ** 2 < sep2 * ((f + qf) / 2) ** 2) { hit = true; break; }
+            if (hit) continue;
+            const kk = gx * 65536 + gy; (placed.get(kk) || placed.set(kk, []).get(kk)).push([ux, uy, f]);
+          }
+          const al = Math.min(1, A * b);
+          if (al > 0) splat(ux * px, uy * px, rd * f, al);
+          d++;
+        }
+      }
+    });
+    const cv = document.createElement("canvas"); cv.width = cw; cv.height = ch;
+    const c2 = cv.getContext("2d"), id = c2.createImageData(cw, ch);
+    for (let i = 0; i < acc.length; i++) { id.data[4 * i] = id.data[4 * i + 1] = id.data[4 * i + 2] = 255; id.data[4 * i + 3] = Math.round(Math.min(1, acc[i]) * 255); }
+    c2.putImageData(id, 0, 0);
+    return (gridS.speckle = { key, cv, W, H });
+  }
+
   // Its spot export (.json) or its project (.pattern.json).
   async function gridLoadImage(file) {
     try {
@@ -5877,10 +5945,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (d.kind === "slidesplitter-pattern") {
         const c = d.controls || {};
         im = { spots: gridNearest(d.spots || []), width_um: c.W * 1000, height_um: c.H * 1000, spot_um: +c.D,
-          pulse_ms: +c.pw, delay_ms: +c.dis, pressure: +c.pr };
+          pulse_ms: +c.pw, delay_ms: +c.dis, pressure: +c.pr, look: { a: c.aN, e: c.eB, m: c.spN, d: c.spD, A: c.spA, sep: c.spS } };
       } else if (Array.isArray(d.spots)) {
         im = { spots: d.spots.map(p => [p.x_um, p.y_um, p.pulses]), width_um: d.width_um, height_um: d.height_um,
-          spot_um: d.spot_diameter_um, pulse_ms: d.pulse_width_ms, delay_ms: d.cone_gone_ms, pressure: d.pressure_mbar };
+          spot_um: d.spot_diameter_um, pulse_ms: d.pulse_width_ms, delay_ms: d.cone_gone_ms, pressure: d.pressure_mbar,
+          look: { a: d.spot_profile_alpha, e: d.edge_brightness, m: d.speckles_per_pulse, d: d.speckle_um, A: d.speckle_alpha } };   // dot spacing is not exported: 8 µm
       } else throw new Error("not a slidesplitter pattern");
       im.name = file.name;
       if (im.pulse_ms > 0) $("grid-i-pulse").value = im.pulse_ms;
@@ -5913,12 +5982,22 @@ $("btn-tracker-save").addEventListener("click", async () => {
   }
 
   function gridImageMsg() {
-    const s = gridS.status || {}, el = $("grid-i-msg"), p = gridS.imagePlan, im = gridS.image;
+    const s = gridS.status || {}, el = $("grid-i-msg"), p = gridS.imagePlan, im = gridS.image, bar = $("grid-i-prog");
+    const hms = sec => { const t = Math.max(0, Math.round(sec)); return `${Math.floor(t / 3600)}:${String(Math.floor(t / 60) % 60).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`; };
+    // A spray running: pulses done, time so far, and time left at the rate so far (the estimate until the first spot).
+    const rec = s.busy && ((gridS.data && gridS.data.images) || []).find(r => r.status === "running");
+    bar.hidden = !rec;
+    if (rec) {
+      const all = rec.spots.reduce((t, q) => t + q[2], 0), done = rec.spots.slice(0, rec.done).reduce((t, q) => t + q[2], 0);
+      const took = (Date.now() - Date.parse(rec.started)) / 1000;
+      const left = done ? took * (all - done) / done : Math.max(0, (p ? p.time_s : 0) - took);
+      bar.value = all ? done / all : 0;
+      return setMsg(el, `${rec.done}/${rec.spots.length} spots, ${done}/${all} pulses · ${hms(took)} · about ${hms(left)} left`, "ok");
+    }
     if (s.busy) return setMsg(el, `${s.job}${s.total > 1 ? ` · ${s.done}/${s.total}` : ""}`, "ok");
     if (s.error || gridS.imageErr) return setMsg(el, s.error || gridS.imageErr, "err");
     if (!p || !im) return setMsg(el, "");
-    const t = Math.round(p.time_s), hms = `${Math.floor(t / 3600)}:${String(Math.floor(t / 60) % 60).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
-    setMsg(el, `${gridUm(im.width_um)} × ${gridUm(im.height_um)} · ${p.spots.length} spots, ${p.pulses} pulses · about ${hms}`
+    setMsg(el, `${gridUm(im.width_um)} × ${gridUm(im.height_um)} · ${p.spots.length} spots, ${p.pulses} pulses · about ${hms(p.time_s)}`
       + (p.tilt ? "" : " · no tilt (Apply grid with both gaps)") + (p.outside ? " · outside the workspace" : "")
       + (im.pressure > 0 && im.pressure !== gridNum("grid-m-pressure") ? ` · made for ${im.pressure} mBar` : ""), p.outside ? "err" : "");
   }
@@ -6150,7 +6229,23 @@ $("btn-tracker-save").addEventListener("click", async () => {
       ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.stroke();
       ctx.fillStyle = color; ctx.textAlign = "center"; ctx.fillText(k === "start" ? "S" : "E", x, y - 7);
     }
+    // The pattern to come, as slidesplitter predicts it: its speckle bitmap, put
+    // where the server placed the spots (the pattern's two extreme spots on each axis).
+    const plan = lay.img.filter(q => !q[3]), src = plan.length > 1 && gridS.image ? gridS.image.spots.filter(p => p[2] > 0) : [];
+    let speck = false;
+    if ($("grid-i-view").value === "speckle" && src.length === plan.length && plan.length > 1) {
+      const ext = (j, sgn) => src.reduce((b, p, i) => (sgn * (p[j] - src[b][j]) > 0 ? i : b), 0);
+      const i0 = ext(0, -1), i1 = ext(0, 1), j0 = ext(1, -1), j1 = ext(1, 1);
+      if (src[i1][0] > src[i0][0] && src[j1][1] > src[j0][1]) {
+        const ax = (plan[i1][0] - plan[i0][0]) / (src[i1][0] - src[i0][0]), ay = (plan[j1][1] - plan[j0][1]) / (src[j1][1] - src[j0][1]);
+        const sp = gridSpeckle(gridS.image);
+        ctx.save(); ctx.transform(ax, 0, 0, ay, plan[i0][0] - ax * src[i0][0], plan[j0][1] - ay * src[j0][1]);
+        ctx.drawImage(sp.cv, 0, 0, sp.W, sp.H); ctx.restore();
+        speck = true;
+      }
+    }
     for (const [x, y, k, done, r] of lay.img) {     // as it should come out: each pulse adds
+      if (speck && !done) continue;
       ctx.fillStyle = `rgba(${done ? "32,224,32" : "235,240,255"},${1 - 0.6 ** k})`;
       ctx.beginPath(); ctx.arc(x, y, Math.max(0.5, r * lay.s), 0, 7); ctx.fill();
     }
@@ -6206,8 +6301,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
     for (const M of [original, actual, behind]) for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
       all.push(M.transformPoint(new DOMPoint(x, y)));
     const lo = k => Math.min(...all.map(p => p[k])), hi = k => Math.max(...all.map(p => p[k]));
-    const k = Math.min((lay.W - 16) / (hi("x") - lo("x")), (lay.H - 46) / (hi("y") - lo("y")), 2);
-    const fit = new DOMMatrix([k, 0, 0, k, lay.W / 2 - k * (lo("x") + hi("x")) / 2, 15 + lay.H / 2 - k * (lo("y") + hi("y")) / 2]);
+    let k = Math.min((lay.W - 16) / (hi("x") - lo("x")), (lay.H - 46) / (hi("y") - lo("y")), 2);
+    let fit = new DOMMatrix([k, 0, 0, k, lay.W / 2 - k * (lo("x") + hi("x")) / 2, 15 + lay.H / 2 - k * (lo("y") + hi("y")) / 2]);
+    // ponytail: 3D zooms the drawn layer, so far in it gets soft; 2D redraws at the zoom instead
+    if (gridS.zoom) { fit = gridS.zoom.multiply(fit); k *= gridS.zoom.a; }
     const base = fit.multiply(original);
     const surface = x => dy + m * (x - (g.cols ? lay.cx(0) : 0)) / lay.s;      // the slide's Y (µm) at a layout x
     const point = (x, y, yUm) => {                                              // layout x, y and a Y, on the canvas
@@ -6998,12 +7095,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
       } catch (e) { setMsg($("grid-msg"), e.message, "err"); }
     });
     $("btn-grid-max").addEventListener("click", () => { $("grid-speed").value = $("grid-accel").value = STAGE_MAX; gridPersist(); });
-    $("btn-grid-3d").addEventListener("click", e => {
-      gridS.view3d = !gridS.view3d;
-      e.target.textContent = gridS.view3d ? "2D" : "3D";
-      $("grid-canvas").classList.toggle("iso", gridS.view3d);
-      gridPersist(); gridDraw();
-    });
+    $("btn-grid-3d").addEventListener("click", () => { gridSet3d(!gridS.view3d); gridPersist(); gridDraw(); });
+    $("grid-i-view").addEventListener("change", e => { gridSet3d(e.target.value === "3d"); gridPersist(); gridDraw(); });
+    setInterval(() => { if (gridS.what === "image" && gridS.status && gridS.status.busy) gridImageMsg(); }, 1000);   // the progress timer
     const setWs = async body => {
       try { gridApply(await api("POST", "/api/oneoffs/grid/workspace", body)); } catch (e) { toast(e.message, "err"); }
     };
@@ -7063,13 +7157,29 @@ $("btn-tracker-save").addEventListener("click", async () => {
     for (const id of settings) $(id).addEventListener("change", () => { gridWaitSummary(); gridPersist(); gridDraw(); gridDumpPlan(); });
 
     const cv = $("grid-canvas");
+    // Zoom: the wheel, about the cursor (1× to 32×); pan: Ctrl- or middle-drag.
+    cv.addEventListener("wheel", e => {
+      e.preventDefault();
+      const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+      const Z = gridS.zoom || new DOMMatrix(), k = Math.min(32, Math.max(1, Z.a * Math.exp(-e.deltaY * 0.0015)));
+      gridS.zoom = k === 1 ? null : new DOMMatrix().translate(x, y).scale(k / Z.a).translate(-x, -y).multiply(Z);
+      gridDraw();
+    }, { passive: false });
     cv.addEventListener("mousemove", e => {
-      if (!e.buttons) gridS.drag = null;    // released outside the canvas
+      if (!e.buttons) gridS.drag = gridS.pan = null;    // released outside the canvas
+      if (gridS.pan && gridS.zoom) {
+        gridS.zoom = new DOMMatrix().translate(e.clientX - gridS.pan[0], e.clientY - gridS.pan[1]).multiply(gridS.zoom);
+        gridS.pan = [e.clientX, e.clientY]; return gridDraw();
+      }
       gridShowHover(gridHit(e));
     });
     cv.addEventListener("mouseleave", () => gridShowHover(null));
-    cv.addEventListener("mousedown", e => { gridS.drag = gridHit(e); });
+    cv.addEventListener("mousedown", e => {
+      if (e.button === 1 || e.ctrlKey) { gridS.pan = [e.clientX, e.clientY]; e.preventDefault(); return; }
+      gridS.drag = gridHit(e);
+    });
     cv.addEventListener("mouseup", e => {
+      if (gridS.pan) { gridS.pan = null; return; }
       const from = gridS.drag, hit = gridHit(e);
       gridS.drag = null;
       if (!hit) return;

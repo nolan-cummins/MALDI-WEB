@@ -639,8 +639,18 @@ its project (`.pattern.json`, spots put in the export's printing order).
 
 - The image's box goes in the middle of the workspace, right side up as seen
   from the emitter (right is +X, down is +Z). Show all off zooms in on it.
-- The preview draws each spot at the pattern's spot diameter, brighter with more
-  pulses; sprayed spots turn green. 3D puts it on the tilted slide.
+- The preview has three views. **Speckle**: slidesplitter's deposit preview
+  (each pulse a spray of dots, with the file's speckle settings; the `.json`
+  export has no dot spacing, so 8 µm). **Spots**: each spot at the pattern's
+  diameter, brighter with more pulses. **3D**: the spots on the tilted slide.
+  Sprayed spots turn green in all three. The wheel zooms (any mode, up to
+  32×), Ctrl- or middle-drag pans.
+- Spots are sprayed in the file's order: nearest first from the top-left (the
+  `.pattern.json` is put in that order on load). Each spot gets all its pulses
+  before the stage moves on.
+- While it sprays, a bar shows the pulses done, with the time so far and the
+  time left at the rate so far.
+- `assets/patterns/` has the IMG_0091 pattern (export, CSV, project) to try.
 - **Pulse width** and **Delay** come from the file and can be changed. Each
   pulse: pump to **Pressure** for the pulse width, back to its previous
   setpoint, then the delay. The message flags a Pressure other than the one the
