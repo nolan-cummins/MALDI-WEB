@@ -598,8 +598,8 @@
           </fieldset>
           <fieldset class="groupbox" id="grid-box">
             <legend>Array-wise (hybrid)</legend>
-            <div id="grid-what" class="grid-tabs" role="group" title="Grid: an array of cells. Text: a word sprayed in the middle of the workspace.">
-              <button class="btn btn-sm active" data-what="grid">Grid</button><button class="btn btn-sm" data-what="text">Text</button>
+            <div id="grid-what" class="grid-tabs" role="group" title="Grid: an array of cells. Text: a word sprayed in the middle of the workspace. Image: a slidesplitter spot pattern, pulsed spot by spot.">
+              <button class="btn btn-sm active" data-what="grid">Grid</button><button class="btn btn-sm" data-what="text">Text</button><button class="btn btn-sm" data-what="image">Image</button>
             </div>
             <div class="grid-row grid-only">
               <button id="btn-grid-origin" class="btn btn-sm" title="Use the stage position now as cell 0,0. The stage's own zero is not changed.">Set origin</button>
@@ -612,9 +612,18 @@
               <label class="grid-check" title="Preview: the whole workspace. Off: zoom in on the array."><input id="grid-ws-fit" type="checkbox" checked /> Show all</label>
               <span id="grid-ws-msg" class="msg" title="Workspace size, and the space left around the outer cells (left, right, top, bottom as drawn)"></span>
             </div>
-            <div class="grid-fields text-only">
+            <div class="grid-fields text-only no-image">
               <label title="Letters, digits and - + . ! ? Reads the right way round on the sprayed side.">Text<input id="grid-x-text" type="text" maxlength="40" value="Texas" spellcheck="false" /></label>
               <label title="From the bottom of the text to its top, line thickness included">Height (&micro;m)<input id="grid-x-height" type="number" min="0" step="any" value="2000" /></label>
+            </div>
+            <div class="grid-row image-only">
+              <button id="btn-grid-i-load" class="btn btn-sm" title="A spot file exported from slidesplitter's pattern page (.json), or its project (.pattern.json)">Load pattern</button>
+              <input id="grid-i-file" type="file" accept=".json,application/json" hidden />
+              <span id="grid-i-name" class="subtle">no pattern</span>
+            </div>
+            <div class="grid-fields image-only">
+              <label title="Pump at Pressure this long, per pulse">Pulse width (ms)<input id="grid-i-pulse" type="number" min="0" step="any" value="200" /></label>
+              <label title="After each pulse, pump back at its previous setpoint this long, before the next pulse or move">Delay (ms)<input id="grid-i-delay" type="number" min="0" step="any" value="198" /></label>
             </div>
             <div class="grid-fields grid-only">
               <label title="Stage direction for the next column. Seen from the emitter, &minus;X moves the stage right, so the spots run left on the slide.">Columns<select id="grid-dir-x"><option value="-1">&minus;X (spots run left)</option><option value="1">+X (spots run right)</option></select></label>
@@ -727,16 +736,20 @@
             <div class="grid-fields">
               <label class="grid-only" title="How far outside the corner cells">Offset (&micro;m)<input id="grid-m-offset" type="number" min="0" step="any" value="1000" /></label>
               <label class="grid-only" title="Length of each leg. The top-left marker's corner is filled into a triangle.">Length (&micro;m)<input id="grid-m-length" type="number" min="0" step="any" value="1000" /></label>
-              <label title="Width of the lines. A marker's legs grow outward from Offset. 0: a single line.">Thickness (&micro;m)<input id="grid-m-thick" type="number" min="0" step="any" value="200" /></label>
-              <label title="Spacing of the lines that fill it. Smaller: denser, slower.">Hatch (&micro;m)<input id="grid-m-hatch" type="number" min="0" step="any" value="50" /></label>
-              <label title="Stage speed while spraying. Slower puts down more. Blank: as set in the Stage tab.">Speed (&micro;m/s)<input id="grid-m-speed" type="number" min="0" step="any" value="500" placeholder="as set" /></label>
+              <label class="no-image" title="Width of the lines. A marker's legs grow outward from Offset. 0: a single line.">Thickness (&micro;m)<input id="grid-m-thick" type="number" min="0" step="any" value="200" /></label>
+              <label class="no-image" title="Spacing of the lines that fill it. Smaller: denser, slower.">Hatch (&micro;m)<input id="grid-m-hatch" type="number" min="0" step="any" value="50" /></label>
+              <label class="no-image" title="Stage speed while spraying. Slower puts down more. Blank: as set in the Stage tab.">Speed (&micro;m/s)<input id="grid-m-speed" type="number" min="0" step="any" value="500" placeholder="as set" /></label>
               <label title="Pump channel that sprays">Pump<input id="grid-m-channel" type="number" min="1" step="1" value="1" /></label>
               <label title="Spray pressure while tracing; the pump goes back to its previous setpoint after">Pressure (mBar)<input id="grid-m-pressure" type="number" min="0" step="any" value="400" placeholder="required" /></label>
               <label title="Slide distance while spraying, from the origin's Y (text with no grid: from the Y the stage is at)">Y (&micro;m)<input id="grid-m-y" type="number" step="any" value="0" /></label>
             </div>
-            <div class="grid-row text-only">
+            <div class="grid-row text-only no-image">
               <button id="btn-grid-text" class="btn btn-sm" title="Spray the text. The pump goes back to its previous setpoint between strokes.">Spray text</button>
               <span id="grid-x-msg" class="msg" title="Size, and drawing time"></span>
+            </div>
+            <div class="grid-row image-only">
+              <button id="btn-grid-image" class="btn btn-sm" title="Spray the pattern in the middle of the workspace: to each spot, then its pulses. Y follows the grid's tilt.">Spray image</button>
+              <span id="grid-i-msg" class="msg" title="Size, spots, pulses, and estimated time"></span>
             </div>
             <div class="grid-row grid-only">
               <button id="btn-grid-markers" class="btn btn-sm" title="Spray every marker not yet done, on every array">Spray markers</button>

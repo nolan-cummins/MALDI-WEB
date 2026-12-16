@@ -3047,6 +3047,26 @@ async def grid_text_start(data: dict):
     return {"ok": True}
 
 
+@app.post("/api/oneoffs/grid/image/plan")
+async def grid_image_plan(data: dict):
+    """Where Spray image would put each spot, and its time. Moves nothing."""
+    try:
+        return _grid.plan_image(data, await asyncio.to_thread(_um_per_step))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+
+
+@app.post("/api/oneoffs/grid/image/start")
+async def grid_image_start(data: dict):
+    _grid_can_start()
+    try:
+        _grid.start_image(data, await asyncio.to_thread(_um_per_step))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    _grid_log(f"Image: {data.get('name')!r} started")
+    return {"ok": True}
+
+
 @app.post("/api/oneoffs/grid/stop")
 async def grid_stop():
     await _grid.stop()

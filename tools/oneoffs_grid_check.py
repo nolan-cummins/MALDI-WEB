@@ -919,6 +919,54 @@ async def text_checks(td: Path):
     check("it is in grid_data.json", len(ga.GridStore().load(str(td / "text"))["texts"]) == 2)
 
 
+async def image_checks(td: Path):
+    raw = {"name": "x.json", "width_um": 400, "height_um": 200, "pulse_ms": 200, "delay_ms": 100,
+           "spots": [[0, 0, 2], [400, 0, 0], [400, 200, 1]]}
+    s = ga.clean_image(raw)
+    check("image: 0-pulse spots dropped, settings kept", s["spots"] == [(0, 0, 2), (400, 200, 1)]
+          and s["pulse_ms"] == 200 and s["delay_ms"] == 100, s)
+    check("image: bad spots, no pulse width, nothing to spray are refused", all(
+        raises(ga.GridError, lambda q=q: ga.clean_image({**raw, **q}))
+        for q in ({"spots": [[0, 0, 1.5]]}, {"spots": [[0, 0, -1]]}, {"spots": [[0, "a", 1]]},
+                  {"pulse_ms": 0}, {"spots": [[1, 1, 0]]}, {"spots": []})))
+    pts = [{"x": 0, "z": 0, "k": 2}, {"x": 1000, "z": 0, "k": 1}]
+    want = 3 * 0.3 + 2 * ga.SPOT_OVERHEAD_S + 2 * (1000 / 500) ** 0.5    # too short for full speed: a triangle
+    check("image time: pulses, waits and a move", abs(ga.image_time_s(
+        pts, s, {"x": {"speed": 1000, "accel": 500}}) - want) < 1e-9, ga.image_time_s(pts, s, {}))
+
+    rig, store, runner = make(td / "image")
+    req = {**raw, "settings": {"channel": 2, "pressure": 300, "y_um": 62}}
+    for n, (x, z) in {"1": (0, 0), "2": (4000, 0), "3": (4000, -2000)}.items():
+        store.set_workspace(n, {"x": x, "y": 0, "z": z})
+    plan = runner.plan_image(req, 0.62)
+    check("image: its box in the middle of the workspace, right is +X, down is +Z",
+          plan["spots"] == [[2000 - 323, -1000 - 161, 2], [2000 + 323, -1000 + 161, 1]]
+          and plan["pulses"] == 3 and not plan["outside"] and not plan["tilt"], plan)
+    rig.setpoints = [0.0, 40.0]
+    rig.pos["y"] = rig.target["y"] = 7.0
+    runner.start_image(req, 0.62)
+    await idle(runner)
+    rec = store.data["images"][0]
+    press = [v["pressure"] for n, v in rig.events if n == "set_pressure"]
+    check("image: each pulse pump on, back to its setpoint", press == [300.0, 40.0] * 3
+          and rec["status"] == "done" and rec["done"] == 2 and len(rec["pulses_ns"]) == 3
+          and [q[0] for q in rec["pulses_ns"]] == [0, 0, 1] and not runner.error, (press, runner.error))
+    check("image: at the Y the stage was at, plus Y", {v["distance"] for n, v in rig.events
+          if n == "move_abs" and v["axis"] == "y"} == {107.0})
+    check("image: again, it asks", "already sprayed" in (raises(ga.GridError, lambda: runner.start_image(req, 0.62)) or ""))
+    store.define({"rows": 3, "cols": 3, "dir_x": 1, "dir_z": -1, "pitch_x_um": 620, "pitch_z_um": 200,
+                  "um_per_step": 0.62, "gap_left_um": 400, "gap_right_um": 300}, center_y=-50)
+    rig.events.clear()
+    runner.start_image({**req, "confirm_rerun": True}, 0.62)
+    await idle(runner)
+    ys = [v["distance"] for n, v in rig.events if n == "move_abs" and v["axis"] == "y"]
+    g = store.grid
+    tilt = [round(g["origin_steps"]["y"] + 100 + ga.tilt_um(g, (x - g["origin_steps"]["x"]) * 0.62) / 0.62)
+            for x, _, _ in plan["spots"]]
+    check("image: with a grid, Y from the origin's and tilted along X", ys == tilt and ys[0] != ys[1], (ys, tilt))
+    check("image: it is in grid_data.json", len(ga.GridStore().load(str(td / "image"))["images"]) == 2)
+
+
 ARRAY_RAW = {"rows": 10, "cols": 10, "pitch_x_um": 750, "pitch_z_um": 750, "dir_x": 1, "dir_z": -1,
              "um_per_step": 0.62}
 ARRAY_GEO = {"offset_um": 1000, "length_um": 1000, "thickness_um": 200, "hatch_um": 50}
@@ -1108,6 +1156,7 @@ async def main():
         await workspace_marker_checks(Path(td))
         await field_checks(Path(td))
         await text_checks(Path(td))
+        await image_checks(Path(td))
     await tilt_checks(Path(tempfile.mkdtemp()))
     await move_unit_checks()
     with tempfile.TemporaryDirectory() as td:

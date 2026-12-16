@@ -763,6 +763,62 @@ def text_paths_um(s: dict) -> list:
     return [[(x - (x0 + x1) / 2, y - (y0 + y1) / 2) for x, y in path] for path in paths]
 
 
+# ── image: a spot pattern from slidesplitter ────────────────────
+MAX_IMAGE_SPOTS = 20000
+MAX_PULSES = 255
+# ponytail: a guess at each spot's arrival check and command latency, not
+# measured; the estimate is low by about this much per spot if it is off.
+SPOT_OVERHEAD_S = 0.1
+
+
+def clean_image(raw: dict | None) -> dict:
+    """Spots as [x, y, pulses], microns from the image's top-left (x right, y
+    down), in printing order; and how a pulse is given."""
+    raw = {k: v for k, v in (raw or {}).items() if v is not None}
+    spots = raw.get("spots")
+    if not isinstance(spots, list) or not spots:
+        raise GridError("Load a pattern file first")
+    if len(spots) > MAX_IMAGE_SPOTS:
+        raise GridError(f"More than {MAX_IMAGE_SPOTS} spots")
+    out = []
+    for p in spots:
+        try:
+            x, y, k = float(p[0]), float(p[1]), float(p[2])
+        except (TypeError, ValueError, IndexError, KeyError):
+            raise GridError("Every spot needs x, y and pulses")
+        if not (math.isfinite(x) and math.isfinite(y)) or k != int(k) or not 0 <= k <= MAX_PULSES:
+            raise GridError(f"A spot's pulses must be a whole number, 0 to {MAX_PULSES}")
+        if k:
+            out.append((x, y, int(k)))
+    if not out:
+        raise GridError("No spot has a pulse")
+    s = {"name": str(raw.get("name") or "pattern")[:200],
+         "pulse_ms": _num(raw, "pulse_ms", 0, default=0),
+         "delay_ms": _num(raw, "delay_ms", 0, default=0),
+         "spot_um": _num(raw, "spot_um", 0, default=0) or None,
+         "width_um": _num(raw, "width_um", 0, default=0) or max(x for x, _, _ in out),
+         "height_um": _num(raw, "height_um", 0, default=0) or max(y for _, y, _ in out),
+         "spots": out}
+    if s["pulse_ms"] <= 0:
+        raise GridError("The pulse width must be greater than 0")
+    return s
+
+
+def image_time_s(pts: list, s: dict, settings: dict) -> float:
+    """Pulses and waits, plus each move: every axis on its own trapezoid
+    (triangle when too short for full speed); the slowest sets the time."""
+    total = sum(p["k"] for p in pts) * (s["pulse_ms"] + s["delay_ms"]) / 1000 + len(pts) * SPOT_OVERHEAD_S
+    rate = {a: (float((settings.get(a) or {}).get("speed") or 1000),
+                float((settings.get(a) or {}).get("accel") or 500)) for a in "xz"}
+    for p, q in zip(pts, pts[1:]):
+        t = 0.0
+        for a, (v, acc) in rate.items():
+            d = abs(q[a] - p[a])
+            t = max(t, d / v + v / acc if d >= v * v / acc else 2 * math.sqrt(d / acc))
+        total += t
+    return total
+
+
 # ── trigger ─────────────────────────────────────────────────────
 def clean_trigger(raw: dict | None) -> dict:
     raw = {k: v for k, v in (raw or {}).items() if v is not None}
@@ -884,7 +940,7 @@ def _now_iso() -> str:
 def _blank() -> dict:
     return {"kind": KIND, "version": VERSION, "grid": None, "auto_runs": [], "cells": {},
             "markers": {"settings": {}, "corners": {}}, "texts": [], "workspace": {"corners": {}},
-            "arrays": None}
+            "arrays": None, "images": []}
 
 
 # One array's own part of the data. The active array's is at the top level,
@@ -1009,7 +1065,7 @@ class GridStore:
             raise GridError("Choose the recording Folder first")
         kept = None
         target = self.folder / FILE
-        recorded = self.recorded() or self.data["auto_runs"] or self.data["texts"]
+        recorded = self.recorded() or self.data["auto_runs"] or self.data["texts"] or self.data["images"]
         if recorded and target.is_file():
             kept = f"grid_data_{_stamp()}.json"
             os.replace(target, self.folder / kept)
@@ -2021,3 +2077,88 @@ class GridRunner:
             self.store.save()
 
 
+
+    # ── image ───────────────────────────────────────────────────
+    def _image(self, req: dict, ups: float) -> tuple[dict, list]:
+        """The pattern's settings, and its spots in stage steps: the image's box
+        in the middle of the workspace, the right way round on the sprayed side
+        (as text: right is +X, down is +Z)."""
+        poly = workspace_polygon(self.store.data["workspace"]["corners"])
+        if not poly:
+            raise GridError("Mark the workspace's corners first: the image goes in its middle")
+        s = clean_image(req)
+        cx, cz = middle(poly)
+        w, h = s["width_um"] / 2, s["height_um"] / 2
+        pts = [{"x": round(cx + (u - w) / ups), "z": round(cz + (v - h) / ups), "k": k}
+               for u, v, k in s.pop("spots")]
+        return s, pts
+
+    def plan_image(self, req: dict, ups: float) -> dict:
+        """Where start_image would spray, and about how long it takes."""
+        ups = self._text_ups(ups)
+        s, pts = self._image(req, ups)
+        return {"spots": [[p["x"], p["z"], p["k"]] for p in pts], "outside": self.store.outside(pts),
+                "pulses": sum(p["k"] for p in pts), "time_s": image_time_s(pts, s, self.h.stage_settings()),
+                "tilt": bool(self.store.grid and self.store.grid.get("gap_right_um") is not None)}
+
+    def start_image(self, req: dict, ups: float) -> None:
+        self._free()
+        if self.store.folder is None:
+            raise GridError("Choose the recording Folder first")
+        ups, grid = self._text_ups(ups), self.store.grid
+        s, pts = self._image(req, ups)
+        spray = clean_markers({**(req.get("settings") or {}), "offset_um": 1, "length_um": 1})
+        s.update({k: spray[k] for k in ("channel", "pressure", "y_um")})
+        ask = ["it runs outside the workspace"] if self.store.outside(pts) else []
+        if any(rec["done"] for rec in self.store.data["images"]):
+            ask.append("an image is already sprayed here")
+        if grid:
+            low, high = ({a: f(q[a] for q in pts) for a in "xz"} for f in (min, max))
+            spots = [cell_steps(grid, *parse_key(k)) for k in self.store.used()]
+            n = sum(all(low[a] <= q[a] <= high[a] for a in "xz") for q in spots)
+            if n:
+                ask.append(f"{n} cell(s) under it already have runs")
+        if ask and not req.get("confirm_rerun"):
+            raise GridError("NEEDS_CONFIRM: " + "; ".join(ask))
+        y = (grid["origin_steps"] if grid else self.h.position())["y"] + s["y_um"] / ups
+        self._start("image", self._job_image(grid, s, pts, y, ups))
+
+    async def _job_image(self, grid: dict | None, s: dict, pts: list, y: float, ups: float) -> None:
+        """To each spot (Y with the slide's tilt), then its pulses: pump to
+        Pressure for the pulse width, back to its previous setpoint, wait."""
+        self.total = len(pts)
+        rec = {"name": s["name"], "settings": s, "status": "running", "started": _now_iso(),
+               "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
+               "spots": [[p["x"], p["z"], p["k"]] for p in pts], "done": 0,
+               "pulses_ns": [], "t_start_ns": self.h.perf_ns(), "t_end_ns": None}
+        self.store.data["images"].append(rec)
+        self.store.save()
+        channel = s["channel"]
+        before = ([*self.h.pump_setpoints()] + [0.0] * channel)[channel - 1]
+        on = {"set_pressure": {"channel": channel, "pressure": s["pressure"]}}
+        off = {"set_pressure": {"channel": channel, "pressure": before}}
+        try:
+            for i, p in enumerate(pts):
+                self.cell = f"spot_{i}"
+                tilt = tilt_um(grid, (p["x"] - grid["origin_steps"]["x"]) * grid["dir_x"] * ups) if grid else 0
+                await self._move_to({"x": p["x"], "z": p["z"], "y": round(y + tilt / ups)})
+                for _ in range(p["k"]):
+                    t_on = self.h.perf_ns()
+                    self._do(on)
+                    await self.h.sleep(s["pulse_ms"] / 1000)
+                    self._do(off)
+                    rec["pulses_ns"].append([i, t_on, self.h.perf_ns()])
+                    await self.h.sleep(s["delay_ms"] / 1000)
+                rec["done"] = self.done = i + 1
+                if i % 25 == 24:            # ponytail: the file is rewritten whole; every spot would be MBs a second
+                    self.store.save()
+            rec["status"] = "done"
+        except asyncio.CancelledError:
+            rec["status"] = "stopped"
+            raise
+        except Exception as exc:
+            rec["status"], rec["error"] = "error", str(exc)
+            raise
+        finally:
+            rec["t_end_ns"] = self.h.perf_ns()
+            self.store.save()

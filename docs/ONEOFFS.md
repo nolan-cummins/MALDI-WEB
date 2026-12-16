@@ -631,6 +631,26 @@ Pressure and Y. It needs the workspace's corners, not a grid.
 - It asks first when it would leave the workspace, cover cells that have runs,
   or go over a text already sprayed. Starting again sprays the whole word.
 
+### Image
+
+**Image** sprays a spot pattern made in slidesplitter's pattern page: each spot
+gets its number of pulses. **Load pattern** takes its spot export (`.json`) or
+its project (`.pattern.json`, spots put in the export's printing order).
+
+- The image's box goes in the middle of the workspace, right side up as seen
+  from the emitter (right is +X, down is +Z). Show all off zooms in on it.
+- The preview draws each spot at the pattern's spot diameter, brighter with more
+  pulses; sprayed spots turn green. 3D puts it on the tilted slide.
+- **Pulse width** and **Delay** come from the file and can be changed. Each
+  pulse: pump to **Pressure** for the pulse width, back to its previous
+  setpoint, then the delay. The message flags a Pressure other than the one the
+  pattern was made for.
+- Y and tilt as for text: set **Gap c0** and **Gap last col** and Apply grid,
+  and Y follows the tilt along X. With no grid, no tilt (the message says so).
+- The time estimate is pulses × (width + delay), plus every move at the stage's
+  speed and acceleration, plus 0.1 s per spot (a guess for arrival checks).
+- It asks first as text does. Starting again sprays the whole pattern.
+
 ### `grid_data.json`
 
 Rewritten whole on every change. During an automatic run the writes wait for
@@ -652,6 +672,9 @@ writes everything.
   `t_clip_open_ns`, `t_clip_close_ns`, `clip`, `clip_state`, `lossy`.
 - `markers`: the settings and each corner's path and timeline.
 - `texts`: each text sprayed: its settings, strokes (path, done) and timeline.
+- `images`: each pattern sprayed: its settings, `spots` (`[x, z steps,
+  pulses]` in order), `done` (spots finished) and `pulses_ns` (`[spot, on, off]`
+  per pulse).
 
 Every time is `perf_counter_ns`, the clock `data_frames.csv` uses.
 `perf_counter` restarts with the server, so each run carries a `clock` pair

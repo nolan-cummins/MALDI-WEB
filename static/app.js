@@ -5466,6 +5466,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     pressure: "grid-m-pressure", y_um: "grid-m-y", thickness_um: "grid-m-thick", hatch_um: "grid-m-hatch",
     speed_um_s: "grid-m-speed" };
   const GRID_TEXT = { text: "grid-x-text", height_um: "grid-x-height", thickness_um: "grid-m-thick", hatch_um: "grid-m-hatch" };
+  const GRID_IMAGE = { pulse_ms: "grid-i-pulse", delay_ms: "grid-i-delay" };
   const GRID_TRIGGER = { edge: "grid-t-edge", delay_ms: "grid-t-delay", min_gap_ms: "grid-t-gap" };
   const GRID_ARRAYS = { count: "grid-a-count", margin_um: "grid-a-margin", spacing_um: "grid-a-spacing" };
   const GRID_Y = "Y (µm)";       // the vars-table row that is the slide distance, not a script variable
@@ -5496,7 +5497,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     try {
       localStorage.setItem(GRID_KEY, JSON.stringify({
         mode: gridS.mode, script: $("grid-script-sel").value, ramps: gridS.ramps,
-        waits: pick(GRID_WAITS), markers: pick(GRID_MARKERS), form: pick(GRID_FORM), what: gridS.what, text: pick(GRID_TEXT),
+        waits: pick(GRID_WAITS), markers: pick(GRID_MARKERS), form: pick(GRID_FORM), what: gridS.what, text: pick(GRID_TEXT), image: pick(GRID_IMAGE),
         order: $("grid-order").value, serp: $("grid-serp").checked,
         speed: $("grid-speed").value, accel: $("grid-accel").value, split: $("grid-split").checked,
         trigger: { ...pick(GRID_TRIGGER), tracker: $("grid-t-tracker").dataset.want || "", keep: $("grid-t-keep").checked,
@@ -5510,9 +5511,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     if (!saved) return;
     const put = (map, vals) => { for (const [k, id] of Object.entries(map)) if (vals && vals[k] != null) $(id).value = vals[k]; };
     put(GRID_WAITS, saved.waits); put(GRID_MARKERS, saved.markers); put(GRID_FORM, saved.form);
-    put(GRID_TRIGGER, saved.trigger); put(GRID_TEXT, saved.text); put(GRID_ARRAYS, saved.arrays);
+    put(GRID_TRIGGER, saved.trigger); put(GRID_TEXT, saved.text); put(GRID_ARRAYS, saved.arrays); put(GRID_IMAGE, saved.image);
     $("grid-t-dumps").checked = (saved.trigger || {}).dumps !== false;
-    gridS.what = saved.what === "text" ? "text" : "grid";
+    gridS.what = ["text", "image"].includes(saved.what) ? saved.what : "grid";
     $("grid-t-tracker").dataset.want = (saved.trigger || {}).tracker || "";
     $("grid-t-keep").checked = !!(saved.trigger || {}).keep;
     $("grid-ws-fit").checked = saved.wsFit !== false;
@@ -5590,7 +5591,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (!g || r >= g.rows || c >= g.cols) gridS.sel.delete(key);
     }
     gridArrayButtons();
-    gridDraw(); gridRenderDetail(); gridSelCount(); gridYHint(); gridTextPlan();
+    gridDraw(); gridRenderDetail(); gridSelCount(); gridYHint(); gridTextPlan(); gridImagePlan();
   }
 
   // Laid-out arrays: one button each, the active one lit. Each array keeps its
@@ -5736,13 +5737,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
       dir_x: +$("grid-dir-x").value, dir_z: +$("grid-dir-z").value,
       pitch_x_um: gridNum("grid-pitch-x") || 500, pitch_z_um: gridNum("grid-pitch-z") || 500 });
     if (!g) return null;
-    if (gridS.what === "text") g = { ...g, rows: 0, cols: 0, dir_x: 1 };      // no array, and always seen from the emitter: it reads right
+    if (gridS.what !== "grid") g = { ...g, rows: 0, cols: 0, dir_x: 1 };      // no array, and always seen from the emitter: it reads right
     const W = cv.clientWidth || 380, H = cv.clientHeight || 300;
     const L = 50, R = 12, T = 12, B = 40;
     const pw = g.pitch_x_um, ph = g.pitch_z_um, paths = g.rows ? gridMarkerPaths(g) : {};
     const um = p => [(p.x - g.origin_steps.x) * g.dir_x * g.um_per_step, (p.z - g.origin_steps.z) * g.dir_z * g.um_per_step];
     const ws = gridS.ws.map(([x, z]) => um({ x, z })), marks = Object.entries(corners).map(([n, p]) => [n, um(p)]);
     const texts = gridTexts().map(([color, pts]) => [color, pts.map(([x, z]) => um({ x, z }))]);
+    const img = gridImageSpots().map(([x, z, ...rest]) => [...um({ x, z }), ...rest]);
     // The other laid-out arrays, in this one's microns: the box of their cells, and their markers.
     const arr = gridS.what === "grid" && gridS.data && gridS.data.arrays;
     const others = !arr ? [] : arr.parked.map((p, i) => {
@@ -5755,12 +5757,14 @@ $("btn-tracker-save").addEventListener("click", async () => {
         done: Object.fromEntries(Object.entries((p.markers || {}).corners || {}).map(([n, m]) => [n, !!m.done])) };
     }).filter(Boolean);
     // Everything drawn, in microns: the cell tiles and the markers.
-    let u0 = -pw / 2, u1 = Math.max(0.5, g.cols - 0.5) * pw, v0 = -ph / 2, v1 = Math.max(0.5, g.rows - 0.5) * ph;
-    const showWs = !g.rows || $("grid-ws-fit").checked;
+    const box0 = [-pw / 2, Math.max(0.5, g.cols - 0.5) * pw, -ph / 2, Math.max(0.5, g.rows - 0.5) * ph];
+    let [u0, u1, v0, v1] = gridS.what === "grid" ? box0 : [Infinity, -Infinity, Infinity, -Infinity];   // text, image: only what is drawn
+    const showWs = $("grid-ws-fit").checked || !g.rows && gridS.what === "grid";
     const otherPts = showWs ? others.flatMap(o => [o.box, ...o.markers.map(m => m[1])]) : [];
-    for (const pts of [...Object.values(paths), ...texts.map(q => q[1]), ...otherPts, ...(showWs ? [ws, marks.map(m => m[1])] : [])]) for (const [u, v] of pts) {
+    for (const pts of [...Object.values(paths), ...texts.map(q => q[1]), img, ...otherPts, ...(showWs ? [ws, marks.map(m => m[1])] : [])]) for (const [u, v] of pts) {
       u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
     }
+    if (!(u1 > u0 && v1 > v0)) [u0, u1, v0, v1] = box0;
     const s = Math.min((W - L - R) / (u1 - u0), (H - T - B) / (v1 - v0), 40 / Math.max(pw, ph));
     const bw = (u1 - u0) * s, bh = (v1 - v0) * s, vs = g.dir_z > 0 ? 1 : -1;
     const bx = L + (W - L - R - bw) / 2, by = T + (H - T - B - bh) / 2;
@@ -5770,7 +5774,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const at = ([u, v]) => [px(u), py(v)];
     return { W, H, g, cw: pw * s, ch: ph * s, vs, bx, by, bw, bh, markers, paths, ws,
       others: others.map(o => ({ ...o, box: o.box.map(at), markers: o.markers.map(([n, pts]) => [n, pts.map(at)]) })),
-      texts: texts.map(([color, pts]) => [color, pts.map(at)]), wsPx: ws.map(at), marks: marks.map(([n, q]) => [n, at(q)]), s, spot: p => at(um(p)),
+      texts: texts.map(([color, pts]) => [color, pts.map(at)]), img: img.map(([u, v, ...rest]) => [px(u), py(v), ...rest]), wsPx: ws.map(at), marks: marks.map(([n, q]) => [n, at(q)]), s, spot: p => at(um(p)),
       cx: c => px(c * pw), cy: r => py(r * ph) };
   }
 
@@ -5783,6 +5787,18 @@ $("btn-tracker-save").addEventListener("click", async () => {
       rec.strokes.forEach((k, i) => {
         if (k.done || i === now) out.push([k.done ? "#20e020" : "#ffb000", k.path_steps.map(p => [p.x, p.z])]);
       });
+    }
+    return out;
+  }
+
+  // Every image spot to draw, as [x, z steps, pulses, sprayed, radius µm]: the
+  // loaded pattern (to come), then those sprayed.
+  function gridImageSpots() {
+    const out = [], plan = gridS.what === "image" && gridS.imagePlan, r = ((gridS.image || {}).spot_um || 150) / 2;
+    if (plan) for (const [x, z, k] of plan.spots) out.push([x, z, k, false, r]);
+    for (const rec of (gridS.data && gridS.data.images) || []) {
+      const rr = (rec.settings.spot_um || 150) / 2;
+      for (const [x, z, k] of rec.spots.slice(0, rec.done)) out.push([x, z, k, true, rr]);
     }
     return out;
   }
@@ -5816,8 +5832,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
   function gridSetWhat(what) {
     gridS.what = what; gridS.hover = null;
     for (const b of $("grid-what").querySelectorAll("button")) b.classList.toggle("active", b.dataset.what === what);
-    $("grid-box").classList.toggle("text", what === "text");
-    gridDraw(); gridTextMsg(); gridTextPlan();
+    $("grid-box").classList.toggle("text", what !== "grid");
+    $("grid-box").classList.toggle("image", what === "image");
+    gridDraw(); gridTextMsg(); gridTextPlan(); gridImagePlan();
   }
 
   async function gridText() {
@@ -5827,6 +5844,91 @@ $("btn-tracker-save").addEventListener("click", async () => {
     try {
       if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
       else await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/text/start", { ...req, confirm_rerun }), "Spray anyway?");
+    } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
+    gridPoll();
+  }
+
+  // ── Image: a slidesplitter spot pattern ──
+  function gridImageReq() {
+    const im = gridS.image || {};
+    return { name: im.name, spots: im.spots, width_um: im.width_um, height_um: im.height_um, spot_um: im.spot_um,
+      pulse_ms: gridNum("grid-i-pulse"), delay_ms: gridNum("grid-i-delay") };
+  }
+
+  // The project keeps its spots in fitting order: print them as its export
+  // does, nearest first from the top-left.
+  function gridNearest(spots) {
+    // ponytail: greedy nearest neighbour, O(n²), the same as slidesplitter's export
+    const left = spots.filter(p => p[2] > 0).map(p => [...p]), out = [];
+    let cx = 0, cy = 0;
+    while (left.length) {
+      let bi = 0, bd = Infinity;
+      left.forEach((p, i) => { const d = (p[0] - cx) ** 2 + (p[1] - cy) ** 2; if (d < bd) { bd = d; bi = i; } });
+      const p = left.splice(bi, 1)[0]; out.push(p); [cx, cy] = p;
+    }
+    return out;
+  }
+
+  // Its spot export (.json) or its project (.pattern.json).
+  async function gridLoadImage(file) {
+    try {
+      const d = JSON.parse(await file.text());
+      let im;
+      if (d.kind === "slidesplitter-pattern") {
+        const c = d.controls || {};
+        im = { spots: gridNearest(d.spots || []), width_um: c.W * 1000, height_um: c.H * 1000, spot_um: +c.D,
+          pulse_ms: +c.pw, delay_ms: +c.dis, pressure: +c.pr };
+      } else if (Array.isArray(d.spots)) {
+        im = { spots: d.spots.map(p => [p.x_um, p.y_um, p.pulses]), width_um: d.width_um, height_um: d.height_um,
+          spot_um: d.spot_diameter_um, pulse_ms: d.pulse_width_ms, delay_ms: d.cone_gone_ms, pressure: d.pressure_mbar };
+      } else throw new Error("not a slidesplitter pattern");
+      im.name = file.name;
+      if (im.pulse_ms > 0) $("grid-i-pulse").value = im.pulse_ms;
+      if (im.delay_ms >= 0) $("grid-i-delay").value = im.delay_ms;
+      gridSetImage(im); gridPersist();
+    } catch (e) { toast(`${file.name}: ${e.message}`, "err"); }
+  }
+
+  function gridSetImage(im) {
+    gridS.image = im || null; gridS.imageKey = null; gridS.imagePlan = null;
+    $("grid-i-name").textContent = im ? im.name : "no pattern";
+    $("grid-i-name").title = im ? `${im.spots.length} spots${im.pressure ? `, made for ${im.pressure} mBar` : ""}` : "";
+    try { localStorage.setItem(GRID_KEY + ".image", JSON.stringify(gridS.image)); } catch { /* too big to keep: load it again after a reload */ }
+    gridImagePlan();
+  }
+
+  async function gridImagePlan() {
+    if (gridS.what !== "image" || !gridReady) return;
+    if (!gridS.image) { gridS.imageErr = ""; gridImageMsg(); return gridDraw(); }
+    const g = gridDef(), req = gridImageReq();
+    const key = JSON.stringify([req.name, req.spots.length, req.pulse_ms, req.delay_ms, gridS.ws, g ? [g.um_per_step, g.gap_right_um] : gridS.ups]);
+    if (key === gridS.imageKey) return;
+    gridS.imageKey = key;
+    let plan = null, err = "";
+    try { plan = await api("POST", "/api/oneoffs/grid/image/plan", req); }
+    catch (e) { err = /not found|not allowed/i.test(e.message) ? "Restart the server to use Image" : e.message; }
+    if (key !== gridS.imageKey) return;      // changed meanwhile
+    gridS.imagePlan = plan; gridS.imageErr = err;
+    gridImageMsg(); gridDraw();
+  }
+
+  function gridImageMsg() {
+    const s = gridS.status || {}, el = $("grid-i-msg"), p = gridS.imagePlan, im = gridS.image;
+    if (s.busy) return setMsg(el, `${s.job}${s.total > 1 ? ` · ${s.done}/${s.total}` : ""}`, "ok");
+    if (s.error || gridS.imageErr) return setMsg(el, s.error || gridS.imageErr, "err");
+    if (!p || !im) return setMsg(el, "");
+    const t = Math.round(p.time_s), hms = `${Math.floor(t / 3600)}:${String(Math.floor(t / 60) % 60).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
+    setMsg(el, `${gridUm(im.width_um)} × ${gridUm(im.height_um)} · ${p.spots.length} spots, ${p.pulses} pulses · about ${hms}`
+      + (p.tilt ? "" : " · no tilt (Apply grid with both gaps)") + (p.outside ? " · outside the workspace" : "")
+      + (im.pressure > 0 && im.pressure !== gridNum("grid-m-pressure") ? ` · made for ${im.pressure} mBar` : ""), p.outside ? "err" : "");
+  }
+
+  async function gridImage() {
+    const req = { ...gridImageReq(), settings: {} };
+    for (const k of ["channel", "pressure", "y_um"]) req.settings[k] = gridNum(GRID_MARKERS[k]);
+    try {
+      if (gridS.status && gridS.status.busy) await api("POST", "/api/oneoffs/grid/stop");
+      else await gridAsk(confirm_rerun => api("POST", "/api/oneoffs/grid/image/start", { ...req, confirm_rerun }), "Spray anyway?");
     } catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
     gridPoll();
   }
@@ -5925,7 +6027,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     gridWsMsg(lay); gridMarkerTime(lay);
     if (!lay) {
       ctx.fillStyle = "#777"; ctx.textAlign = "center";
-      ctx.fillText(gridS.what === "text" ? "Mark the workspace's corners" : "Set origin, then Apply grid", W / 2, H / 2);
+      ctx.fillText(gridS.what !== "grid" ? "Mark the workspace's corners" : "Set origin, then Apply grid", W / 2, H / 2);
       gridPaint();
       return;
     }
@@ -6020,7 +6122,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     }
     // Overall size: width under the grid, height on its left.
     ctx.fillStyle = "#bbb"; ctx.textAlign = "center";
-    if (gridS.what === "text") { if (!lay.wsPx.length) ctx.fillText("Mark the workspace's corners", W / 2, lay.by + lay.bh + 27); }
+    if (gridS.what !== "grid") { if (!lay.wsPx.length) ctx.fillText("Mark the workspace's corners", W / 2, lay.by + lay.bh + 27); }
     else if (!g.rows) ctx.fillText(lay.wsPx.length ? "Apply grid to place the array" : "Set origin, then Apply grid", W / 2, lay.by + lay.bh + 27);
     else {
     ctx.fillText(`X  ${gridUm((g.cols - 1) * g.pitch_x_um)}`, (lay.cx(0) + lay.cx(g.cols - 1)) / 2, lay.by + lay.bh + 27);
@@ -6047,6 +6149,10 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const [x, y] = way[0];
       ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.stroke();
       ctx.fillStyle = color; ctx.textAlign = "center"; ctx.fillText(k === "start" ? "S" : "E", x, y - 7);
+    }
+    for (const [x, y, k, done, r] of lay.img) {     // as it should come out: each pulse adds
+      ctx.fillStyle = `rgba(${done ? "32,224,32" : "235,240,255"},${1 - 0.6 ** k})`;
+      ctx.beginPath(); ctx.arc(x, y, Math.max(0.5, r * lay.s), 0, 7); ctx.fill();
     }
     ctx.lineWidth = 1;
     for (const [color, pts] of lay.texts) {
@@ -6757,7 +6863,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     mk.disabled = busy && s.job !== "markers";
     const tx = $("btn-grid-text");
     tx.textContent = busy ? "Stop" : "Spray text"; tx.classList.toggle("btn-stop", busy);
-    gridTextMsg();
+    const im = $("btn-grid-image");
+    im.textContent = busy ? "Stop" : "Spray image"; im.classList.toggle("btn-stop", busy);
+    gridTextMsg(); gridImageMsg();
     for (const id of ["btn-grid-origin", "btn-grid-apply", "btn-grid-reset", "btn-grid-arrays", "btn-grid-go-start", "btn-grid-go-end"])
       $(id).disabled = busy;
     for (const b of [...$("grid-ws").querySelectorAll("button"), ...$("grid-arrays").querySelectorAll("button")]) b.disabled = busy;
@@ -6871,6 +6979,7 @@ $("btn-tracker-save").addEventListener("click", async () => {
     await gridRefreshScripts();
     gridSetMode(gridS.mode);
     gridSetDesign(gridS.design);
+    try { gridSetImage(JSON.parse(localStorage.getItem(GRID_KEY + ".image") || "null")); } catch (e) { gridSetImage(null); }
     gridSetWhat(gridS.what);
     gridWaitSummary();
 
@@ -6917,6 +7026,12 @@ $("btn-tracker-save").addEventListener("click", async () => {
       gridPersist(); gridDraw(); gridTextMsg();
     });
     $("btn-grid-text").addEventListener("click", gridText);
+    $("btn-grid-image").addEventListener("click", gridImage);
+    $("btn-grid-i-load").addEventListener("click", () => $("grid-i-file").click());
+    $("grid-i-file").addEventListener("change", e => { const f = e.target.files[0]; e.target.value = ""; if (f) gridLoadImage(f); });
+    let imageTimer = null;
+    for (const id of Object.values(GRID_IMAGE))
+      $(id).addEventListener("input", () => { clearTimeout(imageTimer); imageTimer = setTimeout(() => { gridPersist(); gridImagePlan(); }, 200); });
     for (const b of $("grid-what").querySelectorAll("button"))
       b.addEventListener("click", () => { gridSetWhat(b.dataset.what); gridPersist(); });
     let textTimer = null;
