@@ -191,10 +191,13 @@ class ClipSession:
                 raise ClipError(f"Could not start a clip: {self._arm_error}")
         self.arm_wait_s = time.perf_counter() - t0
 
-    def open(self, key: str, on_done: Callable[[dict], None], meta: dict | None = None) -> dict:
+    def open(self, key: str, on_done: Callable[[dict], None], meta: dict | None = None,
+             end_meta: dict | None = None) -> dict:
         """Start recording into the armed clip. Returns what to note in the
         run now; `on_done(info)` follows, on the event loop, once it is saved.
-        `meta` (the cell's variable values) goes into clip.json."""
+        `meta` (the cell's variable values) goes into clip.json. A clip still
+        open is closed (with `end_meta`) once the gate has moved on, so the two
+        are one continuous recording cut in two."""
         clip, self._armed = self._armed, None
         if clip is None:
             raise ClipError("No clip is armed")
@@ -213,18 +216,30 @@ class ClipSession:
         clip.on_saved = on_saved
         bus.on("command", clip.logger.on_command)
         clip.logger.on_command({"type": "clip_open", "cell": key})
-        self._open = clip
+        prev, self._open = self._open, clip
         state.rec_clip = clip                # the gate: frames flow from here
+        if prev is not None:                 # handed over: no frame between the two
+            self._end(prev, end_meta)
         self._start_arming()                 # the next one, well ahead of need
         return {"clip": f"{self.run_dir.name}/{clip.folder.name}_{key}", "clip_state": "encoding",
                 "lossy": False, "frames_dropped": 0}
 
-    def close(self) -> None:
-        """Stop recording into the open clip. It encodes in the background."""
+    def note(self, event: dict) -> None:
+        """An event (a trigger edge) into the open clip's data.events.jsonl."""
+        if self._open is not None:
+            self._open.logger.on_command(event)
+
+    def close(self, meta: dict | None = None) -> None:
+        """Stop recording into the open clip. It encodes in the background.
+        `meta` is added to its clip.json."""
         clip, self._open = self._open, None
         if clip is None:
             return
         state.rec_clip = None                # the gate shuts: no later frame is queued
+        self._end(clip, meta)
+
+    def _end(self, clip: Clip, meta: dict | None) -> None:
+        clip.meta.update(meta or {})
         clip.meta["closed_perf_ns"] = time.perf_counter_ns()
         clip.logger.on_command({"type": "clip_close", "cell": clip.key})
         bus.off("command", clip.logger.on_command)

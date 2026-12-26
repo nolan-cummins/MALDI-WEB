@@ -2895,6 +2895,58 @@ async def grid_reset():
     return _grid_payload()
 
 
+@app.post("/api/oneoffs/grid/arrays")
+async def grid_arrays(data: dict):
+    """Lay out `layout.count` arrays of the grid in the workspace, at the Y the
+    stage is at now; the gaps are the ones typed at the workspace's edges."""
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    gaps = list(data.get("gaps") or [None, None])[:2]
+    raw = {**(data.get("grid") or {}), "um_per_step": await asyncio.to_thread(_um_per_step)}
+    try:
+        gaps = [None if v in (None, "") else grid._num({"gap": v}, "gap", 0) for v in gaps + [None] * 2][:2]
+        await asyncio.to_thread(_grid_store.make_arrays, raw, data.get("layout"), data.get("markers"),
+                                _grid_position()["y"], tuple(gaps), bool(data.get("confirm")))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/array")
+async def grid_array(data: dict):
+    """Make another of the laid-out arrays the one everything works on."""
+    if _grid.busy:
+        raise HTTPException(409, "An Array-wise job is running; stop it first")
+    try:
+        await asyncio.to_thread(_grid_store.select_array, data.get("index"))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    await _grid.end_manual_session()
+    return _grid_payload()
+
+
+@app.post("/api/oneoffs/grid/dumps")
+async def grid_dumps(data: dict):
+    """Where an automatic run would start and end, for the preview. Moves nothing.
+    The cells place them, so no script is needed."""
+    body = await _grid_script(data.get("script"), True)
+    try:
+        return _grid.plan_dumps(data, body)
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+
+
+@app.post("/api/oneoffs/grid/dump")
+async def grid_dump(data: dict):
+    """Go to the start (or end) point of the run the request describes."""
+    body = await _grid_script(data.get("script"), True)
+    try:
+        _grid.start_move_dump(data, body, str(data.get("which") or ""))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    return {"ok": True}
+
+
 @app.post("/api/oneoffs/grid/workspace")
 async def grid_workspace(data: dict):
     """Mark a corner of the usable area where the stage is now; {"clear": true}
@@ -2993,6 +3045,26 @@ async def grid_text_start(data: dict):
     except grid.GridError as exc:
         raise _grid_fail(exc)
     _grid_log(f"Text: {data.get('text')!r} started")
+    return {"ok": True}
+
+
+@app.post("/api/oneoffs/grid/image/plan")
+async def grid_image_plan(data: dict):
+    """Where Spray image would put each spot, and its time. Moves nothing."""
+    try:
+        return _grid.plan_image(data, await asyncio.to_thread(_um_per_step))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+
+
+@app.post("/api/oneoffs/grid/image/start")
+async def grid_image_start(data: dict):
+    _grid_can_start()
+    try:
+        _grid.start_image(data, await asyncio.to_thread(_um_per_step))
+    except grid.GridError as exc:
+        raise _grid_fail(exc)
+    _grid_log("Image: resumed" if data.get("resume") else f"Image: {data.get('name')!r} started")
     return {"ok": True}
 
 

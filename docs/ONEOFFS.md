@@ -479,7 +479,49 @@ The line under the fields says whether the stage is quick enough:
 
 Each cell's run keeps its own in `trigger`, with the times (`t_frame_ns`,
 `t_seen_ns`, `t_move_ns`, `t_arrived_ns`, `t_clear_ns`); the `auto_runs` entry
-keeps `trigger` (settings) and `trigger_stats`.
+keeps `trigger` (settings), `trigger_stats` and `trigger_edges`: every edge as
+`[frame perf_counter_ns, 1 active / 0 not]`, matching `data_frames.csv`.
+
+**Start & end at markers** (on by default): the run starts at the inside corner
+of the marker nearest its first cell and ends at the one nearest its last. *Go
+to start* moves there; tune the flow, then *Start*. The next plug at the start
+point sends the stage to the first cell, as a cell's plug sends it on. After
+the last cell's plug the stage goes to the end point, and the rest of the flow
+lands on that marker. Neither way crosses a cell: straight from a corner cell,
+else out of the array first and along it (a cell inside the array is refused).
+The preview draws them, S and E, dashed.
+
+*Go to start* and *Go to end* are there for Ramp and LHS too (no script
+needed; LHS once its variables are set): the same marker corners, at the first
+and last cell's Y, drawn as S and E without a path. Those runs do not go there
+themselves; it is for tuning the flow on a marker before Start.
+
+**Split recording** with a trigger is one continuous recording cut in clips:
+each cut is the first opposite edge after a plug (the water back), so a cell's
+clip is its drop and then the plug that ends it. The next clip takes over on the
+same frame. Each run keeps `clip_start_edge_ns` and `clip_end_edge_ns`; each
+`clip.json` keeps `start_edge_frame_ns`, `end_edge_frame_ns` and `plug_frame_ns`,
+and every edge is in the clip's `data.events.jsonl` (`trigger_edge`). The last
+clip waits up to 10 s for its water; then it is closed anyway (`last_cut`).
+
+### Several arrays
+
+*Arrays*, *Margin* and *Spacing*, then **Lay out arrays**: that many copies of
+the grid, each with its own four markers, side by side along the workspace's
+longer side, centred, at least Margin in from its edges and Spacing apart
+(markers included). The workspace can be two opposite corners. The array size
+comes from the marker fields (Offset, Length, Thickness), so set those first.
+Y is the stage's now; the gaps are taken at the workspace's edges.
+
+The numbered buttons pick the array everything works on: cells, runs, Move to,
+Go to start. The others are drawn dimmed and numbered. **Spray markers** does
+every array's unsprayed markers. Each array's run ids end in `_a1`, `_a2`, ...
+In `grid_data.json`, the active array's `grid`, `cells` and `markers` are at the
+top as before; the others wait in `arrays.parked`. Apply grid is refused while
+arrays are laid out; lay them out again or Reset grid.
+
+The marker fields' **Defaults** are the 7 Dec run's: offset 1000 µm, length
+1000, thickness 200, hatch 50, 500 µm/s, 400 mBar on pump 1.
 
 ### Workspace
 
@@ -594,6 +636,39 @@ Pressure and Y. It needs the workspace's corners, not a grid.
 - It asks first when it would leave the workspace, cover cells that have runs,
   or go over a text already sprayed. Starting again sprays the whole word.
 
+### Image
+
+**Image** sprays a spot pattern made in slidesplitter's pattern page: each spot
+gets its number of pulses. **Load pattern** takes its spot export (`.json`) or
+its project (`.pattern.json`, spots put in the export's printing order).
+
+- The image's box goes in the middle of the workspace, right side up as seen
+  from the emitter (right is +X, down is +Z). Show all off zooms in on it.
+- The preview has three views. **Speckle**: slidesplitter's deposit preview
+  (each pulse a spray of dots, with the file's speckle settings; the `.json`
+  export has no dot spacing, so 8 µm). **Spots**: each spot at the pattern's
+  diameter, brighter with more pulses. **3D**: the spots on the tilted slide.
+  Sprayed spots turn green in all three. The wheel zooms (any mode, up to
+  32×), Ctrl- or middle-drag pans.
+- Spots are sprayed in the file's order: nearest first from the top-left (the
+  `.pattern.json` is put in that order on load). Each spot gets all its pulses
+  before the stage moves on.
+- While it sprays, a bar shows the pulses done, with the time so far and the
+  time left at the rate so far.
+- Stopped part way (Stop or an error), **Resume n/N** carries that spray on
+  from the spot it was on, with its own settings, spot places and Y: the spot it
+  stopped on gets all its pulses again. Spray image starts the whole pattern over.
+- `assets/patterns/` has the IMG_0091 pattern (export, CSV, project) to try.
+- **Pulse width** and **Delay** come from the file and can be changed. Each
+  pulse: pump to **Pressure** for the pulse width, back to its previous
+  setpoint, then the delay. The message flags a Pressure other than the one the
+  pattern was made for.
+- Y and tilt as for text: set **Gap c0** and **Gap last col** and Apply grid,
+  and Y follows the tilt along X. With no grid, no tilt (the message says so).
+- The time estimate is pulses × (width + delay), plus every move at the stage's
+  speed and acceleration, plus 0.1 s per spot (a guess for arrival checks).
+- It asks first as text does. Starting again sprays the whole pattern.
+
 ### `grid_data.json`
 
 Rewritten whole on every change. During an automatic run the writes wait for
@@ -615,6 +690,9 @@ writes everything.
   `t_clip_open_ns`, `t_clip_close_ns`, `clip`, `clip_state`, `lossy`.
 - `markers`: the settings and each corner's path and timeline.
 - `texts`: each text sprayed: its settings, strokes (path, done) and timeline.
+- `images`: each pattern sprayed: its settings, `spots` (`[x, z steps,
+  pulses]` in order), `done` (spots finished), `y_steps`, `pulses_ns` (`[spot,
+  on, off]` per pulse) and `resumes` (`done`, time, status before) if resumed.
 
 Every time is `perf_counter_ns`, the clock `data_frames.csv` uses.
 `perf_counter` restarts with the server, so each run carries a `clock` pair

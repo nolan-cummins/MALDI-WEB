@@ -1090,6 +1090,8 @@ details.collapsible > summary .pane-gear { position: absolute; top: 1px; right: 
 .grid-mode { position: absolute; top: 6px; right: 8px; display: inline-flex; }
 .grid-tabs { display: inline-flex; margin-top: 6px; }
 #grid-box.text .grid-only, #grid-box:not(.text) .text-only { display: none; }
+#grid-box:not(.image) .image-only, #grid-box.image .no-image { display: none; }
+#grid-i-prog { width: 100%; }
 #grid-auto.triggered .grid-wait { display: none; }
 #grid-ws { margin-top: 0; }
 #grid-ws .btn.auto { opacity: 0.65; font-style: italic; }
