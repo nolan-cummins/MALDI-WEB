@@ -491,6 +491,11 @@ lands on that marker. Neither way crosses a cell: straight from a corner cell,
 else out of the array first and along it (a cell inside the array is refused).
 The preview draws them, S and E, dashed.
 
+*Go to start* and *Go to end* are there for Ramp and LHS too (no script
+needed; LHS once its variables are set): the same marker corners, at the first
+and last cell's Y, drawn as S and E without a path. Those runs do not go there
+themselves; it is for tuning the flow on a marker before Start.
+
 **Split recording** with a trigger is one continuous recording cut in clips:
 each cut is the first opposite edge after a plug (the water back), so a cell's
 clip is its drop and then the plug that ends it. The next clip takes over on the
@@ -650,6 +655,9 @@ its project (`.pattern.json`, spots put in the export's printing order).
   before the stage moves on.
 - While it sprays, a bar shows the pulses done, with the time so far and the
   time left at the rate so far.
+- Stopped part way (Stop or an error), **Resume n/N** carries that spray on
+  from the spot it was on, with its own settings, spot places and Y: the spot it
+  stopped on gets all its pulses again. Spray image starts the whole pattern over.
 - `assets/patterns/` has the IMG_0091 pattern (export, CSV, project) to try.
 - **Pulse width** and **Delay** come from the file and can be changed. Each
   pulse: pump to **Pressure** for the pulse width, back to its previous
@@ -683,8 +691,8 @@ writes everything.
 - `markers`: the settings and each corner's path and timeline.
 - `texts`: each text sprayed: its settings, strokes (path, done) and timeline.
 - `images`: each pattern sprayed: its settings, `spots` (`[x, z steps,
-  pulses]` in order), `done` (spots finished) and `pulses_ns` (`[spot, on, off]`
-  per pulse).
+  pulses]` in order), `done` (spots finished), `y_steps`, `pulses_ns` (`[spot,
+  on, off]` per pulse) and `resumes` (`done`, time, status before) if resumed.
 
 Every time is `perf_counter_ns`, the clock `data_frames.csv` uses.
 `perf_counter` restarts with the server, so each run carries a `clock` pair

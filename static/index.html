@@ -681,6 +681,11 @@
                 <div id="grid-design" class="grid-tabs" role="group" title="Ramp: values step by column and row. LHS: a Latin hypercube spread over the selected cells. Trigger: a tracker moves the stage to the next cell.">
                   <button class="btn btn-sm active" data-design="ramp">Ramp</button><button class="btn btn-sm" data-design="lhs">LHS</button><button class="btn btn-sm" data-design="trigger">Trigger</button>
                 </div>
+                <div class="grid-row">
+                  <button id="btn-grid-go-start" class="btn btn-sm" title="To the marker corner by the first selected cell, at its Y: tune the flow there before the run">Go to start</button>
+                  <button id="btn-grid-go-end" class="btn btn-sm" title="To the marker corner by the last selected cell, at its Y">Go to end</button>
+                  <span id="grid-t-dump-msg" class="msg"></span>
+                </div>
                 <div id="grid-trigger" hidden>
                   <div class="grid-fields">
                     <label title="A line gate close to the tip works best">Tracker<select id="grid-t-tracker"></select></label>
@@ -689,11 +694,6 @@
                     <label title="Ignore triggers sooner than this after the last one (flicker at the threshold)">Min gap (ms)<input id="grid-t-gap" type="number" min="0" step="any" value="50" /></label>
                     <label class="grid-check" title="Off: Stop zeroes every pump, as elsewhere. A failure always does."><input id="grid-t-keep" type="checkbox" /> Stop keeps pumps on</label>
                     <label class="grid-check" title="Start: wait at the marker corner by the first cell for a plug, then go to the first cell. End: after the last cell's plug, go to the marker corner by the last cell, the rest of the flow lands there. The way never crosses a cell."><input id="grid-t-dumps" type="checkbox" checked /> Start &amp; end at markers</label>
-                  </div>
-                  <div class="grid-row">
-                    <button id="btn-grid-go-start" class="btn btn-sm" title="Go to the start point to tune the flow before Start">Go to start</button>
-                    <button id="btn-grid-go-end" class="btn btn-sm" title="Go to the end point">Go to end</button>
-                    <span id="grid-t-dump-msg" class="msg"></span>
                   </div>
                   <div id="grid-t-msg" class="msg" title="React: plug seen to move ordered. Travel: to the next cell. Plug: how long it took to pass the gate. Spare: time left when the stage arrived; below 0, move faster. Missed: plugs that came while the stage was still moving."></div>
                 </div>
@@ -752,6 +752,7 @@
             </div>
             <div class="grid-row image-only">
               <button id="btn-grid-image" class="btn btn-sm" title="Spray the pattern in the middle of the workspace: to each spot, then its pulses. Y follows the grid's tilt.">Spray image</button>
+              <button id="btn-grid-i-resume" class="btn btn-sm" hidden title="Carry on the stopped spray from the spot it was on, with its own settings">Resume</button>
               <span id="grid-i-msg" class="msg" title="Size, spots, pulses, and estimated time"></span>
             </div>
             <progress id="grid-i-prog" class="image-only" max="1" value="0" hidden title="Pulses sprayed; time left from the rate so far"></progress>

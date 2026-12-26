@@ -2927,8 +2927,9 @@ async def grid_array(data: dict):
 
 @app.post("/api/oneoffs/grid/dumps")
 async def grid_dumps(data: dict):
-    """Where an automatic run would start and end, for the preview. Moves nothing."""
-    body = await _grid_script(data.get("script"), data.get("design") == "trigger")
+    """Where an automatic run would start and end, for the preview. Moves nothing.
+    The cells place them, so no script is needed."""
+    body = await _grid_script(data.get("script"), True)
     try:
         return _grid.plan_dumps(data, body)
     except grid.GridError as exc:
@@ -2938,7 +2939,7 @@ async def grid_dumps(data: dict):
 @app.post("/api/oneoffs/grid/dump")
 async def grid_dump(data: dict):
     """Go to the start (or end) point of the run the request describes."""
-    body = await _grid_script(data.get("script"), data.get("design") == "trigger")
+    body = await _grid_script(data.get("script"), True)
     try:
         _grid.start_move_dump(data, body, str(data.get("which") or ""))
     except grid.GridError as exc:
@@ -3063,7 +3064,7 @@ async def grid_image_start(data: dict):
         _grid.start_image(data, await asyncio.to_thread(_um_per_step))
     except grid.GridError as exc:
         raise _grid_fail(exc)
-    _grid_log(f"Image: {data.get('name')!r} started")
+    _grid_log("Image: resumed" if data.get("resume") else f"Image: {data.get('name')!r} started")
     return {"ok": True}
 
 

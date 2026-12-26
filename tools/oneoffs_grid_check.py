@@ -965,6 +965,20 @@ async def image_checks(td: Path):
             for x, _, _ in plan["spots"]]
     check("image: with a grid, Y from the origin's and tilted along X", ys == tilt and ys[0] != ys[1], (ys, tilt))
     check("image: it is in grid_data.json", len(ga.GridStore().load(str(td / "image"))["images"]) == 2)
+    rec = store.data["images"][-1]
+    rec.update(status="stopped", done=1)            # as if Stop came on the second spot
+    rig.events.clear()
+    check("image: a stopped spray can be resumed", runner.status()["image_resume"] == {
+        "name": rec["name"], "done": 1, "spots": 2}, runner.status()["image_resume"])
+    runner.start_image({"resume": True}, 0.62)
+    await idle(runner)
+    press = [v["pressure"] for n, v in rig.events if n == "set_pressure"]
+    ry = [v["distance"] for n, v in rig.events if n == "move_abs" and v["axis"] == "y"]
+    check("image: Resume sprays only the spots left, at the same Y, in the same record",
+          press == [300.0, 40.0] and ry == ys[1:] and rec["status"] == "done" and rec["done"] == 2
+          and rec["resumes"][0]["done"] == 1 and len(store.data["images"]) == 2, (press, ry, rec["status"]))
+    check("image: nothing left to resume", runner.status()["image_resume"] is None
+          and "No stopped image" in (raises(ga.GridError, lambda: runner.start_image({"resume": True}, 0.62)) or ""))
 
 
 ARRAY_RAW = {"rows": 10, "cols": 10, "pitch_x_um": 750, "pitch_z_um": 750, "dir_x": 1, "dir_z": -1,
@@ -1071,6 +1085,13 @@ async def arrays_run_checks(rig, store, runner):
     check("Go to start puts the stage on the start point at the cells' Y",
           rig.pos == {a: float(v) for a, v in d["start"]["target_steps"].items()}
           and d["start"]["target_steps"]["y"] > g["origin_steps"]["y"], (rig.pos, d["start"]))
+    ramp = {**{k: v for k, v in req.items() if k not in ("trigger", "dumps")}, "design": "ramp"}
+    runner.start_move_dump(ramp, [], "end")
+    await idle(runner)
+    check("a ramp run has the same start and end: Go to end",
+          runner.plan_dumps(ramp, []) == d and rig.pos == {a: float(v) for a, v in d["end"]["target_steps"].items()}, rig.pos)
+    runner.start_move_dump(req, [], "start")
+    await idle(runner)
     rig.events.clear()
     run_id = runner.start_auto(req, [])
     await frame(True); await frame(True)  # water: the baseline, once the run is up

@@ -5988,9 +5988,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     const rec = s.busy && ((gridS.data && gridS.data.images) || []).find(r => r.status === "running");
     bar.hidden = !rec;
     if (rec) {
-      const all = rec.spots.reduce((t, q) => t + q[2], 0), done = rec.spots.slice(0, rec.done).reduce((t, q) => t + q[2], 0);
-      const took = (Date.now() - Date.parse(rec.started)) / 1000;
-      const left = done ? took * (all - done) / done : Math.max(0, (p ? p.time_s : 0) - took);
+      const pulses = n => rec.spots.slice(0, n).reduce((t, q) => t + q[2], 0);
+      const all = pulses(rec.spots.length), done = pulses(rec.done);
+      const r0 = (rec.resumes || []).at(-1), base = r0 ? pulses(r0.done) : 0;   // resumed: the rate since then
+      const took = (Date.now() - Date.parse(r0 ? r0.at : rec.started)) / 1000;
+      const left = done > base ? took * (all - done) / (done - base) : Math.max(0, (p ? p.time_s * (all - done) / all : 0) - took);
       bar.value = all ? done / all : 0;
       return setMsg(el, `${rec.done}/${rec.spots.length} spots, ${done}/${all} pulses · ${hms(took)} · about ${hms(left)} left`, "ok");
     }
@@ -6224,7 +6226,8 @@ $("btn-tracker-save").addEventListener("click", async () => {
       const d = dm[k], [r, c] = d.cell.slice(1).split("c").map(Number), cell = [lay.cx(c), lay.cy(r)];
       const way = [lay.spot(d.target_steps), ...d.via.map(lay.spot)];
       const pts = k === "start" ? [...way, cell] : [cell, ...way.slice(1), way[0]];
-      ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); line(pts); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+      if (gridS.design === "trigger") { ctx.setLineDash([3, 3]); line(pts); ctx.stroke(); ctx.setLineDash([]); }   // the run's own way
       const [x, y] = way[0];
       ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.stroke();
       ctx.fillStyle = color; ctx.textAlign = "center"; ctx.fillText(k === "start" ? "S" : "E", x, y - 7);
@@ -6686,11 +6689,12 @@ $("btn-tracker-save").addEventListener("click", async () => {
       design: gridS.design, lhs: gridLhsRequest(),
       trigger: { tracker: $("grid-t-tracker").value, edge: $("grid-t-edge").value, delay_ms: gridNum("grid-t-delay"),
         min_gap_ms: gridNum("grid-t-gap"), keep_pumps: $("grid-t-keep").checked },
-      dumps: gridDumpsShown(), markers: { offset_um: gridNum("grid-m-offset") } };
+      dumps: gridS.design === "trigger" && $("grid-t-dumps").checked, markers: { offset_um: gridNum("grid-m-offset") } };
   }
 
-  // Start & end at markers: only for a trigger run, where the flow never stops.
-  const gridDumpsShown = () => gridS.mode === "auto" && gridS.design === "trigger" && $("grid-t-dumps").checked;
+  // The start and end points, drawn for Go to start / end. Only a trigger run,
+  // where the flow never stops, goes there itself (Start & end at markers).
+  const gridDumpsShown = () => gridS.mode === "auto" && (gridS.design !== "trigger" || $("grid-t-dumps").checked);
   let gridDumpTimer = null;
   function gridDumpPlan() {
     clearTimeout(gridDumpTimer);
@@ -6698,11 +6702,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
       if (gridS.status && gridS.status.busy) return;     // the run's own are fixed
       const req = gridAutoRequest(), el = $("grid-t-dump-msg");
       let msg = "", kind = "ok";
-      if (!req.dumps || !req.cells.length || !gridDef()) gridS.dumps = null;
+      if (!gridDumpsShown() || !req.cells.length || !gridDef()) gridS.dumps = null;
       else try {
         gridS.dumps = await api("POST", "/api/oneoffs/grid/dumps", req);
         const d = gridS.dumps;
-        msg = `start at marker ${d.start.corner.toUpperCase()}, end at marker ${d.end.corner.toUpperCase()}`;
+        msg = `start: marker ${d.start.corner.toUpperCase()} · end: marker ${d.end.corner.toUpperCase()}`;
       } catch (e) { gridS.dumps = null; msg = e.message; kind = "err"; }
       setMsg(el, msg, kind);
       gridDraw();
@@ -6962,6 +6966,9 @@ $("btn-tracker-save").addEventListener("click", async () => {
     tx.textContent = busy ? "Stop" : "Spray text"; tx.classList.toggle("btn-stop", busy);
     const im = $("btn-grid-image");
     im.textContent = busy ? "Stop" : "Spray image"; im.classList.toggle("btn-stop", busy);
+    const ir = $("btn-grid-i-resume"), rs = s.image_resume;
+    ir.hidden = !rs;
+    if (rs) ir.textContent = `Resume ${rs.done}/${rs.spots}`;
     gridTextMsg(); gridImageMsg();
     for (const id of ["btn-grid-origin", "btn-grid-apply", "btn-grid-reset", "btn-grid-arrays", "btn-grid-go-start", "btn-grid-go-end"])
       $(id).disabled = busy;
@@ -7121,6 +7128,11 @@ $("btn-tracker-save").addEventListener("click", async () => {
     });
     $("btn-grid-text").addEventListener("click", gridText);
     $("btn-grid-image").addEventListener("click", gridImage);
+    $("btn-grid-i-resume").addEventListener("click", async () => {
+      try { await api("POST", "/api/oneoffs/grid/image/start", { resume: true }); }
+      catch (e) { toast(e.message.replace(/^BUSY: /, ""), "err"); }
+      gridPoll();
+    });
     $("btn-grid-i-load").addEventListener("click", () => $("grid-i-file").click());
     $("grid-i-file").addEventListener("change", e => { const f = e.target.files[0]; e.target.value = ""; if (f) gridLoadImage(f); });
     let imageTimer = null;

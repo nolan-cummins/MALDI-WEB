@@ -1241,7 +1241,8 @@ class GridRunner:
                 "done": self.done, "total": self.total, "error": self.error,
                 "folder": str(self.store.folder) if self.store.folder else None,
                 "trigger": self._trigger.summary() if self._trigger else self.trigger_info,
-                "array": (self.store.data.get("arrays") or {}).get("active"), "rev": self.store.rev}
+                "array": (self.store.data.get("arrays") or {}).get("active"), "rev": self.store.rev,
+                "image_resume": None if self.busy else self.image_resume()}
 
     def on_tracker(self, results) -> None:
         """Every frame's tracker results, on the TRACKER thread."""
@@ -2106,6 +2107,15 @@ class GridRunner:
         if self.store.folder is None:
             raise GridError("Choose the recording Folder first")
         ups, grid = self._text_ups(ups), self.store.grid
+        if req.get("resume"):               # the last stopped spray, from the spot it was on
+            rec = self.image_resume(full=True)
+            if rec is None:
+                raise GridError("No stopped image to resume")
+            pts = [{"x": x, "z": z, "k": k} for x, z, k in rec["spots"]]
+            y = rec.get("y_steps", (grid["origin_steps"] if grid else self.h.position())["y"]
+                        + rec["settings"]["y_um"] / ups)
+            self._start("image", self._job_image(grid, rec["settings"], pts, y, ups, rec))
+            return
         s, pts = self._image(req, ups)
         spray = clean_markers({**(req.get("settings") or {}), "offset_um": 1, "length_um": 1})
         s.update({k: spray[k] for k in ("channel", "pressure", "y_um")})
@@ -2123,15 +2133,32 @@ class GridRunner:
         y = (grid["origin_steps"] if grid else self.h.position())["y"] + s["y_um"] / ups
         self._start("image", self._job_image(grid, s, pts, y, ups))
 
-    async def _job_image(self, grid: dict | None, s: dict, pts: list, y: float, ups: float) -> None:
+    def image_resume(self, full: bool = False):
+        """The last image spray if it stopped part way (Stop or an error), else None."""
+        rec = (self.store.data.get("images") or [None])[-1]
+        if not rec or rec["status"] not in ("stopped", "error") or rec["done"] >= len(rec["spots"]):
+            return None
+        return rec if full else {"name": rec["name"], "done": rec["done"], "spots": len(rec["spots"])}
+
+    async def _job_image(self, grid: dict | None, s: dict, pts: list, y: float, ups: float,
+                         rec: dict | None = None) -> None:
         """To each spot (Y with the slide's tilt), then its pulses: pump to
-        Pressure for the pulse width, back to its previous setpoint, wait."""
+        Pressure for the pulse width, back to its previous setpoint, wait.
+        With `rec`, carries on that stopped spray from its spot `done`: the one
+        it was on gets all its pulses again."""
         self.total = len(pts)
-        rec = {"name": s["name"], "settings": s, "status": "running", "started": _now_iso(),
-               "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
-               "spots": [[p["x"], p["z"], p["k"]] for p in pts], "done": 0,
-               "pulses_ns": [], "t_start_ns": self.h.perf_ns(), "t_end_ns": None}
-        self.store.data["images"].append(rec)
+        if rec is None:
+            rec = {"name": s["name"], "settings": s, "status": "running", "started": _now_iso(),
+                   "clock": {"perf_counter_ns": self.h.perf_ns(), "unix_time": self.h.wall()},
+                   "spots": [[p["x"], p["z"], p["k"]] for p in pts], "done": 0, "y_steps": y,
+                   "pulses_ns": [], "t_start_ns": self.h.perf_ns(), "t_end_ns": None}
+            self.store.data["images"].append(rec)
+        else:
+            rec.setdefault("resumes", []).append({"done": rec["done"], "t_ns": self.h.perf_ns(), "at": _now_iso(),
+                                                  "previous": rec["status"]})
+            rec["status"] = "running"
+            rec.pop("error", None)
+        start = self.done = rec["done"]
         self.store.save()
         channel = s["channel"]
         before = ([*self.h.pump_setpoints()] + [0.0] * channel)[channel - 1]
@@ -2139,6 +2166,8 @@ class GridRunner:
         off = {"set_pressure": {"channel": channel, "pressure": before}}
         try:
             for i, p in enumerate(pts):
+                if i < start:
+                    continue
                 self.cell = f"spot_{i}"
                 tilt = tilt_um(grid, (p["x"] - grid["origin_steps"]["x"]) * grid["dir_x"] * ups) if grid else 0
                 await self._move_to({"x": p["x"], "z": p["z"], "y": round(y + tilt / ups)})
